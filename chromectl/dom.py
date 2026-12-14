@@ -1,0 +1,964 @@
+"""Native element engine: locate, act on and wait for elements over raw CDP.
+
+Everything is keyed on ``backendNodeId`` (``nodeId``s die on every
+``DOM.getDocument`` and navigation). Helper JavaScript runs only in an
+isolated world named ``chromectl``, created fresh for each command, so the
+page can neither see nor patch it and nothing is written into its DOM.
+Input is real: ``Input.dispatchMouseEvent`` / ``Input.insertText``, which is
+what widgets listening for mousedown/focus need (a bare ``el.click()`` from
+``eval`` skips those).
+"""
+import queue
+import time
+import unicodedata
+
+WORLD = "chromectl"
+POLL = 0.1
+
+
+class DomError(Exception):
+    """An element could not be found or acted on. ``kind`` maps to the CLI error kind."""
+    kind = "timeout"
+
+    def __init__(self, msg, kind=None):
+        super().__init__(msg)
+        if kind:
+            self.kind = kind
+
+
+class NotFound(DomError):
+    kind = "not-found"
+
+
+class JSError(DomError):
+    kind = "bad-args"
+
+
+# --------------------------------------------------------------------------
+# page-side helpers (isolated world)
+# --------------------------------------------------------------------------
+JS_LIB = r"""
+globalThis.__cx = (() => {
+  function deepAll(root, sel) {
+    const out = [...root.querySelectorAll(sel)];
+    for (const el of root.querySelectorAll('*')) if (el.shadowRoot) out.push(...deepAll(el.shadowRoot, sel));
+    return out;
+  }
+  function allElements(root) {
+    const out = [];
+    const walk = r => { for (const el of r.querySelectorAll('*')) { out.push(el); if (el.shadowRoot) walk(el.shadowRoot); } };
+    walk(root);
+    return out;
+  }
+  function visible(el) {
+    if (!el || !el.isConnected || el.nodeType !== 1) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    if (s.visibility === 'hidden' || s.display === 'none') return false;
+    return el.checkVisibility ? el.checkVisibility() : true;
+  }
+  // same fold as Python's _fold: Turkish İ lower-cases to i + U+0307, drop the dot
+  const norm = s => (s || '').replace(/\s+/g, ' ').trim().normalize('NFC').toLowerCase().replace(/\u0307/g, '');
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'TITLE']);
+  function textOf(el, memo) {
+    // textContent minus <script>/<style>/<template> bodies, through open shadow roots
+    if (memo.has(el)) return memo.get(el);
+    let t = '';
+    const kids = el.shadowRoot ? [...el.shadowRoot.childNodes, ...el.childNodes] : el.childNodes;
+    for (const n of kids) {
+      if (n.nodeType === 3) t += n.nodeValue;
+      else if (n.nodeType === 1 && !SKIP.has(n.tagName)) t += ' ' + textOf(n, memo) + ' ';
+    }
+    memo.set(el, t);
+    return t;
+  }
+  function textMatches(needle) {
+    needle = norm(needle);
+    const memo = new Map();
+    const hits = allElements(document).filter(el => !SKIP.has(el.tagName) && norm(textOf(el, memo)).includes(needle));
+    const set = new Set(hits);
+    // innermost: no child element (light or shadow) also matches
+    return hits.filter(el => {
+      for (const c of el.children) if (set.has(c)) return false;
+      if (el.shadowRoot) for (const c of el.shadowRoot.children) if (set.has(c)) return false;
+      return true;
+    });
+  }
+  const pick = list => list.find(visible) || list[0] || null;
+  return {
+    bySelector: sel => pick(deepAll(document, sel)),
+    byText: t => pick(textMatches(t)),
+    anyVisibleSelector: sel => deepAll(document, sel).some(visible),
+    anyVisibleText: t => textMatches(t).some(visible),
+    visible,
+  };
+})();
+"""
+
+JS_STATE = r"""function() {
+  const el = this;
+  if (!el.isConnected) return {connected: false};
+  const r = el.getBoundingClientRect(), s = getComputedStyle(el);
+  const visible = r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'
+                  && (el.checkVisibility ? el.checkVisibility() : true);
+  const tag = el.tagName ? el.tagName.toLowerCase() : '';
+  const disabled = el.disabled === true || el.getAttribute('aria-disabled') === 'true'
+                   || (['input','select','textarea','button'].includes(tag) && !!el.closest('fieldset[disabled]'));
+  const editable = (tag === 'input' && !el.readOnly) || (tag === 'textarea' && !el.readOnly)
+                   || tag === 'select' || el.isContentEditable;
+  return {connected: true, visible, enabled: !disabled, editable, tag, type: (el.type || '').toLowerCase()};
+}"""
+
+JS_CONTAINS = r"""function(hit) {
+  for (let n = hit; n; n = n.parentNode || n.host) if (n === this) return true;
+  return false;
+}"""
+
+JS_HIT = r"""function(x, y) {
+  // What a real click at (x, y) would land on: elementFromPoint, drilled through open
+  // shadow roots. (DOM.getNodeForLocation misreports hits on scrolled pages.)
+  let el = document.elementFromPoint(x, y);
+  while (el && el.shadowRoot) {
+    const inner = el.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === el) break;
+    el = inner;
+  }
+  for (let n = el; n; n = n.parentNode || n.host) if (n === this) return {ok: true};
+  if (!el) return {ok: false, cover: 'nothing'};
+  let d = el.tagName.toLowerCase();
+  if (el.id) d += '#' + el.id;
+  if (typeof el.className === 'string' && el.className.trim())
+    d += '.' + el.className.trim().split(/\s+/).join('.');
+  return {ok: false, cover: d};
+}"""
+
+JS_SELECT_ALL = r"""function() {
+  this.focus();
+  if (this.select) { try { this.select(); return; } catch (e) {} }
+  if (this.isContentEditable) {
+    const r = document.createRange(); r.selectNodeContents(this);
+    const s = getSelection(); s.removeAllRanges(); s.addRange(r);
+  }
+}"""
+
+JS_SELECT_OPTION = r"""function(want) {
+  const w = String(want).trim();
+  const opt = [...this.options].find(o => o.value === w) || [...this.options].find(o => o.label.trim() === w)
+              || [...this.options].find(o => o.textContent.trim() === w);
+  if (!opt) return false;
+  this.value = opt.value;
+  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('change', {bubbles: true}));
+  return true;
+}"""
+
+JS_CHANGE = "function() { this.dispatchEvent(new Event('change', {bubbles: true})); }"
+
+
+# --------------------------------------------------------------------------
+# page handle
+# --------------------------------------------------------------------------
+class Page:
+    """One command's view of a tab: an isolated world plus the domains it enabled."""
+
+    def __init__(self, c):
+        self.c = c
+        self._ctx = None
+        self._enabled = []
+
+    # -- plumbing --
+    def enable(self, domain):
+        if domain not in self._enabled:
+            self.c.call(f"{domain}.enable")
+            self._enabled.append(domain)
+
+    def close(self):
+        # On a pooled connection (`run`, the daemon) the session outlives this command:
+        # disabling e.g. Network there would wipe state other steps set on it, such as an
+        # emulated throttle. Leave the domains on; connect() drains their events per step.
+        if getattr(self.c, "_pooled", False):
+            self._enabled = []
+        for d in reversed(self._enabled):
+            try:
+                self.c.call(f"{d}.disable", timeout=5)
+            except Exception:
+                pass
+        self._enabled = []
+        try:
+            self.c.call("Runtime.releaseObjectGroup", {"objectGroup": WORLD}, timeout=5)
+        except Exception:
+            pass
+
+    def world(self):
+        if self._ctx is None:
+            frame = self.c.call("Page.getFrameTree")["frameTree"]["frame"]["id"]
+            self._ctx = self.c.call("Page.createIsolatedWorld",
+                                    {"frameId": frame, "worldName": WORLD})["executionContextId"]
+            r = self.c.call("Runtime.evaluate", {"expression": JS_LIB + "; true",
+                                                 "contextId": self._ctx})
+            if "exceptionDetails" in r:
+                raise DomError(_exc_text(r["exceptionDetails"]))
+        return self._ctx
+
+    def _retry(self, fn):
+        """Run fn once; if the world died (a navigation), make a new one and retry once."""
+        try:
+            return fn()
+        except Exception as e:
+            msg = str(e).lower()
+            if any(k in msg for k in ("context", "no node", "could not find node", "cannot find")):
+                self._ctx = None
+                return fn()
+            raise
+
+    def eval(self, expr, by_value=True):
+        def go():
+            r = self.c.call("Runtime.evaluate", {"expression": expr, "contextId": self.world(),
+                                                 "returnByValue": by_value, "awaitPromise": True,
+                                                 "objectGroup": WORLD})
+            if "exceptionDetails" in r:
+                raise JSError(_exc_text(r["exceptionDetails"]))
+            return r["result"]
+        res = self._retry(go)
+        return res.get("value") if by_value else res
+
+    def _object(self, backend_id):
+        return self.c.call("DOM.resolveNode", {"backendNodeId": backend_id, "objectGroup": WORLD,
+                                               "executionContextId": self.world()})["object"]["objectId"]
+
+    def call_on(self, backend_id, fn_src, *args):
+        """Call fn_src with `this` = the node. Args are plain values or ('node', backend_id)."""
+        def go():
+            oid = self._object(backend_id)
+            argv = []
+            for x in args:
+                if isinstance(x, tuple) and x and x[0] == "node":
+                    argv.append({"objectId": self._object(x[1])})
+                else:
+                    argv.append({"value": x})
+            r = self.c.call("Runtime.callFunctionOn", {"functionDeclaration": fn_src, "objectId": oid,
+                                                       "arguments": argv, "returnByValue": True,
+                                                       "awaitPromise": True})
+            if "exceptionDetails" in r:
+                raise JSError(_exc_text(r["exceptionDetails"]))
+            return r["result"].get("value")
+        return self._retry(go)
+
+    def backend_of(self, remote):
+        """backendNodeId of a RemoteObject from eval(by_value=False), or None for null."""
+        oid = remote.get("objectId")
+        if not oid or remote.get("subtype") == "null":
+            return None
+        return self.c.call("DOM.describeNode", {"objectId": oid})["node"]["backendNodeId"]
+
+    def url(self):
+        try:
+            return self.eval("location.href") or ""
+        except Exception:
+            return ""
+
+    def events(self, until):
+        """Yield CDP events until `until` (a time.time() deadline)."""
+        while self.c.buf:
+            yield self.c.buf.pop(0)
+        while time.time() < until:
+            try:
+                m = self.c.q.get(timeout=max(0.02, min(0.2, until - time.time())))
+            except queue.Empty:
+                yield None
+                continue
+            if "__error__" in m:
+                raise ConnectionError(m["__error__"])
+            yield m
+
+
+def _exc_text(ex):
+    return (ex.get("exception") or {}).get("description") or ex.get("text", "javascript error")
+
+
+def _fold(s):
+    """Case-insensitive, whitespace-normalised form; Turkish İ folds to plain i."""
+    s = unicodedata.normalize("NFC", " ".join((s or "").split())).casefold()
+    return s.replace("̇", "")
+
+
+# --------------------------------------------------------------------------
+# locators
+# --------------------------------------------------------------------------
+class Locator:
+    """A re-resolvable element query. ``find()`` returns a backendNodeId or None."""
+
+    def __init__(self, pg, desc, find):
+        self.pg, self.desc, self._find = pg, desc, find
+
+    def find(self):
+        return self._find()
+
+
+def by_selector(pg, sel):
+    import json as _j
+    def find():
+        return pg.backend_of(pg.eval(f"__cx.bySelector({_j.dumps(sel)})", by_value=False))
+    return Locator(pg, f"selector {sel!r}", find)
+
+
+def by_text(pg, text):
+    import json as _j
+    def find():
+        return pg.backend_of(pg.eval(f"__cx.byText({_j.dumps(text)})", by_value=False))
+    return Locator(pg, f"text {text!r}", find)
+
+
+def role_matches(pg, role, name=None, exact=False):
+    """Non-ignored AX nodes with this role (and name), in document order: [(backend_id, name)]."""
+    pg.enable("DOM")
+    pg.enable("Accessibility")
+    root = pg.c.call("DOM.getDocument", {"depth": 0})["root"]["backendNodeId"]
+    nodes = pg.c.call("Accessibility.queryAXTree", {"backendNodeId": root, "role": role},
+                      timeout=30).get("nodes", [])
+    out = []
+    for n in nodes:
+        if n.get("ignored") or not n.get("backendDOMNodeId"):
+            continue
+        nm = ((n.get("name") or {}).get("value")) or ""
+        if name is not None:
+            if exact:
+                if " ".join(nm.split()) != " ".join(name.split()):
+                    continue
+            elif _fold(name) not in _fold(nm):
+                continue
+        props = {p["name"]: _ax_val(p.get("value")) for p in n.get("properties", [])}
+        out.append((n["backendDOMNodeId"], nm, props))
+    return out
+
+
+def _has_box(pg, bid):
+    try:
+        return bool(_quad(pg, bid))
+    except Exception:
+        return False
+
+
+def by_role(pg, role, name=None, exact=False, nth=None):
+    def find():
+        hits = role_matches(pg, role, name, exact)
+        if nth is not None:
+            return hits[nth][0] if nth < len(hits) else None
+        for bid, _, _ in hits:
+            if _has_box(pg, bid):
+                return bid
+        return hits[0][0] if hits else None
+    return Locator(pg, f"role={role} name={name!r}", find)
+
+
+def by_backend(pg, bid, desc):
+    def find():
+        try:
+            st = pg.call_on(bid, "function(){return this.isConnected}")
+        except Exception:
+            return None
+        return bid if st else None
+    return Locator(pg, desc, find)
+
+
+# --------------------------------------------------------------------------
+# actions
+# --------------------------------------------------------------------------
+def _viewport(pg):
+    try:
+        vp = pg.c.call("Page.getLayoutMetrics").get("cssLayoutViewport", {})
+        return vp.get("clientWidth") or None, vp.get("clientHeight") or None
+    except Exception:
+        return None, None
+
+
+def _quad(pg, bid, clip=True):
+    """Centre (x, y) of the first non-empty content quad — clipped to the viewport, so an
+    element taller than the screen is clicked on its visible part — or None."""
+    quads = pg.c.call("DOM.getContentQuads", {"backendNodeId": bid}).get("quads", [])
+    vw, vh = _viewport(pg) if clip else (None, None)
+    for q in quads:
+        xs, ys = q[0::2], q[1::2]
+        area = abs(sum(xs[i] * ys[(i + 1) % 4] - xs[(i + 1) % 4] * ys[i] for i in range(4))) / 2
+        if area <= 0.5:
+            continue
+        x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
+        if vw and vh:
+            x0, x1, y0, y1 = max(x0, 0), min(x1, vw), max(y0, 0), min(y1, vh)
+            if x1 - x0 < 1 or y1 - y0 < 1:
+                continue
+        return ((x0 + x1) / 2, (y0 + y1) / 2)
+    return None
+
+
+def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=False):
+    """Poll until the element is attached, visible, enabled, stable, scrolled in and
+    on top at its centre. Returns (backend_id, (x, y), state). Raises DomError."""
+    pg.enable("DOM")
+    why = "not found"
+    last = None
+    while True:
+        try:
+            bid = loc.find()
+            if bid is None:
+                why = "not found"
+            else:
+                st = pg.call_on(bid, JS_STATE)
+                if not st or not st.get("connected"):
+                    why = "detached"
+                elif not st["visible"]:
+                    why = "not visible"
+                elif enabled and not st["enabled"]:
+                    why = "disabled"
+                elif editable and not st["editable"]:
+                    raise DomError(f"{loc.desc} is not editable (<{st['tag']}>)", "bad-args")
+                else:
+                    try:
+                        pg.c.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": bid})
+                    except Exception:
+                        pass
+                    aim = _own_row(pg, bid)   # an expanded treeitem: its row, not its children
+                    pt = _quad(pg, aim)
+                    if pt is None:
+                        why = "not visible"
+                        last = None
+                    elif last is None or abs(pt[0] - last[0]) >= 1 or abs(pt[1] - last[1]) >= 1:
+                        last = pt          # moved since the last poll: not stable yet
+                        why = "not stable (moving)"
+                    elif not hit_test:
+                        return bid, pt, st
+                    else:
+                        hit = pg.call_on(aim, JS_HIT, pt[0], pt[1])
+                        if hit.get("ok"):
+                            return bid, pt, st
+                        # it stood still; keep `last` so the next poll re-tests the hit
+                        # instead of reporting a phantom "moving"
+                        why = f"obscured by <{hit.get('cover') or 'nothing'}>"
+        except JSError:
+            raise
+        except DomError:
+            raise
+        except Exception as e:          # node vanished mid-check, context swapped, ...
+            why = f"unstable ({str(e)[:60]})"
+            last = None
+        if time.time() >= deadline:
+            raise DomError(why)
+        time.sleep(0.05 if why.startswith("not stable") else POLL)
+
+
+JS_OWN_ROW = r"""function() {
+  // A container widget (an expanded treeitem/menuitem) holds its children's list inside
+  // it, so its centre can sit on a child. Aim at its own row: the first child element
+  // that is not the nested group/menu.
+  const nested = [...this.children].some(c => ['group', 'menu', 'tree'].includes(c.getAttribute('role')));
+  if (!nested) return this;
+  return [...this.children].find(c => !['group', 'menu', 'tree'].includes(c.getAttribute('role'))
+                                      && c.getBoundingClientRect().height > 0) || this;
+}"""
+
+
+def _own_row(pg, bid):
+    try:
+        oid = pg._object(bid)
+        r = pg.c.call("Runtime.callFunctionOn", {"functionDeclaration": JS_OWN_ROW, "objectId": oid,
+                                                 "objectGroup": WORLD})
+        row = pg.backend_of(r.get("result", {}))
+        return row or bid
+    except Exception:
+        return bid
+
+
+def _mouse(pg, typ, x, y, **kw):
+    pg.c.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, **kw})
+
+
+def click(pg, loc, timeout_ms):
+    _, (x, y), _ = _actionable(pg, loc, time.time() + timeout_ms / 1000)
+    _mouse(pg, "mouseMoved", x, y)
+    _mouse(pg, "mousePressed", x, y, button="left", buttons=1, clickCount=1)
+    _mouse(pg, "mouseReleased", x, y, button="left", buttons=0, clickCount=1)
+
+
+def hover(pg, loc, timeout_ms):
+    _, (x, y), _ = _actionable(pg, loc, time.time() + timeout_ms / 1000, enabled=False)
+    _mouse(pg, "mouseMoved", x, y)
+
+
+def fill(pg, loc, value, timeout_ms):
+    bid, _, st = _actionable(pg, loc, time.time() + timeout_ms / 1000, hit_test=False, editable=True)
+    if st["tag"] == "select":
+        if not pg.call_on(bid, JS_SELECT_OPTION, value):
+            raise DomError(f"no option {value!r} in {loc.desc}", "not-found")
+        return
+    if st["tag"] == "input" and st["type"] in ("checkbox", "radio", "file", "button", "submit",
+                                               "reset", "image", "range", "color"):
+        raise DomError(f"cannot fill an <input type={st['type']}> ({loc.desc})", "bad-args")
+    try:
+        pg.c.call("DOM.focus", {"backendNodeId": bid})
+    except Exception:
+        pass
+    pg.call_on(bid, JS_SELECT_ALL)
+    if value:
+        pg.c.call("Input.insertText", {"text": value})
+    else:
+        key(pg, "Delete")
+    pg.call_on(bid, JS_CHANGE)
+
+
+KEYS = {"Enter": (13, "\r"), "Delete": (46, ""), "Tab": (9, "\t"), "Escape": (27, "")}
+
+
+def key(pg, name):
+    vk, text = KEYS[name]
+    down = {"type": "keyDown", "key": name, "code": name, "windowsVirtualKeyCode": vk}
+    if text:
+        down["text"] = text
+    pg.c.call("Input.dispatchKeyEvent", down)
+    pg.c.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": name, "code": name,
+                                         "windowsVirtualKeyCode": vk})
+
+
+def press_enter(pg, loc, timeout_ms=5000):
+    bid, _, _ = _actionable(pg, loc, time.time() + timeout_ms / 1000, enabled=False, hit_test=False)
+    pg.c.call("DOM.focus", {"backendNodeId": bid})
+    key(pg, "Enter")
+
+
+# --------------------------------------------------------------------------
+# waits
+# --------------------------------------------------------------------------
+def _poll(pred, timeout_ms, what):
+    deadline = time.time() + timeout_ms / 1000
+    while True:
+        try:
+            if pred():
+                return
+        except JSError:
+            raise
+        except Exception:
+            pass                        # mid-navigation; try again
+        if time.time() >= deadline:
+            raise DomError(f"timeout waiting for {what}")
+        time.sleep(POLL)
+
+
+def wait_selector(pg, sel, gone, timeout_ms):
+    import json as _j
+    expr = f"__cx.anyVisibleSelector({_j.dumps(sel)})"
+    _poll(lambda: bool(pg.eval(expr)) != gone, timeout_ms,
+          f"selector {sel!r}" + (" gone" if gone else ""))
+
+
+def wait_text(pg, text, gone, timeout_ms):
+    import json as _j
+    expr = f"__cx.anyVisibleText({_j.dumps(text)})"
+    _poll(lambda: bool(pg.eval(expr)) != gone, timeout_ms,
+          f"text {text!r}" + (" gone" if gone else ""))
+
+
+def wait_url(pg, sub, timeout_ms):
+    _poll(lambda: sub in pg.url(), timeout_ms, f"url ~ {sub!r}")
+
+
+class NetworkTracker:
+    """Counts in-flight requests from Network events. Enable *before* navigating."""
+
+    IGNORE = {"WebSocket", "EventSource"}
+
+    def __init__(self, pg):
+        self.pg = pg
+        pg.enable("Network")
+        self.inflight = set()
+        self.last = time.time()
+
+    def feed(self, m):
+        meth = m.get("method", "")
+        if not meth.startswith("Network."):
+            return
+        p = m.get("params", {})
+        rid = p.get("requestId")
+        if meth == "Network.requestWillBeSent":
+            if p.get("type") not in self.IGNORE:
+                self.inflight.add(rid)
+            self.last = time.time()
+        elif meth in ("Network.loadingFinished", "Network.loadingFailed"):
+            self.inflight.discard(rid)     # an id we never saw start still counts as activity
+            self.last = time.time()
+        elif meth == "Network.responseReceived":
+            self.last = time.time()
+
+    def idle(self, idle_ms):
+        return not self.inflight and (time.time() - self.last) * 1000 >= idle_ms
+
+
+def wait_network_idle(pg, timeout_ms, idle_ms=500, tracker=None, on_event=None):
+    tr = tracker or NetworkTracker(pg)
+    deadline = time.time() + timeout_ms / 1000
+    for m in pg.events(deadline):
+        if m is not None:
+            tr.feed(m)
+            if on_event:
+                on_event(m)
+        if tr.idle(idle_ms):
+            return
+    if not tr.idle(idle_ms):
+        raise DomError(f"timeout waiting for network idle ({len(tr.inflight)} request(s) in flight)")
+
+
+# --------------------------------------------------------------------------
+# legacy CSS snapshot (kept as the phase-1 parity path)
+# --------------------------------------------------------------------------
+SNAPSHOT_JS = r"""(() => {
+  function cssPath(el){
+    if(el.id) return '#'+CSS.escape(el.id);
+    const parts=[];
+    while(el && el.nodeType===1 && el!==document.body){
+      let sel=el.nodeName.toLowerCase();
+      const p=el.parentNode;
+      if(p){const sibs=Array.from(p.children).filter(c=>c.nodeName===el.nodeName);
+        if(sibs.length>1) sel+=':nth-of-type('+(sibs.indexOf(el)+1)+')';}
+      parts.unshift(sel); el=el.parentNode;
+    }
+    return parts.length ? ('body > '+parts.join(' > ')) : 'body';
+  }
+  const sel='a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=link],[role=tab],[role=menuitem],[contenteditable=""],[onclick]';
+  const roleMap={A:'link',BUTTON:'button',INPUT:'textbox',SELECT:'combobox',TEXTAREA:'textbox'};
+  const seen=new Set(), out=[];
+  for(const e of document.querySelectorAll(sel)){
+    const r=e.getBoundingClientRect(), s=getComputedStyle(e);
+    if(r.width<=0||r.height<=0||s.visibility==='hidden'||s.display==='none') continue;
+    const role=e.getAttribute('role')||roleMap[e.nodeName]||e.nodeName.toLowerCase();
+    const name=(e.getAttribute('aria-label')||e.innerText||e.value||e.placeholder||e.getAttribute('title')||'')
+      .replace(/\s+/g,' ').trim().slice(0,70);
+    const path=cssPath(e);
+    if(seen.has(path)) continue; seen.add(path);
+    out.push({role, name, selector: path});
+    if(out.length>=200) break;
+  }
+  return out;
+})()"""
+
+
+def css_snapshot(pg):
+    return pg.eval(SNAPSHOT_JS) or []
+
+
+# --------------------------------------------------------------------------
+# accessibility-tree snapshot
+# --------------------------------------------------------------------------
+INTERACTIVE = {
+    "button", "link", "textbox", "searchbox", "combobox", "listbox", "option", "checkbox",
+    "radio", "switch", "slider", "spinbutton", "tab", "menuitem", "menuitemcheckbox",
+    "menuitemradio", "treeitem", "gridcell", "columnheader", "textField", "TextField",
+}
+NOT_TARGETS = {"RootWebArea", "WebArea", "Iframe", "IframePresentational", "row", "rowgroup",
+               "grid", "tree", "treegrid", "menu", "menubar", "tablist", "listbox", "group",
+               "dialog", "main", "navigation"}
+STATE_KEYS = ("expanded", "checked", "selected", "disabled", "pressed", "level", "required")
+CLICKABLE = "generic-clickable"
+
+
+def _ax_val(v):
+    return v.get("value") if isinstance(v, dict) else v
+
+
+NATIVE = {"A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "SUMMARY"}
+
+
+def _must_cover(docs):
+    """Backend ids the AX tree must contain before we trust it: laid-out native controls
+    and elements with an interactive ARIA role, from the DOM snapshot."""
+    want = set()
+    for d in docs:
+        for i in d["box"]:
+            if d["type"][i] != 1:
+                continue
+            b = d["box"][i]
+            if b[2] <= 0 or b[3] <= 0:
+                continue
+            if d["name"][i] in NATIVE or d["attrs"][i].get("role") in INTERACTIVE:
+                want.add(d["backend"][i])
+    return want
+
+
+def _ax_nodes(pg, must=(), settle_s=3.0):
+    """Non-ignored AX nodes of the main frame and its same-process child frames.
+
+    The first Accessibility.enable on a renderer serves a stale tree for up to ~1s while
+    Chrome builds its AX cache, so poll until every id in `must` is present."""
+    deadline = time.time() + settle_s
+    while True:
+        nodes = _ax_fetch(pg)
+        have = {n.get("backendDOMNodeId") for n in nodes}
+        if not set(must) - have or time.time() >= deadline:
+            return [n for n in nodes if not n.get("ignored")]
+        time.sleep(0.1)
+
+
+def _ax_fetch(pg):
+    pg.enable("Accessibility")
+    nodes = list(pg.c.call("Accessibility.getFullAXTree", timeout=60).get("nodes", []))
+    try:
+        tree = pg.c.call("Page.getFrameTree")["frameTree"]
+        stack = list(tree.get("childFrames", []))
+        while stack:
+            f = stack.pop()
+            stack.extend(f.get("childFrames", []))
+            try:
+                nodes += pg.c.call("Accessibility.getFullAXTree", {"frameId": f["frame"]["id"]},
+                                   timeout=30).get("nodes", [])
+            except Exception:
+                pass                    # out-of-process frame: needs its own session
+    except Exception:
+        pass
+    return nodes
+
+
+def _dom_snapshot(pg):
+    """One DOMSnapshot call → per-backend-id layout info plus the tree to walk."""
+    r = pg.c.call("DOMSnapshot.captureSnapshot",
+                  {"computedStyles": ["cursor", "visibility", "display"]}, timeout=60)
+    strings = r["strings"]
+    S = lambda i: strings[i] if isinstance(i, int) and i >= 0 else ""
+    docs = []
+    for di, d in enumerate(r["documents"]):
+        n = d["nodes"]
+        count = len(n["backendNodeId"])
+        clickable = set(n.get("isClickable", {}).get("index", []))
+        lay = d["layout"]
+        box, cursor, vis = {}, {}, {}
+        for li, ni in enumerate(lay["nodeIndex"]):
+            b = lay["bounds"][li]
+            st = lay["styles"][li]
+            box[ni] = b
+            cursor[ni] = S(st[0]) if len(st) > 0 else ""
+            vis[ni] = S(st[1]) if len(st) > 1 else ""
+        attrs = []
+        for a in n.get("attributes", [[]] * count):
+            attrs.append({S(a[i]): S(a[i + 1]) for i in range(0, len(a) - 1, 2)})
+        docs.append({
+            "i": di, "count": count, "parent": n["parentIndex"], "type": n["nodeType"],
+            "name": [S(x) for x in n["nodeName"]], "value": n.get("nodeValue", []),
+            "backend": n["backendNodeId"], "attrs": attrs, "clickable": clickable,
+            "box": box, "cursor": cursor, "vis": vis, "S": S,
+            "scroll": (d.get("scrollOffsetX", 0), d.get("scrollOffsetY", 0)),
+        })
+    return docs
+
+
+def _css_path(doc, i):
+    parts = []
+    while i is not None and i >= 0:
+        nm = doc["name"][i].lower()
+        if doc["type"][i] != 1 or nm in ("html", "body"):
+            break
+        a = doc["attrs"][i]
+        if a.get("id"):
+            parts.insert(0, "#" + a["id"])
+            return " > ".join(parts)
+        p = doc["parent"][i]
+        sibs = [j for j in doc["children"].get(p, []) if doc["name"][j] == doc["name"][i]]
+        parts.insert(0, nm + (f":nth-of-type({sibs.index(i) + 1})" if len(sibs) > 1 else ""))
+        i = p
+    return ("body > " + " > ".join(parts)) if parts else "body"
+
+
+def snapshot(pg, max_n=200):
+    """Interactive elements from the AX tree, plus pointer/click-listener elements with no
+    interactive role, in document order. Each: role, name, value, states, backendNodeId,
+    selector (informational), inViewport, nth (among equal role+name in the AX tree)."""
+    docs = _dom_snapshot(pg)
+    ax = _ax_nodes(pg, _must_cover(docs))
+    by_backend = {}
+    nth_count = {}
+    for n in ax:
+        bid = n.get("backendDOMNodeId")
+        if not bid:
+            continue
+        role = _ax_val(n.get("role")) or ""
+        name = " ".join((_ax_val(n.get("name")) or "").split())
+        props = {p["name"]: _ax_val(p.get("value")) for p in n.get("properties", [])}
+        key = (role, name)
+        nth = nth_count.get(key, 0)
+        nth_count[key] = nth + 1
+        by_backend[bid] = {"role": role, "name": name, "value": _ax_val(n.get("value")),
+                           "props": props, "nth": nth}
+    try:
+        vp = pg.c.call("Page.getLayoutMetrics").get("cssLayoutViewport", {})
+        vw, vh = vp.get("clientWidth", 0), vp.get("clientHeight", 0)
+    except Exception:
+        vw = vh = 0
+
+    picked = []
+    for doc in docs:
+        children = {}
+        for i, p in enumerate(doc["parent"]):
+            children.setdefault(p, []).append(i)
+        doc["children"] = children
+        main_doc = doc["i"] == 0
+        cand = {}          # node index -> source ("ax" | "click")
+        for i in range(doc["count"]):
+            if doc["type"][i] != 1 or i not in doc["box"]:
+                continue
+            b = doc["box"][i]
+            if b[2] <= 0 or b[3] <= 0 or doc["vis"].get(i) == "hidden":
+                continue
+            info = by_backend.get(doc["backend"][i])
+            if info and info["role"] not in NOT_TARGETS and (
+                    info["role"] in INTERACTIVE or info["props"].get("focusable")):
+                cand[i] = "ax"
+                continue
+            nm = doc["name"][i]
+            if nm in ("HTML", "BODY"):
+                continue
+            p = doc["parent"][i]
+            pointer = doc["cursor"].get(i) == "pointer" and doc["cursor"].get(p) != "pointer"
+            if pointer or i in doc["clickable"]:
+                cand[i] = "click-pointer" if pointer else "click"
+        # an element that holds other candidates is a container (a delegating React root,
+        # a tree whose items are listed): keep the items, drop the container — unless it is
+        # a real AX widget. Likewise drop click-only nodes inside an AX widget (MUI's
+        # div.MuiTreeItem-content inside li[role=treeitem]).
+        has_desc, in_ax = set(), set()
+        for i in cand:
+            p = doc["parent"][i]
+            while p is not None and p >= 0:
+                has_desc.add(p)
+                if cand.get(p) == "ax":
+                    in_ax.add(i)
+                p = doc["parent"][p]
+        sx, sy = doc["scroll"]
+        for i, src in cand.items():
+            if src != "ax" and (i in has_desc or i in in_ax):
+                continue
+            bid = doc["backend"][i]
+            info = by_backend.get(bid)
+            b = doc["box"][i]
+            if src == "ax":
+                role, name, nth = info["role"], info["name"], info["nth"]
+                props, value = info["props"], info["value"]
+            else:
+                role, props, value, nth = CLICKABLE, {}, None, None
+                name = (info or {}).get("name") or _node_text(doc, i)
+            states = {}
+            for k in STATE_KEYS:
+                v = props.get(k)
+                if v is None or (k in ("disabled", "required") and not v):
+                    continue
+                if v in ("true", "false"):
+                    v = v == "true"
+                states[k] = v
+            in_vp = bool(main_doc and vw and b[1] + b[3] > sy and b[1] < sy + vh
+                         and b[0] + b[2] > sx and b[0] < sx + vw)
+            in_main = _under(doc, i, lambda j: doc["name"][j] == "MAIN" or doc["attrs"][j].get("role") == "main")
+            entry = {"role": role, "name": (name or "")[:70], "value": value, "states": states,
+                     "backendNodeId": bid, "selector": _css_path(doc, i), "inViewport": in_vp,
+                     "nth": nth, "_main": in_main}
+            if name and len(name) > 70:
+                entry["nameFull"] = name          # the ref fallback matches the whole name
+            if not main_doc:
+                entry["frame"] = True             # inside an iframe: not actionable by ref
+            picked.append(((doc["i"], i), entry))
+    picked.sort(key=lambda x: x[0])
+    els = [e for _, e in picked]
+    if max_n and len(els) > max_n:
+        rank = lambda e: 0 if e["inViewport"] else (1 if e["_main"] else 2)
+        keep = sorted(range(len(els)), key=lambda k: (rank(els[k]), k))[:max_n]
+        els = [els[k] for k in sorted(keep)]
+    for k, e in enumerate(els):
+        e.pop("_main", None)
+        e["ref"] = k
+    return els
+
+
+def _under(doc, i, pred):
+    p = doc["parent"][i]
+    while p is not None and p >= 0:
+        if pred(p):
+            return True
+        p = doc["parent"][p]
+    return False
+
+
+def _node_text(doc, i, limit=70):
+    out = []
+    stack = list(reversed(doc["children"].get(i, [])))
+    while stack and sum(len(x) for x in out) < limit * 2:
+        j = stack.pop()
+        if doc["type"][j] == 3:
+            out.append(doc["S"](doc["value"][j]))
+        elif doc["name"][j] not in ("SCRIPT", "STYLE"):
+            stack.extend(reversed(doc["children"].get(j, [])))
+    return " ".join(" ".join(out).split())[:limit]
+
+
+def ref_locator(pg, entry, label):
+    """A Locator for a saved snapshot entry: the original node when it still exists,
+    else its role+exact name (+nth). Returns (locator, refound). Raises NotFound."""
+    if entry.get("frame"):
+        raise DomError(f"{label} is inside an iframe — chromectl acts on the main frame only; "
+                       f"open the frame's URL in its own tab to act on it", "bad-args")
+    bid = entry.get("backendNodeId")
+    if bid:
+        loc = by_backend(pg, bid, label)
+        if loc.find():
+            return loc, False
+    role, name, nth = entry.get("role"), entry.get("nameFull") or entry.get("name"), entry.get("nth")
+    if role and role != CLICKABLE and nth is not None:
+        hits = role_matches(pg, role, name, exact=True)
+        if nth < len(hits):
+            bid2 = hits[nth][0]
+            return by_backend(pg, bid2, label + " (re-found by role+name)"), True
+    raise NotFound(f"{label} is gone — the page changed; run `snapshot` again")
+
+
+# --------------------------------------------------------------------------
+# tree helper
+# --------------------------------------------------------------------------
+EXPAND_ROLES = ("treeitem", "menuitem", "button", "link")
+
+
+def _segment_match(pg, seg, scope):
+    """Best AX node for one path segment: an exact (folded) name beats a substring,
+    and with a scope only descendants of the previous item count."""
+    for role in EXPAND_ROLES:
+        hits = [h for h in role_matches(pg, role, seg) if _has_box(pg, h[0])]
+        if scope is not None:
+            hits = [h for h in hits if h[0] != scope and pg.call_on(scope, JS_CONTAINS, ("node", h[0]))]
+        if hits:
+            exact = [h for h in hits if _fold(h[1]) == _fold(seg)]
+            return role, (exact or hits)[0]
+    return None, None
+
+
+def expand_path(pg, segments, timeout_ms):
+    """Open a menu tree level by level: each segment is found under the previous one;
+    a collapsed item is clicked open, an open one left alone, the last one clicked.
+    Returns the steps taken. Raises NotFound naming the segment that never appeared."""
+    steps, scope = [], None
+    for k, seg in enumerate(segments):
+        last = k == len(segments) - 1
+        deadline = time.time() + timeout_ms / 1000
+        while True:
+            role, hit = _segment_match(pg, seg, scope)
+            if hit or time.time() >= deadline:
+                break
+            time.sleep(POLL)
+        if not hit:
+            where = f" under {segments[k - 1]!r}" if k else ""
+            raise NotFound(f"no tree/menu item named {seg!r}{where}")
+        bid, name, props = hit
+        expanded = props.get("expanded")
+        loc = by_backend(pg, bid, f"{role} {name!r}")
+        if last:
+            click(pg, loc, timeout_ms)
+            action = "clicked"
+        elif expanded is True:
+            action = "already-expanded"
+        else:
+            click(pg, loc, timeout_ms)
+            action = "expanded" if expanded is False else "clicked"
+        steps.append({"segment": seg, "role": role, "name": name, "action": action})
+        scope = bid if role == "treeitem" else None
+    return steps

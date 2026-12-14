@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
 authors = []
-keywords = ["chrome", "chromium", "cdp", "devtools", "automation", "agent", "cli", "playwright", "lighthouse", "headless"]
+keywords = ["chrome", "chromium", "cdp", "devtools", "automation", "agent", "cli", "lighthouse", "headless"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Environment :: Console",
@@ -30,7 +30,6 @@ classifiers = [
 dependencies = [
     "websocket-client>=1.7",
     "rich>=13",
-    "playwright>=1.40",
     "readability-lxml>=0.8",
     "markdownify>=0.11",
     "lxml_html_clean>=0.1",

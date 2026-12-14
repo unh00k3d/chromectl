@@ -1,0 +1,81 @@
+<!doctype html>
+<html lang="tr">
+<head><meta charset="utf-8"><title>spa fixture</title>
+<style>
+  .row { cursor: pointer; padding: 2px 4px; }
+  ul[role=tree], ul[role=group] { list-style: none; margin: 0; padding-left: 16px; }
+  #card, [data-action] { cursor: pointer; width: 200px; padding: 8px; border: 1px solid #ccc; margin: 4px 0; }
+  [role=listbox] { border: 1px solid #999; }
+</style></head>
+<body>
+  <div id="app"><div class="spinner" role="progressbar" aria-busy="true">React Version: 17.0.2</div></div>
+  <div id="res">idle</div>
+  <script>
+    const $ = id => document.getElementById(id);
+    const sleep = ms => new Promise(r => setTimeout(r, ms));
+    const KIDS = {
+      'Yönetsel İşlemler': ['Raporlar', 'İş Akışı'],
+      'İş Akışı': ['Onay Ekranı', 'Taslaklar'],
+      'Ayarlar': ['Profil'],
+    };
+    function item(label) {
+      const li = document.createElement('li');
+      li.setAttribute('role', 'treeitem');
+      li.dataset.label = label;
+      if (KIDS[label]) li.setAttribute('aria-expanded', 'false');
+      const row = document.createElement('div'); row.className = 'row'; row.textContent = label;
+      li.appendChild(row);
+      return li;
+    }
+    function render() {
+      $('app').innerHTML = `
+        <nav><ul role="tree" id="tree" aria-label="Menü"></ul></nav>
+        <main>
+          <div role="combobox" id="combo" tabindex="0" aria-expanded="false" aria-controls="lb">Choose fruit</div>
+          <ul role="listbox" id="lb" hidden><li role="option">Apple</li><li role="option">Pear</li></ul>
+          <div id="card"><span>Open</span> <b>Card</b></div>
+          <div data-action="tile">Delegated Tile</div>
+          <div role="checkbox" tabindex="0" aria-checked="false" id="cb">Remember me</div>
+          <button role="switch" aria-checked="true" id="sw">Dark mode</button>
+          <a href="#/b" id="hash">Go B</a>
+          <div id="host"></div>
+        </main>`;
+      const tree = $('tree');
+      tree.append(item('Yönetsel İşlemler'), item('Ayarlar'));
+      // MUI v4 style: a toggle needs a real mousedown followed by a click (bare el.click() is ignored)
+      let down = null;
+      tree.addEventListener('mousedown', e => { down = e.target.closest('li[role=treeitem]'); });
+      tree.addEventListener('click', e => {
+        const li = e.target.closest('li[role=treeitem]');
+        if (!li || li !== down) return;
+        down = null;
+        const label = li.dataset.label;
+        $('res').textContent = label;
+        if (!KIDS[label]) return;
+        if (li.getAttribute('aria-expanded') === 'false') {
+          const g = document.createElement('ul'); g.setAttribute('role', 'group');
+          for (const k of KIDS[label]) g.appendChild(item(k));
+          li.appendChild(g); li.setAttribute('aria-expanded', 'true');
+          if (label === 'Yönetsel İşlemler' && !$('news'))   // shifts later siblings' nth-of-type
+            { const n = item('Duyurular'); n.id = 'news'; tree.prepend(n); }
+        } else {
+          li.querySelector('[role=group]').remove(); li.setAttribute('aria-expanded', 'false');
+        }
+      });
+      $('combo').addEventListener('click', () => { $('lb').hidden = false; $('combo').setAttribute('aria-expanded', 'true'); });
+      $('lb').addEventListener('click', e => { const o = e.target.closest('[role=option]'); if (o) $('res').textContent = 'option:' + o.textContent; });
+      $('card').addEventListener('click', () => { $('res').textContent = 'card'; });
+      // React-17 style delegation: the only listener sits on the root container
+      $('app').addEventListener('click', e => { if (e.target.closest('[data-action]')) $('res').textContent = 'tile'; });
+      $('cb').addEventListener('click', () => { const c = $('cb'); c.setAttribute('aria-checked', c.getAttribute('aria-checked') === 'true' ? 'false' : 'true'); });
+      const sh = $('host').attachShadow({mode: 'open'});
+      sh.innerHTML = '<button id="sbtn">Shadow Btn</button>';
+      sh.getElementById('sbtn').addEventListener('click', () => { $('res').textContent = 'shadow'; });
+    }
+    (async () => {
+      for (let i = 0; i < 4; i++) { await fetch('/data.json?n=' + i); await sleep(300); }
+      render();
+    })();
+  </script>
+</body>
+</html>

@@ -17,10 +17,10 @@ npm i -g lighthouse                                       # optional — only fo
 ```
 
 pipx puts the CLI on your PATH in an isolated env and pulls all Python deps
-(`websocket-client`, `rich`, `playwright`, `readability-lxml`, `markdownify`).
-**No `playwright install` needed** — the interaction commands *attach* to your Chrome
-over CDP rather than launching their own browser. Playwright and the read/markdown
-libs are imported lazily, so the core commands stay fast.
+(`websocket-client`, `rich`, `readability-lxml`, `markdownify`). There is no browser
+driver to install: every command, element interaction included, speaks the DevTools
+Protocol to your Chrome directly. The read/markdown libs are imported lazily, so the
+core commands stay fast.
 
 ### Fast by default
 
@@ -237,13 +237,16 @@ chromectl perf --attach example --reload                  # measure an existing 
 chromectl lighthouse https://example.com --preset desktop # full Lighthouse audit (needs the CLI)
 chromectl lighthouse https://example.com --categories performance,seo --out report.json
 
-# --- robust interaction via Playwright-over-CDP (Tier 2) ---
+# --- robust interaction: auto-waiting element commands (Tier 2) ---
 chromectl snapshot example                                # list interactive elements + save refs
 chromectl click example --role button --name "Sign in"    # click by ARIA role + name
 chromectl click example --ref 3                           # click element #3 from last snapshot
 chromectl click example --text "Add to cart"              # click by visible text
 chromectl fill example "ada@x.com" --selector "#email" --enter   # fill + submit (auto-waits)
 chromectl hover example --selector ".menu"                # hover (reveals submenus)
+
+chromectl expand example --path "Admin > Workflow > Approvals"   # open a menu tree level by level
+chromectl goto example https://app.example/ --wait networkidle      # SPA: wait for the app, not load
 
 # --- interaction / emulation (Tier 1) ---
 chromectl resize example 390 844 --mobile --shot m.png   # viewport + full-page screenshot
@@ -332,13 +335,17 @@ This defeats common fingerprint checks, not a determined adversary — CDP attac
 itself still has side-channels.
 
 ### Interaction (Tier 2) — how it works
-`snapshot`/`click`/`fill`/`hover` use **Playwright attached to your Chrome over CDP**
-(`connect_over_cdp`) — no separate browser is launched. You get Playwright's
-auto-waiting and actionability checks (waits for the element to exist, be visible, and
-be stable before acting) instead of hand-rolled timing. `snapshot` saves its refs to
-`~/.chromectl/snaps/<host>-<port>.json` so `--ref N` works in a later, separate command
-(the stateless equivalent of the MCP's element uids) — per instance, so two browsers
-never clobber each other's refs, and never in your working directory. `snapshot --json`
+`snapshot`/`click`/`fill`/`hover`/`wait` run on chromectl's own element engine
+(`chromectl/dom.py`) over plain CDP — no Playwright, no second browser. Before acting it
+waits for the element to exist, be visible, enabled and stable, scrolls it in, and checks
+nothing covers it (an overlay fails as "obscured by <div.backdrop>" instead of being
+clicked). Clicks are real mouse events (move, press, release), so widgets that listen for
+mousedown — MUI trees, menus — respond. Its helper scripts run in an isolated world the
+page cannot see, and it never writes to the page's DOM. `snapshot` reads the accessibility tree (plus clickable
+elements with no role), and saves its refs to `~/.chromectl/snaps/<instance>-<tab-id>.json`
+so `--ref N` works in a later, separate command — per instance and per tab, so another
+caller never clobbers your refs (`--no-save` lists without saving), and never in your
+working directory. A ref remembers its node and its role+name, so it survives re-renders. `snapshot --json`
 returns the same elements inline. Locate an element by any of: `--ref`, `--selector`,
 `--text`, or `--role`+`--name`.
 
@@ -428,6 +435,7 @@ they never touch your own instances. They skip cleanly when no Chrome is on PATH
 
 ## Layout
 - `chromectl/cli.py` — the CLI.
+- `chromectl/dom.py` — the element engine (locators, actionability, real input, AX snapshot).
 - `chromectl/SKILL.md` — the agent skill, installed by `chromectl skill install`.
 - `chromectl/protocol.json` — bundled CDP schema used by `chromectl proto`/`cheat` (falls back to live).
 - `chromectl/proxyrelay.py` — the local relay that adds proxy credentials upstream.

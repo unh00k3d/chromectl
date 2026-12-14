@@ -76,6 +76,25 @@ chromectl -i work run --step 'open https://site/login' \
 Add `--json` to the `run` itself (not to the steps) to get every step's result back
 as one array — see below.
 
+## SPAs and custom widgets
+
+React/MUI/Angular apps render after the load event and build their controls from ARIA
+widgets and delegated handlers rather than native tags. The reliable loop:
+
+1. **Wait for the app, not the load event:** `goto URL --wait networkidle`, or
+   `goto URL --wait-for-text "Dashboard"` (or a separate `wait --text …`). A `hint` in the
+   output means the page still looks unrendered.
+2. **`snapshot`.** It reads the accessibility tree, so treeitems, options, checkboxes,
+   switches and clickable divs show up with their state. A collapsed tree item reads
+   `treeitem "Reports" [collapsed]`: click it to open it.
+3. **Act by role or text**, which re-resolves on every call:
+   `click --role treeitem --name "Reports"`, `click --text "Save"`. `--ref N` survives
+   re-renders too, and fails with "run `snapshot` again" once its element is gone.
+   For a menu tree: `expand --path "Admin > Workflow > Approvals"`.
+4. **eval reads, never clicks.** A synthetic `el.click()` skips the mousedown/focus events
+   that many widgets listen to; chromectl's `click` sends real mouse events.
+   `eval` tolerates re-declared `const`/`let`, and `eval --file x.js` avoids shell quoting.
+
 ## Looking less like automation (`--stealth` + `hook`)
 
 Sites read a handful of signals to tell they're talking to an automated/headless
@@ -334,8 +353,8 @@ Release downloads are verified against the SHA256SUMS.
 | `cheat (commands)` | `--json` | print the entire command surface in one call (agent-friendly) |
 | `open` | `<url> --json` | open a new tab at URL |
 | `close` | `<target> --json` | close a tab |
-| `goto (nav)` | `[target] <url> --json --timeout TIMEOUT` | navigate a tab to URL |
-| `eval (js)` | `[target] js... --json` | run JavaScript in a tab |
+| `goto (nav)` | `[target] <url> --json --timeout TIMEOUT --wait {load,domcontentloaded,networkidle,none} --wait-for-text STR --wait-for-selector CSS` | navigate a tab to URL |
+| `eval (js)` | `[target] js... --json --file PATH` | run JavaScript in a tab |
 | `html` | `[target] --json --out OUT --max MAX` | dump a tab's HTML |
 | `text` | `[target] --json` | dump a tab's visible text |
 | `cookies` | `[target] --json --set NAME=VALUE --delete NAME --clear --url URL --domain DOMAIN` | list, set, delete or clear cookies |
@@ -348,10 +367,11 @@ Release downloads are verified against the SHA256SUMS.
 | `fill-form` | `<target> --json --set sel=value --submit SELECTOR --enter --timeout TIMEOUT` | fill multiple fields, optionally submit |
 | `perf` | `[url] --attach TARGET --reload --wait WAIT --out OUT` | measure Core Web Vitals (+ optional trace) |
 | `lighthouse (lh)` | `<url> --categories CATEGORIES --preset {desktop,mobile} --out OUT` | run a Lighthouse audit (needs `npm i -g lighthouse`) |
-| `snapshot (snap)` | `[target] --json --out OUT` | list interactive elements (Playwright); saves refs |
-| `click` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --timeout TIMEOUT` | click an element (Playwright auto-wait) |
-| `fill` | `<target> value... --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --timeout TIMEOUT --enter` | fill an input/textarea (Playwright) |
-| `hover` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --timeout TIMEOUT` | hover an element (Playwright) |
+| `snapshot (snap)` | `[target] --json --out OUT --no-save --max MAX` | list interactive elements; saves refs |
+| `expand` | `[target] --json --path "A > B > C" --timeout TIMEOUT` | open a tree/menu by names, level by level: --path "A > B > C" |
+| `click` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --timeout TIMEOUT` | click an element (auto-waits until actionable) |
+| `fill` | `<target> value... --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --timeout TIMEOUT --enter` | fill an input, textarea, contenteditable or select |
+| `hover` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --timeout TIMEOUT` | hover an element |
 | `emulate` | `[target] --json --width WIDTH --height HEIGHT --scale SCALE --mobile --geo LAT,LON --throttle {offline,slow-3g,fast-3g,4g,none} --color {light,dark} --ua UA --shot PATH --hold --clear` | device/geo/network/color-scheme/UA emulation |
 | `resize` | `[target] <width> <height> --json --scale SCALE --mobile --shot PATH --hold` | set viewport size (device metrics) |
 | `press` | `<target> keys... --json --selector SELECTOR` | press key(s): Enter, Tab, ArrowDown, a, … |
