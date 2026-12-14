@@ -65,12 +65,31 @@ Prefer these over `html` — they cost a fraction of the tokens:
 ## Acting on a page
 
 Locate an element by **`--ref N`** (from `snapshot`), `--selector CSS`,
-`--text STR`, or `--role ROLE --name STR`. `click`/`fill`/`hover` go through
-Playwright attached over CDP, so they auto-wait for the element to be visible and
-actionable — no manual sleeps.
+`--text STR`, or `--role ROLE --name STR`. `click`/`fill`/`hover` auto-wait for the
+element to be visible, enabled, stable and uncovered, then send real mouse/keyboard
+events — no manual sleeps.
 
 Make waiting explicit rather than sleeping: `wait --selector X`, `--text X`,
 `--url X`, `--gone`, or `--network-idle`.
+
+## SPAs and custom widgets
+
+React/MUI/Angular apps render after the load event and build their controls from ARIA
+widgets and delegated handlers rather than native tags. The reliable loop:
+
+1. **Wait for the app, not the load event:** `goto URL --wait networkidle`, or
+   `goto URL --wait-for-text "Dashboard"` (or a separate `wait --text …`). A `hint` in the
+   output means the page still looks unrendered.
+2. **`snapshot`.** It reads the accessibility tree, so treeitems, options, checkboxes,
+   switches and clickable divs show up with their state. A collapsed tree item reads
+   `treeitem "Reports" [collapsed]`: click it to open it.
+3. **Act by role or text**, which re-resolves on every call:
+   `click --role treeitem --name "Reports"`, `click --text "Save"`. `--ref N` survives
+   re-renders too, and fails with "run `snapshot` again" once its element is gone.
+   For a menu tree: `expand --path "Admin > Workflow > Approvals"`.
+4. **eval reads, never clicks.** A synthetic `el.click()` skips the mousedown/focus events
+   that many widgets listen to; chromectl's `click` sends real mouse events.
+   `eval` tolerates re-declared `const`/`let`, and `eval --file x.js` avoids shell quoting.
 
 ## Sessions and state
 

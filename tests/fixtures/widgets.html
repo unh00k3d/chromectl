@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>widgets fixture</title>
+<style>
+  #cover { position: fixed; left: 0; top: 400px; width: 400px; height: 80px; background: rgba(0,0,0,.3); }
+  #under { position: absolute; left: 20px; top: 420px; }
+  @keyframes slide { from { transform: translateX(0); } to { transform: translateX(300px); } }
+  #mover { animation: slide 0.7s linear infinite; width: 80px; }
+  #tall { height: 3000px; background: #def; }
+</style></head>
+<body>
+  <h1>Widgets</h1>
+  <div id="res">idle</div>
+  <input id="ctl" type="text" placeholder="controlled" value="seed">
+  <div id="mirror"></div>
+  <div id="hov" style="width:120px;height:30px;background:#eee">hover me</div>
+  <div id="hovres"></div>
+  <button id="save" type="button">Save Changes</button>
+  <div class="wrap"><div><span id="deep">Deep Label</span></div></div>
+  <select id="sel"><option value="a">Alpha</option><option value="b">Beta</option></select>
+  <div id="bye">going away</div>
+  <form id="f" onsubmit="event.preventDefault();document.getElementById('res').textContent='submitted:'+document.getElementById('q').value;">
+    <input id="q" name="q" type="text">
+  </form>
+  <button id="mover" type="button">Mover</button>
+  <button id="longname" type="button" aria-label="Approve the quarterly budget reconciliation report for the north-west regional branch office">Approve</button>
+  <div id="ist">İSTANBUL ŞUBESİ</div>
+  <iframe id="frm" srcdoc="<button id=fb>Frame Btn</button>" style="width:200px;height:60px"></iframe>
+  <div id="tall">tall</div>
+  <button id="under" type="button">Under</button>
+  <div id="cover"></div>
+  <script>
+    const $ = id => document.getElementById(id);
+    // React-style controlled input: state follows the `input` event only
+    let state = $('ctl').value;
+    $('ctl').addEventListener('input', e => { state = e.target.value; $('mirror').textContent = state; });
+    $('hov').addEventListener('mouseenter', () => { $('hovres').textContent = 'hovered'; });
+    $('save').addEventListener('click', () => { $('res').textContent = 'saved'; });
+    $('deep').addEventListener('click', () => { $('res').textContent = 'deep'; });
+    $('longname').addEventListener('click', () => { $('res').textContent = 'long'; });
+    $('ist').addEventListener('click', () => { $('res').textContent = 'ist'; });
+    $('tall').addEventListener('click', () => { $('res').textContent = 'tall'; });
+    $('under').addEventListener('click', () => { $('res').textContent = 'under'; });
+    setTimeout(() => { const d = document.createElement('div'); d.id = 'later'; d.textContent = 'Arrived Later'; document.body.appendChild(d); }, 600);
+    setTimeout(() => { $('bye').remove(); }, 600);
+    setTimeout(() => { fetch('/data.json').then(r => r.json()).then(() => { window.__fetched = true; }); }, 300);
+  </script>
+</body>
+</html>

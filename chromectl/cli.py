@@ -33,6 +33,8 @@ from urllib.parse import urlsplit
 
 import websocket  # websocket-client
 
+from . import dom
+
 # Lazy rich. Importing rich costs ~30-40ms and is only ever needed to render for
 # a human. Agents run with --json and never touch it, so we defer every rich
 # import until something actually prints. `console`/`err` are proxies that build
@@ -462,36 +464,6 @@ def connect(host, port, match, require_page=True):
                 break
         return c, t
     return CDP(ws), t
-
-
-def _pw_page_for(a, browser):
-    """Resolve a target to a Playwright page — by unique CDP target id first
-    (so identical URLs don't collide), then by URL, then _find_page."""
-    tid, url = None, ""
-    try:
-        t = resolve(a.host, a.port, a.target)
-        tid, url = t.get("id"), t.get("url", "")
-    except (UserError, SystemExit):
-        pass
-    pairs = [(c, pg) for c in browser.contexts for pg in c.pages]
-    if tid and tid != "browser":
-        for c, pg in pairs:
-            try:
-                s = c.new_cdp_session(pg)
-                got = s.send("Target.getTargetInfo")["targetInfo"]["targetId"]
-                s.detach()
-                if got == tid:
-                    return pg
-            except Exception:
-                pass
-    if url:
-        for _, pg in pairs:
-            if pg.url == url:
-                return pg
-        for _, pg in pairs:
-            if url in pg.url or pg.url in url:
-                return pg
-    return _find_page(browser, a.target)
 
 
 # --------------------------------------------------------------------------
@@ -1199,46 +1171,154 @@ def cmd_close(a):
                 lambda: console.print(f"[green]closed[/green] {t.get('url','')}"))
 
 
+READY_JS = r"""(() => {
+  const text = ((document.body && document.body.innerText) || '').trim().length;
+  const controls = document.querySelectorAll(
+    'a[href],button,input:not([type=hidden]),select,textarea,[role],[tabindex],[contenteditable]').length;
+  const busy = !!document.querySelector('[aria-busy=true],[role=progressbar]');
+  return {text, controls, busy};
+})()"""
+
+BUSY_JS = r"""!!document.querySelector(
+  '[aria-busy=true],[role=progressbar],[class*=spinner i],[class*=loading i],[class*=Progress]')"""
+
+UNRENDERED_HINT = "page looks unrendered (SPA?) — try: chromectl wait --network-idle"
+
+
+def _readiness_hint(pg):
+    """A one-line hint when the page looks like an SPA shell that hasn't rendered yet:
+    a busy/progress indicator, or almost no text and nothing to interact with."""
+    try:
+        r = pg.eval(READY_JS) or {}
+    except Exception:
+        return None
+    if r.get("busy") or (r.get("text", 0) < 100 and r.get("controls", 0) == 0):
+        return UNRENDERED_HINT
+    return None
+
+
+GOTO_EVENTS = {"load": "Page.loadEventFired", "networkidle": "Page.loadEventFired",
+               "domcontentloaded": "Page.domContentEventFired"}
+
+
 def cmd_goto(a):
     c, t = connect(a.host, a.port, a.target)
+    pg = dom.Page(c)
     try:
         c.call("Page.enable")
-        loaded = threading.Event()
-        c.call("Page.navigate", {"url": a.url})
-        # drain buffered + wait briefly for load event
         deadline = time.time() + a.timeout
-        seen = list(c.buf); c.buf.clear()
-        for m in seen:
-            if m.get("method") == "Page.loadEventFired":
-                loaded.set()
-        while not loaded.is_set() and time.time() < deadline:
+        remaining_ms = lambda: max(0.0, (deadline - time.time()) * 1000)
+        tracker = dom.NetworkTracker(pg) if a.wait == "networkidle" else None   # before navigating
+        nav = c.call("Page.navigate", {"url": a.url})
+        # A same-document navigation (a hash route) has no loader and fires no load event.
+        same_doc = not nav.get("loaderId") and not nav.get("errorText")
+        loaded = same_doc
+        if not same_doc and a.wait != "none":
+            want = GOTO_EVENTS[a.wait]
+            for m in pg.events(deadline):
+                if m is None:
+                    continue
+                if tracker:
+                    tracker.feed(m)
+                if m.get("method") == want:
+                    loaded = True
+                    break
+        out = {"ok": True, "url": a.url, "from": t.get("url", ""), "loaded": loaded,
+               "sameDocument": same_doc}
+        if nav.get("errorText"):
+            out["error"] = nav["errorText"]
+        if tracker and loaded:
             try:
-                m = c.q.get(timeout=0.3)
-            except queue.Empty:
-                continue
-            if m.get("method") == "Page.loadEventFired":
-                loaded.set()
-        return emit(a, {"ok": True, "url": a.url, "from": t.get("url", ""),
-                        "loaded": loaded.is_set()},
-                    lambda: console.print(
-                        f"[green]navigated[/green] {t.get('url','')} → {a.url}"
-                        f" {'(loaded)' if loaded.is_set() else '(load not confirmed)'}"))
+                dom.wait_network_idle(pg, remaining_ms(), tracker=tracker)
+                out["networkIdle"] = True
+            except dom.DomError:
+                out["networkIdle"] = False
+        try:
+            if a.wait_for_text:
+                dom.wait_text(pg, a.wait_for_text, False, remaining_ms())
+            if a.wait_for_selector:
+                dom.wait_selector(pg, a.wait_for_selector, False, remaining_ms())
+        except dom.JSError as e:
+            raise UserError(str(e), "bad-args")
+        except dom.DomError as e:
+            raise UserError(f"navigated, but {e}", "timeout")
+        if not same_doc and a.wait != "none" and not (a.wait_for_text or a.wait_for_selector):
+            hint = _readiness_hint(pg)
+            if hint:
+                out["hint"] = hint
+
+        def render():
+            state = ("(same document)" if same_doc else
+                     "(loaded)" if loaded else "(load not confirmed)")
+            console.print(f"[green]navigated[/green] {t.get('url','')} → {a.url} {state}")
+            if out.get("hint"):
+                console.print(f"[dim]{out['hint']}[/dim]")
+
+        return emit(a, out, render)
     finally:
-        c.close()
+        try:
+            pg.close()
+        finally:
+            c.close()
+
+
+def _js_raise(r):
+    if "exceptionDetails" in r:
+        ex = r["exceptionDetails"]
+        raise UserError(ex.get("exception", {}).get("description", ex.get("text", "")), "js-exception")
+
+
+def _eval_value(c, expr):
+    """Evaluate in replMode — top-level let/const may be re-declared across calls, as in
+    the DevTools console — and return the value. replMode hands back a top-level promise
+    unresolved even with awaitPromise, so await it explicitly."""
+    params = {"expression": expr, "returnByValue": False, "awaitPromise": True,
+              "userGesture": True, "replMode": True, "objectGroup": "chromectl-eval"}
+    try:
+        r = c.call("Runtime.evaluate", params)
+    except CDPError:                       # a Chrome without replMode
+        params.pop("replMode")
+        r = c.call("Runtime.evaluate", params)
+    _js_raise(r)
+    res = r["result"]
+    try:
+        if res.get("subtype") == "promise":
+            r = c.call("Runtime.awaitPromise", {"promiseObjectId": res["objectId"],
+                                                "returnByValue": True})
+            _js_raise(r)
+            res = r["result"]
+        elif res.get("objectId"):
+            r = c.call("Runtime.callFunctionOn", {"functionDeclaration": "function(){return this}",
+                                                  "objectId": res["objectId"], "returnByValue": True})
+            if "exceptionDetails" not in r:
+                res = {**r["result"], "description": res.get("description")}
+    finally:
+        try:
+            c.call("Runtime.releaseObjectGroup", {"objectGroup": "chromectl-eval"}, timeout=5)
+        except Exception:
+            pass
+    return res.get("value", res.get("description"))
 
 
 def cmd_eval(a):
+    if a.file:
+        if a.js:
+            raise UserError("give the script either inline or with --file, not both", "bad-args")
+        try:
+            with open(a.file) as f:
+                expr = f.read()
+        except OSError as e:
+            raise UserError(f"cannot read --file: {e}", "bad-args")
+    else:
+        js = list(a.js)
+        if not js and a.target:          # `eval EXPR`: a lone positional is the script
+            js, a.target = [a.target], ""
+        if not js:
+            raise UserError("give a JS expression, or --file script.js", "bad-args")
+        expr = " ".join(js)
     c, t = connect(a.host, a.port, a.target)
     try:
-        expr = " ".join(a.js)
-        r = c.call("Runtime.evaluate", {
-            "expression": expr, "returnByValue": True, "awaitPromise": True,
-            "userGesture": True,
-        })
-        if "exceptionDetails" in r:
-            ex = r["exceptionDetails"]
-            raise UserError(ex.get("exception", {}).get("description", ex.get("text", "")), "js-exception")
-        val = r["result"].get("value", r["result"].get("description"))
+        val = _eval_value(c, expr)
 
         def render():
             if isinstance(val, (dict, list)):
@@ -1279,8 +1359,18 @@ def cmd_text(a):
         r = c.call("Runtime.evaluate",
                    {"expression": "document.body.innerText", "returnByValue": True})
         txt = r["result"].get("value", "") or ""
-        return emit(a, {"ok": True, "chars": len(txt), "text": txt},
-                    lambda: console.print(txt))
+        out = {"ok": True, "chars": len(txt), "text": txt}
+        if len(txt.strip()) < 100:
+            busy = c.call("Runtime.evaluate", {"expression": BUSY_JS, "returnByValue": True})
+            if busy.get("result", {}).get("value"):
+                out["hint"] = UNRENDERED_HINT
+
+        def render():
+            console.print(txt)
+            if out.get("hint"):
+                err.print(f"[dim]{out['hint']}[/dim]")
+
+        return emit(a, out, render)
     finally:
         c.close()
 
@@ -1342,7 +1432,12 @@ def cmd_screenshot(a):
                               "height": css["height"], "scale": 1}
             params["captureBeyondViewport"] = True
         data = c.call("Page.captureScreenshot", params)["data"]
-        out = a.out or f"screenshot-{int(time.time())}.png"
+        if a.out:
+            out = a.out
+        else:                              # the temp dir, never litter the CWD
+            import tempfile
+            host = urlsplit(t.get("url", "")).hostname or "page"
+            out = os.path.join(tempfile.gettempdir(), f"{host}-{int(time.time() * 1000)}.png")
         with open(out, "wb") as f:
             f.write(base64.b64decode(data))
         return emit(a, {"ok": True, "out": os.path.abspath(out), "full": bool(a.full)},
@@ -1710,71 +1805,66 @@ def cmd_read(a):
 
 
 def cmd_wait(a):
-    import re
-    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
     what = ""
-    with sync_playwright() as p:
-        b = _connect_pw(p, a.host, a.port)
+    pg, t = _dom_page(a)
+    try:
         try:
-            page = _pw_page_for(a, b)
-            state = "hidden" if a.gone else "visible"
-            try:
-                if a.selector:
-                    what = f"selector {a.selector!r}" + (" gone" if a.gone else "")
-                    page.wait_for_selector(a.selector, state=state, timeout=a.timeout)
-                elif a.text:
-                    what = f"text {a.text!r}" + (" gone" if a.gone else "")
-                    page.get_by_text(a.text).first.wait_for(state=state, timeout=a.timeout)
-                elif a.url:
-                    what = f"url ~ {a.url!r}"
-                    page.wait_for_url(re.compile(re.escape(a.url)), timeout=a.timeout)
-                elif a.network_idle:
-                    what = "network idle"
-                    page.wait_for_load_state("networkidle", timeout=a.timeout)
-                else:
-                    raise UserError("specify --selector / --text / --url / --network-idle", "bad-args")
-            except PWTimeout:
-                raise UserError(f"timeout waiting for {what}", "timeout")
-            if a.json:
-                out_json({"ok": True, "waited": what, "url": page.url})
+            if a.selector:
+                what = f"selector {a.selector!r}" + (" gone" if a.gone else "")
+                dom.wait_selector(pg, a.selector, a.gone, a.timeout)
+            elif a.text:
+                what = f"text {a.text!r}" + (" gone" if a.gone else "")
+                dom.wait_text(pg, a.text, a.gone, a.timeout)
+            elif a.url:
+                what = f"url ~ {a.url!r}"
+                dom.wait_url(pg, a.url, a.timeout)
+            elif a.network_idle:
+                what = "network idle"
+                dom.wait_network_idle(pg, a.timeout)
             else:
-                console.print(f"[green]ready[/green] {what}  [dim]({page.url})[/dim]")
-        finally:
-            b.close()
+                raise UserError("specify --selector / --text / --url / --network-idle", "bad-args")
+        except dom.DomError as e:
+            kind = "bad-args" if isinstance(e, dom.JSError) else "timeout"
+            raise UserError(f"timeout waiting for {what}" if kind == "timeout" else str(e), kind)
+        url = pg.url()
+    finally:
+        _dom_close(pg)
+    if a.json:
+        out_json({"ok": True, "waited": what, "url": url})
+    else:
+        console.print(f"[green]ready[/green] {what}  [dim]({url})[/dim]")
 
 
 def cmd_fillform(a):
-    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
     fields = []
-    for s in a.set:
-        if "=" not in s:
-            raise UserError(f"bad --set {s!r} — use selector=value", "bad-args")
-        sel, val = s.split("=", 1)
+    for s_ in a.set:
+        if "=" not in s_:
+            raise UserError(f"bad --set {s_!r} — use selector=value", "bad-args")
+        sel, val = s_.split("=", 1)
         fields.append((sel, val))
     results, submitted, url = [], False, ""
-    with sync_playwright() as p:
-        b = _connect_pw(p, a.host, a.port)
-        try:
-            page = _pw_page_for(a, b)
-            for sel, val in fields:
-                try:
-                    page.fill(sel, val, timeout=a.timeout)
-                    results.append({"selector": sel, "ok": True})
-                except PWTimeout:
-                    results.append({"selector": sel, "ok": False})
-            if a.submit:
-                try:
-                    page.click(a.submit, timeout=a.timeout)
-                    submitted = True
-                except PWTimeout:
-                    results.append({"submit": a.submit, "ok": False})
-            elif a.enter and fields:
-                page.locator(fields[-1][0]).press("Enter")
+    pg, t = _dom_page(a)
+    try:
+        for sel, val in fields:
+            try:
+                dom.fill(pg, dom.by_selector(pg, sel), val, a.timeout)
+                results.append({"selector": sel, "ok": True})
+            except dom.DomError:
+                results.append({"selector": sel, "ok": False})
+        if a.submit:
+            try:
+                dom.click(pg, dom.by_selector(pg, a.submit), a.timeout)
                 submitted = True
-            page.wait_for_timeout(150)
-            url = page.url
-        finally:
-            b.close()
+            except dom.DomError:
+                results.append({"submit": a.submit, "ok": False})
+        elif a.enter and fields:
+            loc = dom.by_selector(pg, fields[-1][0])
+            _act("press Enter", lambda: dom.press_enter(pg, loc, a.timeout), loc)
+            submitted = True
+        time.sleep(0.15)
+        url = pg.url()
+    finally:
+        _dom_close(pg)
     if a.json:
         out_json({"fields": results, "submitted": submitted, "url": url})
         return
@@ -2084,185 +2174,212 @@ def cmd_lighthouse(a):
         console.print(f"[green]full report[/green] → {a.out}")
 
 
-# ---- Tier 2: Playwright-over-CDP interaction (lazy-imported) ----
+# ---- Tier 2: element interaction (native CDP engine, chromectl/dom.py) ----
 SNAP_DIR = os.path.expanduser("~/.chromectl/snaps")
 
 
-def _snap_file(a):
-    """Where `snapshot` parks its refs: per instance, never in the user's CWD.
+def _snap_file(a, target_id):
+    """Where `snapshot` parks its refs: per instance AND per tab, never in the CWD.
 
-    A single shared file in the working directory both littered whatever repo an
-    agent happened to be in and let two instances overwrite each other's refs.
+    One file per host-port let any other caller snapshotting the same browser (a
+    monitor, a walk logger, a second agent) silently replace the refs an agent was
+    holding, so its next `click --ref N` hit an element from someone else's snapshot.
     """
     os.makedirs(SNAP_DIR, exist_ok=True)
-    return os.path.join(SNAP_DIR, f"{getattr(a, 'host', 'localhost')}-{getattr(a, 'port', 9222)}.json")
-
-SNAPSHOT_JS = r"""() => {
-  function cssPath(el){
-    if(el.id) return '#'+CSS.escape(el.id);
-    const parts=[];
-    while(el && el.nodeType===1 && el!==document.body){
-      let sel=el.nodeName.toLowerCase();
-      const p=el.parentNode;
-      if(p){const sibs=Array.from(p.children).filter(c=>c.nodeName===el.nodeName);
-        if(sibs.length>1) sel+=':nth-of-type('+(sibs.indexOf(el)+1)+')';}
-      parts.unshift(sel); el=el.parentNode;
-    }
-    return parts.length ? ('body > '+parts.join(' > ')) : 'body';
-  }
-  const sel='a[href],button,input:not([type=hidden]),select,textarea,[role=button],[role=link],[role=tab],[role=menuitem],[contenteditable=""],[onclick]';
-  const roleMap={A:'link',BUTTON:'button',INPUT:'textbox',SELECT:'combobox',TEXTAREA:'textbox'};
-  const seen=new Set(), out=[];
-  for(const e of document.querySelectorAll(sel)){
-    const r=e.getBoundingClientRect(), s=getComputedStyle(e);
-    if(r.width<=0||r.height<=0||s.visibility==='hidden'||s.display==='none') continue;
-    const role=e.getAttribute('role')||roleMap[e.nodeName]||e.nodeName.toLowerCase();
-    const name=(e.getAttribute('aria-label')||e.innerText||e.value||e.placeholder||e.getAttribute('title')||'')
-      .replace(/\s+/g,' ').trim().slice(0,70);
-    const path=cssPath(e);
-    if(seen.has(path)) continue; seen.add(path);
-    out.push({role, name, selector: path});
-    if(out.length>=200) break;
-  }
-  return out;
-}"""
+    inst = getattr(a, "instance", None) or f"{getattr(a, 'host', 'localhost')}-{getattr(a, 'port', 9222)}"
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(inst))
+    return os.path.join(SNAP_DIR, f"{safe}-{target_id}.json")
 
 
-def _connect_pw(p, host, port):
-    return p.chromium.connect_over_cdp(f"http://{host}:{port}")
+def _dom_page(a):
+    """Connect to the target and wrap it for the element engine. Returns (dom.Page, target)."""
+    c, t = connect(a.host, a.port, a.target)
+    return dom.Page(c), t
 
 
-def _find_page(browser, match):
-    pages = [pg for c in browser.contexts for pg in c.pages]
-    if not pages:
-        raise CDPError("no pages open")
-    if not match:
-        cand = [pg for pg in pages if not pg.url.startswith(("chrome://", "devtools://"))]
-        return (cand or pages)[0]
-    ml = match.lower()
-    for pg in pages:
-        try:
-            title = pg.title()
-        except Exception:
-            title = ""
-        if ml in pg.url.lower() or ml in (title or "").lower():
-            return pg
-    raise CDPError(f"no page matching {match!r}")
+def _dom_close(pg):
+    try:
+        pg.close()
+    finally:
+        pg.c.close()
 
 
-def _locate(page, a):
-    """Return (locator, human-description) from --ref/--selector/--text/--role[--name]."""
+def _locate(pg, a, t):
+    """Return (dom.Locator, refound) from --ref/--selector/--text/--role[--name]."""
     if getattr(a, "ref", None) is not None:
-        snap = _snap_file(a)
+        snap = _snap_file(a, t["id"])
         if not os.path.exists(snap):
-            raise UserError("no saved snapshot — run `chromectl snapshot` first", "no-snapshot")
+            raise UserError("no saved snapshot for this tab — run `chromectl snapshot` first",
+                            "no-snapshot")
         data = json.load(open(snap))
         els = data.get("elements", [])
         if not (0 <= a.ref < len(els)):
             raise UserError(f"--ref {a.ref} out of range (0..{len(els)-1})", "bad-args")
         e = els[a.ref]
-        return page.locator(e["selector"]).first, f"ref {a.ref} ({e['role']} {e['name']!r})"
+        now = pg.url()
+        if data.get("url") and now and now != data["url"] and not getattr(a, "json", False):
+            err.print(f"[yellow]warning:[/yellow] the page changed since the snapshot "
+                      f"({data['url']} → {now})")
+        try:
+            return dom.ref_locator(pg, e, f"ref {a.ref} ({e['role']} {e['name']!r})")
+        except dom.DomError as ex:
+            raise UserError(str(ex), ex.kind)
     if getattr(a, "selector", None):
-        return page.locator(a.selector).first, f"selector {a.selector!r}"
+        return dom.by_selector(pg, a.selector), False
     if getattr(a, "role", None):
-        kw = {"name": a.name} if getattr(a, "name", None) else {}
-        return page.get_by_role(a.role, **kw).first, f"role={a.role} name={getattr(a,'name',None)!r}"
+        return dom.by_role(pg, a.role, getattr(a, "name", None), exact=getattr(a, "exact", False)), False
     if getattr(a, "text", None):
-        return page.get_by_text(a.text).first, f"text {a.text!r}"
+        return dom.by_text(pg, a.text), False
     raise UserError("specify a target element: --ref N | --selector CSS | --text STR | "
                     "--role ROLE [--name STR]", "bad-args")
 
 
+def _act(verb, fn, loc):
+    """Run an element action, turning engine errors into CLI errors."""
+    try:
+        fn()
+    except dom.JSError as e:
+        raise UserError(f"{verb} failed on {loc.desc}: {e}", "bad-args")
+    except dom.DomError as e:
+        if e.kind == "timeout":
+            raise UserError(f"{verb} timed out on {loc.desc} ({e})", "timeout")
+        raise UserError(str(e), e.kind)
+
+
+EMPTY_SNAPSHOT_HINT = ("0 interactive elements; if the page is still loading run "
+                       "`chromectl wait --network-idle`; if it uses custom widgets try `chromectl a11y`")
+
+
+def _state_label(st):
+    """`[collapsed]`, `[checked]`, `level 2` … for the snapshot table."""
+    bits = []
+    if "expanded" in st:
+        bits.append("expanded" if st["expanded"] else "collapsed")
+    for k in ("checked", "selected", "pressed"):
+        v = st.get(k)
+        if v is True:
+            bits.append(k)
+        elif v == "mixed":
+            bits.append(f"{k}=mixed")
+    if st.get("disabled"):
+        bits.append("disabled")
+    if "level" in st:
+        bits.append(f"level {st['level']}")
+    return ("[" + ", ".join(bits) + "]") if bits else ""
+
+
 def cmd_snapshot(a):
-    from playwright.sync_api import sync_playwright
-    with sync_playwright() as p:
-        b = _connect_pw(p, a.host, a.port)
+    pg, t = _dom_page(a)
+    try:
         try:
-            page = _pw_page_for(a, b)
-            els = page.evaluate(SNAPSHOT_JS)
-            url = page.url
-        finally:
-            b.close()
-    out = a.out or _snap_file(a)
-    with open(out, "w") as f:
-        json.dump({"url": url, "elements": els}, f, indent=2)
-    for i, e in enumerate(els):
-        e["ref"] = i
+            els = dom.snapshot(pg, a.max)
+        except dom.DomError as e:
+            raise UserError(str(e), e.kind)
+        url = pg.url() or t.get("url", "")
+    finally:
+        _dom_close(pg)
+    out = None
+    if not a.no_save:
+        out = a.out or _snap_file(a, t["id"])
+        with open(out, "w") as f:
+            json.dump({"url": url, "ts": time.time(), "targetId": t["id"], "elements": els}, f, indent=2)
 
     def render():
         tbl = Table(title=f"interactive elements · {url[:60]}", header_style="bold cyan")
         tbl.add_column("#", justify="right"); tbl.add_column("role")
-        tbl.add_column("name", max_width=48); tbl.add_column("selector", max_width=38, style="dim")
+        tbl.add_column("name", max_width=44); tbl.add_column("state", style="yellow")
+        tbl.add_column("selector", max_width=34, style="dim")
         for e in els:
-            tbl.add_row(str(e["ref"]), e["role"], e["name"] or "—", e["selector"])
+            tbl.add_row(str(e["ref"]), e["role"], e["name"] or "—", _state_label(e["states"]),
+                        e["selector"])
         console.print(tbl)
-        console.print(f"[dim]{len(els)} elements → refs saved to {out}. "
-                      f"Use e.g. `chromectl click {a.target or ''} --ref 0`[/dim]")
+        where = f"refs saved to {out}" if out else "refs not saved (--no-save)"
+        if not els:
+            console.print(f"[dim]{EMPTY_SNAPSHOT_HINT}[/dim]")
+            return
+        tgt = f"{a.target} " if a.target else ""
+        named = next((e for e in els if e["role"] != dom.CLICKABLE and e["name"]), None)
+        alt = (f" or `chromectl click {tgt}--role {named['role']} --name \"{named['name']}\"`"
+               if named else "")
+        console.print(f"[dim]{len(els)} elements → {where}. "
+                      f"Act with `chromectl click {tgt}--ref {(named or els[0])['ref']}`{alt}[/dim]")
 
-    return emit(a, {"ok": True, "url": url, "count": len(els),
-                    "refs": out, "elements": els}, render)
+    payload = {"ok": True, "url": url, "count": len(els), "refs": out, "elements": els}
+    if not els:
+        payload["hint"] = EMPTY_SNAPSHOT_HINT
+    return emit(a, payload, render)
 
 
 def cmd_click(a):
-    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
-    with sync_playwright() as p:
-        b = _connect_pw(p, a.host, a.port)
-        try:
-            page = _pw_page_for(a, b)
-            loc, desc = _locate(page, a)
-            try:
-                loc.click(timeout=a.timeout)
-            except PWTimeout:
-                raise UserError(f"click timed out on {desc} (not found / not visible / "
-                                f"not actionable within {int(a.timeout)}ms)", "timeout")
-            page.wait_for_timeout(150)
+    pg, t = _dom_page(a)
+    try:
+        loc, refound = _locate(pg, a, t)
+        _act("click", lambda: dom.click(pg, loc, a.timeout), loc)
+        time.sleep(0.15)
+        url = pg.url()
 
-            def render():
-                console.print(f"[green]clicked[/green] {desc}")
-                console.print(f"[dim]url now: {page.url}[/dim]")
+        def render():
+            console.print(f"[green]clicked[/green] {loc.desc}")
+            console.print(f"[dim]url now: {url}[/dim]")
 
-            return emit(a, {"ok": True, "clicked": desc, "url": page.url}, render)
-        finally:
-            b.close()
+        out = {"ok": True, "clicked": loc.desc, "url": url}
+        if refound:
+            out["refound"] = True
+        return emit(a, out, render)
+    finally:
+        _dom_close(pg)
 
 
 def cmd_fill(a):
-    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
     value = " ".join(a.value)
-    with sync_playwright() as p:
-        b = _connect_pw(p, a.host, a.port)
+    pg, t = _dom_page(a)
+    try:
+        loc, refound = _locate(pg, a, t)
+        _act("fill", lambda: dom.fill(pg, loc, value, a.timeout), loc)
+        if a.enter:
+            _act("press Enter", lambda: dom.press_enter(pg, loc, a.timeout), loc)
+        url = pg.url()
+        return emit(a, {"ok": True, "filled": loc.desc, "value": value, "enter": bool(a.enter),
+                        "url": url},
+                    lambda: console.print(f"[green]filled[/green] {loc.desc} = {value!r}"
+                                          + (" + Enter" if a.enter else "")))
+    finally:
+        _dom_close(pg)
+
+
+def cmd_expand(a):
+    segments = [x.strip() for x in a.path.split(">") if x.strip()]
+    if not segments:
+        raise UserError('give a path like --path "Admin > Workflow > Approvals"', "bad-args")
+    pg, t = _dom_page(a)
+    try:
         try:
-            page = _pw_page_for(a, b)
-            loc, desc = _locate(page, a)
-            try:
-                loc.fill(value, timeout=a.timeout)
-            except PWTimeout:
-                raise UserError(f"fill timed out on {desc}", "timeout")
-            if a.enter:
-                loc.press("Enter")
-            return emit(a, {"ok": True, "filled": desc, "value": value, "enter": bool(a.enter),
-                            "url": page.url},
-                        lambda: console.print(f"[green]filled[/green] {desc} = {value!r}"
-                                              + (" + Enter" if a.enter else "")))
-        finally:
-            b.close()
+            steps = dom.expand_path(pg, segments, a.timeout)
+        except dom.DomError as e:
+            raise UserError(str(e), e.kind)
+        time.sleep(0.15)
+        url = pg.url()
+
+        def render():
+            for s_ in steps:
+                console.print(f"[green]{s_['action']}[/green] {s_['role']} {s_['name']!r}")
+            console.print(f"[dim]url now: {url}[/dim]")
+
+        return emit(a, {"ok": True, "steps": steps, "url": url}, render)
+    finally:
+        _dom_close(pg)
 
 
 def cmd_hover(a):
-    from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
-    with sync_playwright() as p:
-        b = _connect_pw(p, a.host, a.port)
-        try:
-            page = _pw_page_for(a, b)
-            loc, desc = _locate(page, a)
-            try:
-                loc.hover(timeout=a.timeout)
-            except PWTimeout:
-                raise UserError(f"hover timed out on {desc}", "timeout")
-            return emit(a, {"ok": True, "hovered": desc, "url": page.url},
-                        lambda: console.print(f"[green]hovered[/green] {desc}"))
-        finally:
-            b.close()
+    pg, t = _dom_page(a)
+    try:
+        loc, refound = _locate(pg, a, t)
+        _act("hover", lambda: dom.hover(pg, loc, a.timeout), loc)
+        url = pg.url()
+        return emit(a, {"ok": True, "hovered": loc.desc, "url": url},
+                    lambda: console.print(f"[green]hovered[/green] {loc.desc}"))
+    finally:
+        _dom_close(pg)
 
 
 def cmd_run(a):
@@ -2333,7 +2450,8 @@ def cmd_run(a):
                 if agent:
                     results.append({"step": i, "cmd": line, "ok": True,
                                     "result": _step_payload(buf.getvalue(), res)})
-            except (UserError, CDPError, TimeoutError, ConnectionError, OSError, ValueError) as e:
+            except (UserError, dom.DomError, CDPError, TimeoutError, ConnectionError, OSError,
+                    ValueError) as e:
                 kind = getattr(e, "kind", type(e).__name__.lower().replace("error", "") or "error")
                 results.append({"step": i, "cmd": line, "ok": False,
                                 "error": {"kind": kind, "message": str(e)}})
@@ -4321,11 +4439,19 @@ def build_parser():
     target_arg(sp, required=True); sp.set_defaults(fn=cmd_close)
 
     sp = sub.add_parser("goto", aliases=["nav"], parents=[jsonopt], help="navigate a tab to URL")
-    target_arg(sp); sp.add_argument("url"); sp.add_argument("--timeout", type=float, default=15)
+    target_arg(sp); sp.add_argument("url"); sp.add_argument("--timeout", type=float, default=15,
+                                                            help="seconds (default 15)")
+    sp.add_argument("--wait", choices=["load", "domcontentloaded", "networkidle", "none"],
+                    default="load", help="what to wait for (default load; SPAs: networkidle)")
+    sp.add_argument("--wait-for-text", dest="wait_for_text", metavar="STR",
+                    help="then wait until this text is visible")
+    sp.add_argument("--wait-for-selector", dest="wait_for_selector", metavar="CSS",
+                    help="then wait until this selector is visible")
     sp.set_defaults(fn=cmd_goto)
 
     sp = sub.add_parser("eval", aliases=["js"], parents=[jsonopt], help="run JavaScript in a tab")
-    target_arg(sp); sp.add_argument("js", nargs="+", help="JS expression")
+    target_arg(sp); sp.add_argument("js", nargs="*", help="JS expression (let/const may be re-declared)")
+    sp.add_argument("--file", metavar="PATH", help="run the script in this file instead")
     sp.set_defaults(fn=cmd_eval)
 
     sp = sub.add_parser("html", parents=[jsonopt], help="dump a tab's HTML")
@@ -4358,7 +4484,8 @@ def build_parser():
         sp.add_argument("--selector", help="CSS selector")
         sp.add_argument("--text", help="visible-text locator")
         sp.add_argument("--role", help="ARIA role (with optional --name)")
-        sp.add_argument("--name", help="accessible name (used with --role)")
+        sp.add_argument("--name", help="accessible name (with --role; case-insensitive substring)")
+        sp.add_argument("--exact", action="store_true", help="--name must match exactly")
         sp.add_argument("--timeout", type=float, default=10000, help="ms (default 10000)")
 
     sp = sub.add_parser("read", parents=[jsonopt], help="extract main content as clean Markdown")
@@ -4411,19 +4538,30 @@ def build_parser():
     sp.add_argument("--out", help="save the full JSON report")
     sp.set_defaults(fn=cmd_lighthouse)
 
-    sp = sub.add_parser("snapshot", aliases=["snap"], parents=[jsonopt], help="list interactive elements (Playwright); saves refs")
-    target_arg(sp); sp.add_argument("--out", help="write refs here (default ~/.chromectl/snaps/<host>-<port>.json)")
+    sp = sub.add_parser("snapshot", aliases=["snap"], parents=[jsonopt], help="list interactive elements; saves refs")
+    target_arg(sp); sp.add_argument("--out", help="write refs here (default ~/.chromectl/snaps/<instance>-<tab-id>.json)")
+    sp.add_argument("--no-save", dest="no_save", action="store_true",
+                    help="list only; leave the saved refs alone (for monitors and loggers)")
+    sp.add_argument("--max", type=int, default=200,
+                    help="cap the list (default 200); viewport and <main> elements are kept first")
     sp.set_defaults(fn=cmd_snapshot)
 
-    sp = sub.add_parser("click", parents=[jsonopt], help="click an element (Playwright auto-wait)")
+    sp = sub.add_parser("expand", parents=[jsonopt],
+                        help='open a tree/menu by names, level by level: --path "A > B > C"')
+    target_arg(sp)
+    sp.add_argument("--path", required=True, metavar='"A > B > C"', help="item names separated by >")
+    sp.add_argument("--timeout", type=float, default=10000, help="ms per level (default 10000)")
+    sp.set_defaults(fn=cmd_expand)
+
+    sp = sub.add_parser("click", parents=[jsonopt], help="click an element (auto-waits until actionable)")
     target_arg(sp); loc_args(sp); sp.set_defaults(fn=cmd_click)
 
-    sp = sub.add_parser("fill", parents=[jsonopt], help="fill an input/textarea (Playwright)")
+    sp = sub.add_parser("fill", parents=[jsonopt], help="fill an input, textarea, contenteditable or select")
     target_arg(sp, required=True); sp.add_argument("value", nargs="+"); loc_args(sp)
     sp.add_argument("--enter", action="store_true", help="press Enter after")
     sp.set_defaults(fn=cmd_fill)
 
-    sp = sub.add_parser("hover", parents=[jsonopt], help="hover an element (Playwright)")
+    sp = sub.add_parser("hover", parents=[jsonopt], help="hover an element")
     target_arg(sp); loc_args(sp); sp.set_defaults(fn=cmd_hover)
 
     sp = sub.add_parser("emulate", parents=[jsonopt], help="device/geo/network/color-scheme/UA emulation")
@@ -4723,6 +4861,8 @@ def dispatch(args):
             f"(is Chrome running with --remote-debugging-port={args.port}?)")
     except (CDPError, TimeoutError) as e:
         die(args, "cdp", e)
+    except dom.DomError as e:              # safety net: every command stays --json-clean
+        die(args, e.kind, e)
 
 
 def main():

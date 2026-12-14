@@ -601,3 +601,444 @@ def test_open_returns_a_loaded_tab_not_a_blank_one(jcli, cli, server):
         assert rc2 == 0 and title == "chromectl fixture"
     finally:
         cli("close", got["id"])
+
+
+# --- element engine (characterization: pinned before the Playwright swap) ---
+def test_role_name_is_case_insensitive_substring(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("click", tid, "--role", "button", "--name", "save chan")
+        assert rc == 0, got
+        assert jcli("eval", tid, "document.getElementById('res').textContent")[0] == "saved"
+
+
+def test_text_hits_innermost(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("click", tid, "--text", "deep label")
+        assert rc == 0, got
+        assert jcli("eval", tid, "document.getElementById('res').textContent")[0] == "deep"
+
+
+def test_fill_controlled_input_fires_input(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("fill", tid, "hello", "--selector", "#ctl")
+        assert rc == 0, got
+        assert jcli("eval", tid, "document.getElementById('mirror').textContent")[0] == "hello"
+        jcli("fill", tid, "again", "--selector", "#ctl")      # replaces, never appends
+        assert jcli("eval", tid, "document.getElementById('ctl').value")[0] == "again"
+        assert jcli("eval", tid, "document.getElementById('mirror').textContent")[0] == "again"
+
+
+def test_hover_fires_mouseenter(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("hover", tid, "--selector", "#hov")
+        assert rc == 0, got
+        assert jcli("eval", tid, "document.getElementById('hovres').textContent")[0] == "hovered"
+
+
+def test_wait_text_appears(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("wait", tid, "--text", "arrived later", "--timeout", "5000")
+        assert rc == 0 and got["ok"], got
+
+
+def test_wait_selector_gone(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("wait", tid, "--selector", "#bye", "--gone", "--timeout", "5000")
+        assert rc == 0 and got["ok"], got
+        assert jcli("eval", tid, "!!document.getElementById('bye')")[0] is False
+
+
+def test_wait_times_out_with_kind(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("wait", tid, "--selector", "#never", "--timeout", "800")
+        assert rc == 1 and got["error"]["kind"] == "timeout"
+
+
+def test_wait_network_idle(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("wait", tid, "--network-idle", "--timeout", "8000")
+        assert rc == 0 and got["ok"], got
+        assert jcli("eval", tid, "window.__fetched === true")[0] is True
+
+
+def test_fill_form_enter_submits(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("fill-form", tid, "--set", "#q=needle", "--enter")
+        assert rc == 0 and got["submitted"], got
+        assert jcli("eval", tid, "document.getElementById('res').textContent")[0] == "submitted:needle"
+
+
+def test_fill_select_by_label(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("fill", tid, "Beta", "--selector", "#sel")
+        assert rc == 0, got
+        assert jcli("eval", tid, "document.getElementById('sel').value")[0] == "b"
+
+
+def test_click_obscured_reports_cover(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("click", tid, "--selector", "#under", "--timeout", "1500")
+        assert rc == 1 and got["error"]["kind"] == "timeout", got
+        assert "obscured" in got["error"]["message"]
+        assert jcli("eval", tid, "document.getElementById('res').textContent")[0] == "idle"
+
+
+def test_run_click_after_goto(jcli, server):
+    got, rc = jcli("run",
+                   "--step", f"open {server}/form.html",
+                   "--step", f"goto {server}/index.html",
+                   "--step", "click --role button --name Go",
+                   "--step", "eval \"document.getElementById('res').textContent\"", timeout=120)
+    assert rc == 0, got
+    assert got["results"][3]["result"] == "clicked"
+
+
+def test_element_commands_need_no_playwright():
+    import pathlib
+    src = (pathlib.Path(__file__).resolve().parent.parent / "chromectl").glob("*.py")
+    assert not any("playwright" in p.read_text() for p in src)
+
+
+# --- AX snapshot + sturdy refs (spa.html renders ~1.2s after load) -----------
+def _res(jcli, tid):
+    return jcli("eval", tid, "document.getElementById('res').textContent")[0]
+
+
+def _ready(jcli, tid):
+    got, rc = jcli("wait", tid, "--text", "Yönetsel", "--timeout", "8000")
+    assert rc == 0, got
+
+
+def test_snapshot_sees_aria_widgets(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        snap, rc = jcli("snapshot", tid)
+        assert rc == 0, snap
+        roles = {e["role"] for e in snap["elements"]}
+        assert {"treeitem", "combobox", "checkbox", "switch", "link", "button"} <= roles, roles
+        names = [e["name"] for e in snap["elements"]]
+        assert any("Open Card" in n for n in names), names
+        assert any("Delegated Tile" in n for n in names), names
+        assert "Shadow Btn" in names
+        tree = next(e for e in snap["elements"] if e["role"] == "treeitem" and e["name"] == "Yönetsel İşlemler")
+        assert tree["states"].get("expanded") is False
+        assert all("backendNodeId" in e for e in snap["elements"])
+
+
+def test_snapshot_does_not_list_the_delegating_root(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        snap, _ = jcli("snapshot", tid)
+        assert not any(e["selector"] == "#app" for e in snap["elements"])
+
+
+def test_tree_expands_three_levels_by_role(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        for name in ("yönetsel", "İş Akışı", "Onay Ekranı"):
+            got, rc = jcli("click", tid, "--role", "treeitem", "--name", name)
+            assert rc == 0, got
+        assert _res(jcli, tid) == "Onay Ekranı"
+
+
+def test_clicks_reach_card_tile_and_shadow(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        assert jcli("click", tid, "--text", "Open Card")[1] == 0
+        assert _res(jcli, tid) == "card"
+        assert jcli("click", tid, "--text", "Delegated Tile")[1] == 0
+        assert _res(jcli, tid) == "tile"
+        assert jcli("click", tid, "--role", "button", "--name", "Shadow Btn")[1] == 0
+        assert _res(jcli, tid) == "shadow"
+
+
+def test_ref_survives_sibling_insert(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        snap, _ = jcli("snapshot", tid)
+        ayarlar = next(e for e in snap["elements"] if e["role"] == "treeitem" and e["name"] == "Ayarlar")
+        assert jcli("click", tid, "--role", "treeitem", "--name", "Yönetsel İşlemler")[1] == 0
+        got, rc = jcli("click", tid, "--ref", ayarlar["ref"])
+        assert rc == 0, got
+        assert _res(jcli, tid) == "Ayarlar"
+
+
+def test_ref_refound_after_rerender(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        snap, _ = jcli("snapshot", tid)
+        ayarlar = next(e for e in snap["elements"] if e["role"] == "treeitem" and e["name"] == "Ayarlar")
+        jcli("eval", tid, "(() => { const li = document.querySelector('[data-label=Ayarlar]');"
+                          " li.replaceWith(li.cloneNode(true)); return 1 })()")
+        got, rc = jcli("click", tid, "--ref", ayarlar["ref"])
+        assert rc == 0, got
+        assert got.get("refound") is True
+        assert _res(jcli, tid) == "Ayarlar"
+
+
+def test_ref_gone_is_clear(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        snap, _ = jcli("snapshot", tid)
+        ayarlar = next(e for e in snap["elements"] if e["role"] == "treeitem" and e["name"] == "Ayarlar")
+        jcli("eval", tid, "document.querySelector('[data-label=Ayarlar]').remove()")
+        got, rc = jcli("click", tid, "--ref", ayarlar["ref"])
+        assert rc == 1 and got["error"]["kind"] == "not-found", got
+        assert "run `snapshot` again" in got["error"]["message"]
+
+
+def test_refs_files_are_per_tab(jcli, page):
+    with page("/index.html") as one, page("/widgets.html") as two:
+        s1, _ = jcli("snapshot", one)
+        s2, _ = jcli("snapshot", two)
+        assert s1["refs"] != s2["refs"]
+        go = next(e for e in s1["elements"] if e["name"] == "Go")
+        got, rc = jcli("click", one, "--ref", go["ref"])
+        assert rc == 0, got
+        assert _res(jcli, one) == "clicked"
+
+
+def test_snapshot_no_save(jcli, page):
+    with page("/index.html") as tid:
+        first, _ = jcli("snapshot", tid)
+        before = os.path.getmtime(first["refs"])
+        time.sleep(0.05)
+        got, rc = jcli("snapshot", tid, "--no-save")
+        assert rc == 0 and got["refs"] is None
+        assert os.path.getmtime(first["refs"]) == before
+
+
+def test_snapshot_max(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("snapshot", tid, "--max", "2")
+        assert rc == 0 and got["count"] == 2
+
+
+def test_wait_text_ignores_script_source(jcli, page):
+    # spa.html's inline <script> contains "Yönetsel" long before the tree renders
+    with page("/spa.html") as tid:
+        got, rc = jcli("wait", tid, "--text", "Yönetsel", "--timeout", "8000")
+        assert rc == 0, got
+        assert jcli("eval", tid, "!!document.getElementById('tree')")[0] is True
+
+
+# --- SPA readiness: goto --wait, same-document nav, hints; eval scoping -------
+def test_goto_wait_networkidle_then_snapshot(jcli, page, server):
+    with page("/index.html") as tid:
+        got, rc = jcli("goto", tid, f"{server}/spa.html", "--wait", "networkidle")
+        assert rc == 0 and got["loaded"], got
+        snap, _ = jcli("snapshot", tid)
+        assert any(e["role"] == "treeitem" for e in snap["elements"]), snap["elements"]
+
+
+def test_goto_wait_for_text(jcli, page, server):
+    with page("/index.html") as tid:
+        got, rc = jcli("goto", tid, f"{server}/spa.html", "--wait-for-text", "Ayarlar")
+        assert rc == 0, got
+        assert jcli("eval", tid, "!!document.getElementById('tree')")[0] is True
+
+
+def test_goto_wait_for_selector_times_out(jcli, page, server):
+    with page("/index.html") as tid:
+        got, rc = jcli("goto", tid, f"{server}/index.html", "--wait-for-selector", "#never",
+                       "--timeout", "2")
+        assert rc == 1 and got["error"]["kind"] == "timeout", got
+
+
+def test_goto_hash_route_returns_fast(jcli, page, server):
+    with page("/spa.html") as tid:
+        t0 = time.time()
+        got, rc = jcli("goto", tid, f"{server}/spa.html#/b")
+        assert rc == 0, got
+        assert got["sameDocument"] is True and got["loaded"] is True
+        assert time.time() - t0 < 5
+
+
+def test_goto_hint_on_unrendered(jcli, page, server):
+    with page("/index.html") as tid:
+        got, rc = jcli("goto", tid, f"{server}/spa.html")
+        assert rc == 0, got
+        assert "wait --network-idle" in got.get("hint", ""), got
+
+
+def test_goto_no_hint_on_a_plain_page(jcli, page, server):
+    with page("/index.html") as tid:
+        got, rc = jcli("goto", tid, f"{server}/form.html")
+        assert rc == 0 and "hint" not in got, got
+
+
+def test_snapshot_hint_when_empty(jcli, page):
+    with page("/empty.html") as tid:
+        got, rc = jcli("snapshot", tid)
+        assert rc == 0 and got["count"] == 0
+        assert "a11y" in got["hint"] and "wait --network-idle" in got["hint"]
+
+
+def test_eval_redeclare_const(jcli, page):
+    with page("/index.html") as tid:
+        assert jcli("eval", tid, "const items = 1; items") == (1, 0)
+        assert jcli("eval", tid, "const items = 1; items") == (1, 0)
+
+
+def test_eval_single_positional_is_the_expression(jcli, page):
+    with page("/index.html"):
+        got, rc = jcli("eval", "1 + 1")
+        assert (got, rc) == (2, 0)
+
+
+def test_eval_file(jcli, page, tmp_path):
+    with page("/index.html") as tid:
+        f = tmp_path / "s.js"
+        f.write_text("const y = 2;\ny * 3\n")
+        assert jcli("eval", tid, "--file", f) == (6, 0)
+
+
+# --- expand --path + SPA guidance ---------------------------------------------
+def test_expand_path_three_levels(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        got, rc = jcli("expand", tid, "--path", "Yönetsel İşlemler > İş Akışı > Onay Ekranı")
+        assert rc == 0, got
+        assert [s["action"] for s in got["steps"]] == ["expanded", "expanded", "clicked"]
+        assert _res(jcli, tid) == "Onay Ekranı"
+
+
+def test_expand_path_is_idempotent(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        assert jcli("expand", tid, "--path", "Yönetsel İşlemler > İş Akışı")[1] == 0
+        got, rc = jcli("expand", tid, "--path", "Yönetsel İşlemler > İş Akışı > Taslaklar")
+        assert rc == 0, got
+        assert [s["action"] for s in got["steps"]] == ["already-expanded", "already-expanded", "clicked"]
+        assert _res(jcli, tid) == "Taslaklar"
+
+
+def test_expand_path_missing_segment(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        got, rc = jcli("expand", tid, "--path", "Yönetsel İşlemler > Nope", "--timeout", "1500")
+        assert rc == 1 and got["error"]["kind"] == "not-found", got
+        assert "Nope" in got["error"]["message"]
+
+
+def test_snapshot_footer_suggests_role_form(cli, page):
+    with page("/spa.html") as tid:
+        cli("wait", tid, "--text", "Yönetsel", "--timeout", "8000")
+        out = cli("snapshot", tid).stdout
+        assert "--role treeitem --name" in out
+
+
+def test_skill_has_spa_section(jcli):
+    p = subprocess.run([sys.executable, "-m", "chromectl", "skill", "print"],
+                       capture_output=True, text=True, timeout=60)
+    assert "SPAs and custom widgets" in p.stdout
+    assert "eval reads, never clicks" in p.stdout
+
+
+# --- small items ----------------------------------------------------------------
+def test_text_hint_when_busy(jcli, page):
+    with page("/busy.html") as tid:
+        got, rc = jcli("text", tid)
+        assert rc == 0 and "wait --network-idle" in got.get("hint", ""), got
+
+
+def test_text_no_hint_on_a_plain_page(jcli, page):
+    with page("/index.html") as tid:
+        got, rc = jcli("text", tid)
+        assert rc == 0 and "hint" not in got, got
+
+
+def test_screenshot_default_path_is_temp_not_cwd(jcli, page, tmp_path, monkeypatch):
+    import tempfile
+    with page("/index.html") as tid:
+        got, rc = jcli("screenshot", tid)
+        assert rc == 0, got
+        out = got["out"]
+        try:
+            assert os.path.dirname(out) == os.path.realpath(tempfile.gettempdir()) or \
+                os.path.dirname(out) == tempfile.gettempdir()
+            assert os.path.basename(out).startswith("127.0.0.1-") and out.endswith(".png")
+            assert os.path.exists(out)
+        finally:
+            if os.path.exists(out):
+                os.remove(out)
+
+
+# --- final-review fixes ----------------------------------------------------------
+def test_click_on_a_moving_element_times_out(jcli, page):
+    with page("/widgets.html") as tid:
+        t0 = time.time()
+        got, rc = jcli("click", tid, "--selector", "#mover", "--timeout", "1500", timeout=30)
+        assert rc == 1 and got["error"]["kind"] == "timeout", got
+        assert time.time() - t0 < 15
+
+
+def test_click_expanded_treeitem_hits_its_own_row(jcli, page):
+    with page("/spa.html") as tid:
+        _ready(jcli, tid)
+        assert jcli("click", tid, "--role", "treeitem", "--name", "Yönetsel İşlemler")[1] == 0
+        got, rc = jcli("click", tid, "--role", "treeitem", "--name", "Yönetsel İşlemler")
+        assert rc == 0, got
+        assert _res(jcli, tid) == "Yönetsel İşlemler"
+        assert jcli("eval", tid, "document.querySelector('[data-label=\"Yönetsel İşlemler\"]')"
+                                 ".getAttribute('aria-expanded')")[0] == "false"
+
+
+def test_click_element_taller_than_viewport(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("click", tid, "--selector", "#tall", "--timeout", "3000")
+        assert rc == 0, got
+        assert _res(jcli, tid) == "tall"
+
+
+def test_run_network_idle_keeps_emulated_throttle(jcli, server):
+    got, rc = jcli("run",
+                   "--step", f"open {server}/widgets.html",
+                   "--step", "emulate --throttle offline",
+                   "--step", "wait --network-idle --timeout 3000",
+                   "--step", "eval \"fetch('/data.json').then(() => 'online', () => 'offline')\"",
+                   timeout=120)
+    assert rc == 0, got
+    assert got["results"][3]["result"] == "offline"
+
+
+def test_fill_form_enter_on_missing_field_is_json(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("fill-form", tid, "--set", "#missing=x", "--enter", "--timeout", "800")
+        assert rc == 1 and got["ok"] is False and got["error"]["kind"] == "timeout", got
+
+
+def test_ref_refound_with_a_long_name(jcli, page):
+    with page("/widgets.html") as tid:
+        snap, _ = jcli("snapshot", tid)
+        e = next(e for e in snap["elements"] if e["name"].startswith("Approve the quarterly"))
+        jcli("eval", tid, "(() => { const b = document.getElementById('longname');"
+                          " const c = b.cloneNode(true); b.replaceWith(c);"
+                          " c.addEventListener('click', () => { document.getElementById('res').textContent = 'long'; });"
+                          " return 1 })()")
+        got, rc = jcli("click", tid, "--ref", e["ref"])
+        assert rc == 0 and got.get("refound") is True, got
+        assert _res(jcli, tid) == "long"
+
+
+def test_text_matches_turkish_dotted_capital_i(jcli, page):
+    with page("/widgets.html") as tid:
+        got, rc = jcli("click", tid, "--text", "istanbul şubesi")
+        assert rc == 0, got
+        assert _res(jcli, tid) == "ist"
+
+
+def test_ref_inside_iframe_says_so(jcli, page):
+    with page("/widgets.html") as tid:
+        snap, _ = jcli("snapshot", tid)
+        e = next(e for e in snap["elements"] if e["name"] == "Frame Btn")
+        assert e.get("frame") is True
+        got, rc = jcli("click", tid, "--ref", e["ref"])
+        assert rc == 1 and got["error"]["kind"] == "bad-args", got
+        assert "iframe" in got["error"]["message"]
+
+
+def test_eval_awaits_a_promise(jcli, page):
+    with page("/index.html") as tid:
+        assert jcli("eval", tid, "Promise.resolve(5)") == (5, 0)
+        assert jcli("eval", tid, "fetch('/data.json').then(r => r.json())") == ({"real": True}, 0)
