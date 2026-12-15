@@ -229,7 +229,15 @@ def handle(client, up):
                 upstream = socket.create_connection((up["host"], up["port"]), CONNECT_TIMEOUT)
                 hdr, _, body = head.partition(b"\r\n\r\n")
                 lines = [ln for ln in hdr.split(b"\r\n")
-                         if not ln.lower().startswith((b"proxy-authorization:", b"proxy-connection:"))]
+                         if not ln.lower().startswith((b"proxy-authorization:", b"proxy-connection:",
+                                                       b"connection:"))]
+                # One request per connection: credentials are added only to the request we
+                # parse here, and _pump shovels raw bytes afterwards. If the upstream kept the
+                # connection alive, the browser's next request on this socket would reach it
+                # without credentials (407; a headless Chrome cannot answer, so pages stall).
+                # The upstream closes after this response, _pump returns, and the browser
+                # opens a fresh, re-authenticated connection for its next request.
+                lines.insert(1, b"Connection: close")
                 if up.get("user"):
                     token = base64.b64encode(
                         f"{up['user']}:{up.get('password') or ''}".encode()).decode()
