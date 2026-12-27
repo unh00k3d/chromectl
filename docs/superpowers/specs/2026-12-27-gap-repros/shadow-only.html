@@ -1,0 +1,2 @@
+<!DOCTYPE html><title>Shadow only app</title><body><my-app></my-app>
+<script>customElements.define('my-app',class extends HTMLElement{constructor(){super();this.attachShadow({mode:'open'}).innerHTML='<h1>Account balance</h1>'+'<p>Your current balance is 1,234 USD and the next payment is due soon.</p>'.repeat(8)+'<a href="https://example.com/pay">Pay now</a><button>Transfer</button><select id=s><option>A<option>B</select>';this.shadowRoot.querySelector('select')}})</script>

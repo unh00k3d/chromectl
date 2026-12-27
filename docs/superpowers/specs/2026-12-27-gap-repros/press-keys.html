@@ -1,0 +1,2 @@
+<!doctype html><title>keys</title><button id=b onclick="log.textContent+='BTNCLICK\n'">B</button><input type=checkbox id=c onchange="log.textContent+='CHK '+this.checked+'\n'"><input id=i><pre id=log></pre>
+<script>const log=document.getElementById('log');for(const t of ['keydown','keypress','keyup','input'])addEventListener(t,e=>log.textContent+=[t,JSON.stringify(e.key),e.code,e.keyCode,'ctrl='+e.ctrlKey,'meta='+e.metaKey,e.data??''].join(' ')+'\n',true)</script>

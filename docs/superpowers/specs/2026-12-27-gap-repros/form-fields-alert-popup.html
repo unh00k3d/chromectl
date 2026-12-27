@@ -1,0 +1,8 @@
+<title>form</title><form onsubmit="return false">
+<label>Date <input id=d type=date></label><label>Num <input id=n type=number></label><label>Max <input id=m maxlength=3></label><label>Time <input id=t type=time></label><label>Email <input id=e type=email></label>
+<label>Mask <input id=k oninput="this.value=this.value.replace(/\D/g,'')"></label>
+<label style="position:relative;display:inline-block;width:80px;height:24px;background:#ccc"><input id=c type=checkbox style="position:absolute;opacity:0;width:0;height:0">Agree</label>
+<label style="position:relative;display:inline-block;width:80px;height:24px"><input id=c2 type=checkbox aria-label=Two style="position:absolute;opacity:0;width:20px;height:20px"><span style="position:absolute;inset:0;background:#8cf">Two</span></label>
+<div id=ce contenteditable>old</div></form>
+<button id=a onclick="alert('x')">Alert</button><button id=dl onclick="window.open('polling.html')">Popup</button>
+<button onclick="document.title='first'">Same</button><button onclick="document.title='second'">Same</button>

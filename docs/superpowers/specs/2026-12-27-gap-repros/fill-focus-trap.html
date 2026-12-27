@@ -1,0 +1,4 @@
+<!DOCTYPE html><title>min-trap</title><body>
+<input id=name aria-label=Name>
+<div role=dialog id=dlg aria-modal=true style="position:fixed;inset:40px;background:#eee"><input id=email aria-label=Email></div>
+<script>document.addEventListener('focusin',e=>{if(!dlg.contains(e.target))email.focus()});email.focus()</script>

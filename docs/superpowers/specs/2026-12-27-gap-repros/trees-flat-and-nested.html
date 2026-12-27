@@ -1,0 +1,10 @@
+<!doctype html><title>trees</title><style>li,div[role=treeitem]{padding:3px}</style>
+<h3>nested, toggle button only</h3><ul role=tree id=t1><li role=treeitem aria-expanded=false aria-label=Fruit><button class=tg aria-label="toggle Fruit">+</button> Fruit<ul role=group hidden><li role=treeitem aria-label=Apple>Apple</li></ul></li></ul>
+<h3>flat</h3><div role=tree id=t2></div>
+<div style="height:1500px"></div><h3>below fold</h3><ul role=tree id=t3><li role=treeitem aria-expanded=false aria-label=Deep><span>Deep</span><ul role=group hidden><li role=treeitem aria-label=Leaf>Leaf</li></ul></li></ul>
+<pre id=log></pre><script>
+const L=x=>log.textContent+=x+';';
+document.querySelectorAll('.tg').forEach(b=>b.onclick=e=>{const li=b.parentNode;const o=li.getAttribute('aria-expanded')!='true';li.setAttribute('aria-expanded',o);li.querySelector('ul').hidden=!o;L('toggle')});
+let open=false;function r(){t2.innerHTML='<div role=treeitem aria-level=1 aria-expanded='+open+' id=veg>Vegetables</div>'+(open?'<div role=treeitem aria-level=2 id=carrot style="padding-left:20px">Carrot</div>':'')+'<div role=treeitem aria-level=1>Other</div>';veg.onclick=()=>{open=!open;r();L('veg')};if(open)carrot.onclick=()=>L('carrot')}r();
+t3.firstElementChild.firstElementChild.onclick=e=>{const li=t3.firstElementChild;li.setAttribute('aria-expanded','true');li.querySelector('ul').hidden=false;L('deep')};
+</script>

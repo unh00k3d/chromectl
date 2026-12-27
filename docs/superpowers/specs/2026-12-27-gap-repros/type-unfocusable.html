@@ -1,0 +1,4 @@
+<!DOCTYPE html><title>min-type</title><body>
+<input id="card" aria-label="Card number"><div id="wrap"><input id="pw"></div>
+<x-input id="note"></x-input>
+<script>customElements.define('x-input',class extends HTMLElement{constructor(){super();this.attachShadow({mode:'open'}).innerHTML='<input aria-label=Note>'}})</script>

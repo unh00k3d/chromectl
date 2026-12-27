@@ -1,0 +1,3 @@
+<!doctype html><title>recycle</title><button id=sort>Sort</button><div id=l></div><pre id=log></pre>
+<script>let items=['Alice','Bob','Carol','Dave'];const L=document.getElementById('l');items.forEach((_,i)=>{const b=document.createElement('button');b.onclick=()=>{log.textContent+='opened '+items[i]+'\n'};L.append(b)});
+const log=document.getElementById('log');function r(){[...L.children].forEach((b,i)=>b.textContent='Open '+items[i])}r();sort.onclick=()=>{items.reverse();r()}</script>
