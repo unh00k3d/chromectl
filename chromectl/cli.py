@@ -28,6 +28,7 @@ import math
 import os
 import queue
 import sys
+import threading
 import time
 from urllib.parse import urlsplit
 
@@ -58,11 +59,17 @@ console = _LazyConsole(emoji=False)
 err = _LazyConsole(stderr=True, style="red", emoji=False)
 
 
+_RICH_LOCK = threading.Lock()
+
+
 def _rich_shim(name, module):
     def shim(*args, **kwargs):
         import importlib
-        obj = getattr(importlib.import_module(module), name)
-        globals()[name] = obj          # swap the shim out; later calls are direct
+        with _RICH_LOCK:
+            obj = globals().get(name)
+            if getattr(obj, "__name__", None) == "shim":
+                obj = getattr(importlib.import_module(module), name)
+                globals()[name] = obj      # swap the shim out; later calls are direct
         return obj(*args, **kwargs)
     return shim
 
@@ -451,9 +458,90 @@ def resolve(host, port, match, require_page=True):
     raise UserError(f"no target matching {match!r}", "no-target")
 
 
-# --- connection pooling, active only during `run` (one connection per target) ---
+# --- connection pooling, active only during `run` and in the daemon ---
 _RUN_ACTIVE = False
 _RUN_POOL = {}   # ws_url -> CDP
+_POOL_LOCK = threading.RLock()
+_POOL_PENDING = {}          # ws_url -> Event while one thread is connecting
+_LOCK_WAIT_GUARD = threading.Lock()
+_LOCK_WAITING = {}          # thread ident -> _CmdLock that thread is blocked on
+POOL_LOCK_TIMEOUT = 120.0
+
+
+def _get_pooled(ws, t):
+    """Return the one pooled connection for ws, creating it once even under races."""
+    while True:
+        with _POOL_LOCK:
+            c = _RUN_POOL.get(ws)
+            if c is not None and not getattr(c, "_alive", True):
+                _RUN_POOL.pop(ws, None)
+                c = None
+            if c is not None:
+                return c
+            ev = _POOL_PENDING.get(ws)
+            if ev is None:
+                ev = threading.Event()
+                _POOL_PENDING[ws] = ev
+                creator = True
+            else:
+                creator = False
+        if creator:
+            try:
+                c = _attach(ws, t)
+                c._pooled = True
+                with _POOL_LOCK:
+                    _RUN_POOL[ws] = c
+                return c
+            finally:
+                with _POOL_LOCK:
+                    _POOL_PENDING.pop(ws, None)
+                    ev.set()
+        ev.wait(timeout=35)
+
+
+def _acquire_pooled_lock(c):
+    """Take c's per-command reentrant lock, refusing a wait-for cycle up front."""
+    lock = c._cmd_lock
+    me = threading.get_ident()
+    if lock.owner() == me:
+        lock.acquire()
+        return
+    with _LOCK_WAIT_GUARD:
+        cur = lock.owner()
+        seen = set()
+        while cur is not None and cur not in seen:
+            if cur == me:
+                raise UserError(
+                    "deadlock avoided: two commands hold tabs the other needs — "
+                    "connect to one tab at a time or release a held connection first",
+                    "timeout")
+            seen.add(cur)
+            nxt = _LOCK_WAITING.get(cur)
+            if nxt is None:
+                break
+            cur = nxt.owner()
+        _LOCK_WAITING[me] = lock
+    try:
+        ok = lock.acquire(timeout=POOL_LOCK_TIMEOUT)
+    finally:
+        with _LOCK_WAIT_GUARD:
+            if _LOCK_WAITING.get(me) is lock:
+                _LOCK_WAITING.pop(me, None)
+    if not ok:
+        raise UserError(f"timed out after {POOL_LOCK_TIMEOUT:g}s waiting for another "
+                        f"command to finish on this tab", "timeout")
+
+
+def _release_pool_locks():
+    """Release every pooled-connection lock the current thread still holds."""
+    me = threading.get_ident()
+    with _POOL_LOCK:
+        conns = list(_RUN_POOL.values())
+    for c in conns:
+        lock = getattr(c, "_cmd_lock", None)
+        if lock is not None and lock.owner() == me:
+            lock.release_all_current()
+            c._idle = True
 
 
 WEDGED_HINT = ("the tab is blocked by a JavaScript dialog (or is busy) — recover with "
@@ -478,26 +566,34 @@ def connect(host, port, match, require_page=True, allow_wedged=False, timeout=No
     t = resolve(host, port, match, require_page)
     ws = _target_ws(t)
     if _RUN_ACTIVE:
-        c = _RUN_POOL.get(ws)
-        if c is None:
-            c = _attach(ws, t)
-            c._pooled = True
-            _RUN_POOL[ws] = c
-        else:
-            c._idle = False
-        c.buf.clear()                 # start each step with a clean event buffer
-        while True:                   # drain events that streamed in while idle
-            try:
-                c.q.get_nowait()      # (a left-on Page/Network domain keeps emitting)
-            except queue.Empty:
+        while True:
+            c = _get_pooled(ws, t)
+            _acquire_pooled_lock(c)
+            if getattr(c, "_alive", True):
                 break
-        c.deadline = None
-        c.set_dialog_policy(None, None)
-        if not allow_wedged:
-            _wait_ready(c, timeout)
-        c.begun = begun
-        c.begin_command()
-        return c, t
+            # It died while this command was queued behind it: drop and reconnect.
+            c._cmd_lock.release_one()
+            with _POOL_LOCK:
+                if _RUN_POOL.get(ws) is c:
+                    _RUN_POOL.pop(ws, None)
+        try:
+            c._idle = False
+            c.buf.clear()             # start each step with a clean event buffer
+            while True:               # drain events that streamed in while idle
+                try:
+                    c.q.get_nowait()  # (a left-on Page/Network domain keeps emitting)
+                except queue.Empty:
+                    break
+            c.deadline = None
+            c.set_dialog_policy(None, None)
+            if not allow_wedged:
+                _wait_ready(c, timeout)
+            c.begun = begun
+            c.begin_command()
+            return c, t
+        except BaseException:
+            c._cmd_lock.release_one()
+            raise
     c = _attach(ws, t)
     c.deadline = None
     c.set_dialog_policy(None, None)
@@ -694,6 +790,30 @@ def _inst_managed(i):
     return i.get("managed", True)
 
 
+_STATE_LOCK = threading.RLock()
+
+
+@contextlib.contextmanager
+def _instances_locked():
+    """Serialize read-modify-write of the registry across threads and processes."""
+    with _STATE_LOCK:
+        d = os.path.dirname(STATE_FILE)
+        if d:
+            os.makedirs(d, exist_ok=True)
+        with open(STATE_FILE + ".lock", "a+") as lf:
+            try:
+                import fcntl
+                fcntl.flock(lf, fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+            try:
+                yield
+            finally:
+                with contextlib.suppress(ImportError, OSError):
+                    import fcntl
+                    fcntl.flock(lf, fcntl.LOCK_UN)
+
+
 def _load_instances():
     try:
         with open(STATE_FILE) as f:
@@ -703,9 +823,22 @@ def _load_instances():
 
 
 def _save_instances(items):
-    os.makedirs(os.path.dirname(STATE_FILE), exist_ok=True)
-    with open(STATE_FILE, "w") as f:
-        json.dump(items, f, indent=2)
+    """Write the whole registry atomically so concurrent readers never see half a file."""
+    import tempfile
+    d = os.path.dirname(STATE_FILE) or "."
+    os.makedirs(d, exist_ok=True)
+    with _STATE_LOCK:
+        fd, tmp = tempfile.mkstemp(prefix=".instances-", suffix=".tmp", dir=d)
+        try:
+            with os.fdopen(fd, "w") as f:
+                json.dump(items, f, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp, STATE_FILE)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            raise
 
 
 def _port_alive(host, port):
@@ -1057,17 +1190,19 @@ def cmd_start(a):
                 inst["chrome_args"] = extra
             if logpath:
                 inst["log"] = logpath
-            stale = [i for i in _load_instances()
-                     if (i.get("port") == port and i.get("host") == a.host) or i.get("name") == name]
-            for i in stale:
-                # reap a previous run's relay, but never one whose browser is still up
-                # on another port — that browser still needs it to reach the network
-                same_slot = i.get("port") == port and i.get("host") == a.host
-                if same_slot or not _port_alive(i.get("host", "localhost"), i.get("port")):
-                    _kill_relay(i)
-            items = [i for i in _load_instances() if i not in stale]
-            items.append(inst)
-            _save_instances(items)
+            with _instances_locked():
+                stale = [i for i in _load_instances()
+                         if (i.get("port") == port and i.get("host") == a.host)
+                         or i.get("name") == name]
+                for i in stale:
+                    # reap a previous run's relay, but never one whose browser is still up
+                    # on another port — that browser still needs it to reach the network
+                    same_slot = i.get("port") == port and i.get("host") == a.host
+                    if same_slot or not _port_alive(i.get("host", "localhost"), i.get("port")):
+                        _kill_relay(i)
+                items = [i for i in _load_instances() if i not in stale]
+                items.append(inst)
+                _save_instances(items)
 
             def render():
                 what = "app up" if kind == "app" else "Chrome up"
@@ -1118,8 +1253,15 @@ def cmd_instances(a):
         for i in items:
             if not i["up"]:
                 _kill_relay(i)
+        dead = {(i.get("name"), i.get("host", "localhost"), str(i.get("port")))
+                for i in items if not i["up"]}
+        with _instances_locked():
+            fresh = _load_instances()
+            remaining = [i for i in fresh
+                         if (i.get("name"), i.get("host", "localhost"), str(i.get("port")))
+                         not in dead]
+            _save_instances(remaining)
         items = [i for i in items if i["up"]]
-        _save_instances([{k: v for k, v in i.items() if k != "up"} for i in items])
     if a.json:
         out_json(items)
         return
@@ -1189,32 +1331,34 @@ def cmd_adopt(a):
     agent = v.get("User-Agent", "")
     kind = "app" if "Electron/" in agent else "chrome"
     name = a.name or _ua_product(agent) or f"{kind}-{port}"
-    already = next((i for i in _load_instances()
-                    if i.get("port") == port and i.get("host") == a.host), None)
-    if already and _inst_managed(already) and not a.force:
-        raise UserError(f"port {port} is already the managed instance "
-                        f"{already.get('name')!r} — drive it with `-i {already.get('name')}` "
-                        f"(--force relabels it without forgetting we started it)", "exists")
-    clash = _find_instance(name)
-    if clash and not a.force:
-        raise UserError(f"instance {name!r} already exists on port {clash.get('port')} — "
-                        f"pass --name, or --force to replace it", "exists")
-    # Whether we started the process is a fact about history, not a label, so
-    # re-adopting a port we launched keeps its pid and stays managed. Dropping
-    # them would strand a browser we own: `stop` would refuse to touch it and
-    # nothing else knows the pid.
-    inst = {"name": name, "host": a.host, "port": port,
-            "pid": already.get("pid") if already else None,
-            "profile": already.get("profile") if already else None,
-            "kind": kind, "managed": bool(already and _inst_managed(already)),
-            "browser": v.get("Browser", ""), "agent": agent,
-            "created": time.strftime("%Y-%m-%d %H:%M:%S")}
-    if already and already.get("log"):
-        inst["log"] = already["log"]
-    items = [i for i in _load_instances()
-             if i.get("name") != name and not (i.get("port") == port and i.get("host") == a.host)]
-    items.append(inst)
-    _save_instances(items)
+    with _instances_locked():
+        already = next((i for i in _load_instances()
+                        if i.get("port") == port and i.get("host") == a.host), None)
+        if already and _inst_managed(already) and not a.force:
+            raise UserError(f"port {port} is already the managed instance "
+                            f"{already.get('name')!r} — drive it with `-i {already.get('name')}` "
+                            f"(--force relabels it without forgetting we started it)", "exists")
+        clash = _find_instance(name)
+        if clash and not a.force:
+            raise UserError(f"instance {name!r} already exists on port {clash.get('port')} — "
+                            f"pass --name, or --force to replace it", "exists")
+        # Whether we started the process is a fact about history, not a label, so
+        # re-adopting a port we launched keeps its pid and stays managed. Dropping
+        # them would strand a browser we own: `stop` would refuse to touch it and
+        # nothing else knows the pid.
+        inst = {"name": name, "host": a.host, "port": port,
+                "pid": already.get("pid") if already else None,
+                "profile": already.get("profile") if already else None,
+                "kind": kind, "managed": bool(already and _inst_managed(already)),
+                "browser": v.get("Browser", ""), "agent": agent,
+                "created": time.strftime("%Y-%m-%d %H:%M:%S")}
+        if already and already.get("log"):
+            inst["log"] = already["log"]
+        items = [i for i in _load_instances()
+                 if i.get("name") != name
+                 and not (i.get("port") == port and i.get("host") == a.host)]
+        items.append(inst)
+        _save_instances(items)
     n = len(_attachable(list_targets(a.host, port)))
 
     def render():
@@ -1298,8 +1442,11 @@ def cmd_stop(a):
         results.append({"name": name, "port": port, "action": "stopped"})
         stopped_keys.add((host, port))
     gone = stopped_keys | forgotten
-    remaining = [i for i in items if (i.get("host", "localhost"), i.get("port")) not in gone]
-    _save_instances(remaining)
+    with _instances_locked():
+        fresh = _load_instances()
+        remaining = [i for i in fresh
+                     if (i.get("host", "localhost"), i.get("port")) not in gone]
+        _save_instances(remaining)
     if getattr(a, "json", False):
         out_json({"ok": True, "instances": results})
 
@@ -3136,10 +3283,13 @@ def cmd_run(a):
                     break
     finally:
         _RUN_ACTIVE = False
-        for c in _RUN_POOL.values():
+        _release_pool_locks()
+        with _POOL_LOCK:
+            conns = list(_RUN_POOL.values())
+            _RUN_POOL.clear()
+        for c in conns:
             c._pooled = False
             c.close()
-        _RUN_POOL.clear()
     if agent:
         out_json({"ok": failed == 0, "steps": len(steps), "failed": failed,
                   "results": results})
@@ -3430,19 +3580,28 @@ def cmd_buffer(a):
                     lambda: console.print(f"[green]capturing[/green] {esc(info['target'])} "
                                           f"[dim](ring of {info['maxlen']})[/dim]"))
     if action == "stop":
-        info = d.buffer_stop()
+        info = d.buffer_stop(a.host, a.port, a.target or None)
         return emit(a, {"ok": True, **info},
                     lambda: console.print(f"[green]stopped[/green] {esc(info.get('target')) or ''}"
                                           if info.get("stopped") else
                                           "[yellow]no capture running[/yellow]"))
-    info = d.buffer_list(a.max or 50)         # list (0 → default 50 rows)
+    info = d.buffer_list(a.max or 50, host=a.host, port=a.port, target=a.target or None)
 
     def render():
-        if not info["running"] and not info["count"]:
+        state = info.get("state")
+        if (state in (None, "none") and not info["count"]) or (
+                not info["running"] and not info["count"] and state == "stopped"):
             console.print("[yellow]no capture running[/yellow] "
                           "(chromectl --daemon buffer start TARGET)")
             return
-        console.print(Rule(f"[bold]{info['count']}[/bold] buffered · {esc(info['target']) or ''}"))
+        where = esc(info.get("target")) or ""
+        if state == "closed":
+            head = f"[bold]{info['count']}[/bold] buffered · {where} · [red]tab closed[/red]"
+        elif state == "stopped":
+            head = f"[bold]{info['count']}[/bold] buffered · {where} · [yellow]stopped[/yellow]"
+        else:
+            head = f"[bold]{info['count']}[/bold] buffered · {where} · [green]capturing[/green]"
+        console.print(Rule(head))
         tbl = Table(header_style="bold cyan")
         for col in ("#", "method", "status", "type", "url"):
             tbl.add_column(col)
@@ -3545,15 +3704,15 @@ def _hook_daemon(a, d, action):
     if action == "remove":
         if not getattr(a, "id", None):
             raise UserError("hook remove needs an ID (see: chromectl --daemon hook list)", "bad-args")
-        info = d.hook_remove(a.id)
+        info = d.hook_remove(a.host, a.port, a.id)
         return emit(a, {"ok": info["removed"], **info}, lambda: console.print(
             f"[green]removed[/green] {esc(a.id)}" if info["removed"]
             else f"[yellow]no such hook[/yellow] {esc(a.id)}"))
     if action == "clear":
-        info = d.hook_clear()
+        info = d.hook_clear(a.host, a.port)
         return emit(a, {"ok": True, **info},
                     lambda: console.print(f"[green]cleared[/green] {info['removed']} hook(s)"))
-    info = d.hook_list()                  # list
+    info = d.hook_list(a.host, a.port)    # list
 
     def render():
         if not info["hooks"]:
@@ -3561,11 +3720,13 @@ def _hook_daemon(a, d, action):
                           "(chromectl --daemon hook stealth)")
             return
         tbl = Table(header_style="bold cyan")
-        for col in ("id", "targets", "source"):
+        for col in ("id", "instance", "attached", "targets", "source"):
             tbl.add_column(col)
         for h in info["hooks"]:
             src = h["source"].replace("\n", " ")
-            tbl.add_row(esc(h["id"]), str(h["sessions"]),
+            tbl.add_row(esc(h["id"]), esc(h.get("instance", "")),
+                        "yes" if h.get("attached") else "no",
+                        str(h["sessions"]),
                         (esc(src[:70]) + "…") if len(src) > 70 else esc(src))
         console.print(tbl)
     return emit(a, {"ok": True, **info}, render)
@@ -3899,17 +4060,18 @@ def _load_source(a):
         return _parse_curl(_read_source(a.curl))
     if a.har:
         return _parse_har_entry(_read_source(a.har), a.index)
-    return _load_from_buffer(a.last)          # --last N
+    return _load_from_buffer(a.last, getattr(a, "host", None), getattr(a, "port", None),
+                             getattr(a, "target", None))   # --last N
 
 
-def _load_from_buffer(n):
+def _load_from_buffer(n, host=None, port=None, target=None):
     """Pull the Nth-most-recent request from the daemon's capture buffer."""
     from chromectl import daemon as d
     if not d._IN_DAEMON:
         raise UserError("replay --last reads the daemon capture buffer — start it "
                         "(chromectl daemon start), `buffer start TARGET`, and route "
                         "with --daemon", "bad-args")
-    rec = d.buffer_get(-int(n))               # --last 1 = most recent
+    rec = d.buffer_get(-int(n), host=host, port=port, target=target or None)
     if rec is None:
         raise UserError("capture buffer is empty or index out of range "
                         "(see: chromectl --daemon buffer list)", "not-found")

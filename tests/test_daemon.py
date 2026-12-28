@@ -1,0 +1,428 @@
+"""Daemon lane: concurrent per-tab locking, per-instance hooks and per-tab capture buffers."""
+import contextlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+import pytest
+
+from .conftest import MOCK_KEYCHAIN, free_port
+
+
+def _wire(sock_path, req, timeout=60):
+    """One request/response over the daemon's Unix socket (the same wire `cx` speaks)."""
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(timeout)
+    s.connect(sock_path)
+    f = s.makefile("rwb")
+    try:
+        f.write((json.dumps(req) + "\n").encode())
+        f.flush()
+        line = f.readline()
+        if not line:
+            raise EOFError("daemon closed the connection")
+        return json.loads(line)
+    finally:
+        with contextlib.suppress(Exception):
+            f.close()
+        s.close()
+
+
+class Daemon:
+    def __init__(self, env, sock, chrome):
+        self.env, self.sock, self.chrome = env, sock, chrome
+
+    def op(self, req, timeout=60):
+        return _wire(self.sock, req, timeout=timeout)
+
+    def run(self, *args, port=None, json_mode=True, timeout=60):
+        argv = ["--port", str(self.chrome if port is None else port)]
+        argv += [str(a) for a in args]
+        if json_mode:
+            argv.append("--json")
+        resp = _wire(self.sock, {"argv": argv}, timeout=timeout)
+        payload = None
+        if json_mode and resp.get("stdout", "").strip():
+            payload = json.loads(resp["stdout"])
+        return payload, resp
+
+
+@pytest.fixture
+def daemon(chrome, state_env, short_tmp):
+    env = dict(state_env, HOME=str(short_tmp))
+    p = subprocess.run([sys.executable, "-m", "chromectl", "daemon", "start"],
+                       capture_output=True, text=True, timeout=30, env=env)
+    assert p.returncode == 0, p.stdout + p.stderr
+    sock = str(short_tmp / ".chromectl" / "daemon.sock")
+    d = Daemon(env, sock, chrome)
+    try:
+        yield d
+    finally:
+        subprocess.run([sys.executable, "-m", "chromectl", "daemon", "stop"],
+                       capture_output=True, text=True, timeout=30, env=env)
+
+
+# --- locking ---------------------------------------------------------------
+def test_parallel_tabs_do_not_block_each_other(daemon, tab, server):
+    ta = tab(f"{server}/index.html")
+    tb = tab(f"{server}/index.html")
+    slow = {}
+
+    def run_slow():
+        slow["res"] = daemon.run("wait", ta, "--selector", "#never", "--timeout", "4s")
+
+    th = threading.Thread(target=run_slow)
+    th.start()
+    time.sleep(0.4)
+    started = time.time()
+    got, resp = daemon.run("eval", tb, "1 + 1")
+    elapsed = time.time() - started
+    st_started = time.time()
+    st = daemon.op({"op": "status"})
+    st_elapsed = time.time() - st_started
+    th.join(timeout=15)
+    assert got == 2 and resp["code"] == 0, resp
+    assert elapsed < 1.0, f"eval on another tab took {elapsed:.2f}s behind the wait"
+    assert st.get("ok") is True and st_elapsed < 1.0, f"daemon status took {st_elapsed:.2f}s"
+    assert slow["res"][1]["code"] == 1, slow["res"][1]
+
+
+def test_concurrent_evals_stay_with_their_caller(daemon, tab, server):
+    tids = [tab(f"{server}/index.html") for _ in range(4)]
+    errors = []
+
+    def worker(i):
+        try:
+            for j in range(25):
+                tid = tids[i % 4]
+                val = i * 1000 + j + 7
+                if (i + j) % 2 == 0:
+                    got, resp = daemon.run("eval", tid, f"{val} + 0")
+                    if resp["code"] != 0 or got != val:
+                        errors.append((i, j, "json", got, resp))
+                elif j % 5 == 0:             # rich-rendered output through the shared console
+                    _got, resp = daemon.run("eval", tid, f"({{v: {val}}})", json_mode=False)
+                    if resp["code"] != 0 or f'"v": {val}' not in resp["stdout"]:
+                        errors.append((i, j, "rich", resp))
+                else:
+                    _got, resp = daemon.run("eval", tid, f"{val} + 0", json_mode=False)
+                    if resp["code"] != 0 or resp["stdout"].strip() != str(val):
+                        errors.append((i, j, "human", resp))
+        except Exception as e:                  # noqa: BLE001 - reported below
+            errors.append((i, "exception", repr(e)))
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(8)]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(timeout=60)
+    assert not any(th.is_alive() for th in threads), "a worker never finished"
+    assert not errors, errors[:5]
+
+
+def test_same_tab_commands_run_in_order(daemon, page):
+    with page("/index.html") as tid:
+        first = {}
+
+        def run_first():
+            started = time.time()
+            first["res"] = daemon.run(
+                "eval", tid, "new Promise(r => setTimeout(() => r('first'), 800))")
+            first["started"], first["ended"] = started, time.time()
+
+        th = threading.Thread(target=run_first)
+        th.start()
+        time.sleep(0.2)
+        started2 = time.time()
+        got2, resp2 = daemon.run("eval", tid, "'second'")
+        ended2 = time.time()
+        th.join(timeout=10)
+        got1, resp1 = first["res"]
+        assert resp1["code"] == 0 and got1 == "first", resp1
+        assert resp2["code"] == 0 and got2 == "second", resp2
+        assert started2 < first["ended"], "the second command did not overlap the first"
+        assert ended2 >= first["ended"] - 0.05, "the second command overtook the first"
+
+
+def test_daemon_stop_answers_while_command_runs(daemon, page):
+    with page("/index.html") as tid:
+        done = {}
+
+        def run_slow():
+            try:
+                done["res"] = daemon.run("wait", tid, "--selector", "#never", "--timeout", "8s")
+            except Exception as e:              # noqa: BLE001 - the daemon may drop the socket
+                done["err"] = repr(e)
+
+        th = threading.Thread(target=run_slow)
+        th.start()
+        time.sleep(0.5)
+        started = time.time()
+        p = subprocess.run([sys.executable, "-m", "chromectl", "daemon", "stop"],
+                           capture_output=True, text=True, timeout=10, env=daemon.env)
+        elapsed = time.time() - started
+        assert p.returncode == 0, p.stdout + p.stderr
+        assert elapsed < 2.0, f"daemon stop took {elapsed:.2f}s with a command running"
+        th.join(timeout=6)
+        assert not th.is_alive(), "the slow command should end when the daemon stops"
+
+
+def test_client_disconnect_releases_tab_lock(daemon, page):
+    with page("/index.html") as tid:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.connect(daemon.sock)
+        req = {"argv": ["--port", str(daemon.chrome), "wait", tid,
+                        "--selector", "#never", "--timeout", "800ms", "--json"]}
+        s.sendall((json.dumps(req) + "\n").encode())
+        time.sleep(0.2)
+        s.close()                                # hang up mid-command
+        time.sleep(0.9)                          # let the orphaned command end
+        started = time.time()
+        got, resp = daemon.run("eval", tid, "5")
+        assert resp["code"] == 0 and got == 5, resp
+        assert time.time() - started < 1.5, "disconnected command kept the tab lock"
+
+
+def test_run_command_releases_output_buffers_when_dispatch_raises(monkeypatch):
+    from chromectl import cli as cx
+    from chromectl import daemon as d
+    seen = {}
+
+    def boom(args):
+        print("partial output")
+        seen["buf"] = getattr(d._OUT_TLS, "stdout", None)
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(cx, "dispatch", boom)
+    monkeypatch.setattr(sys, "stdout", d._StreamProxy(sys.stdout, "stdout"))
+    monkeypatch.setattr(sys, "stderr", d._StreamProxy(sys.stderr, "stderr"))
+    res = d._run_command(cx, ["eval", "x", "1", "--json"])
+    assert res["code"] == 1 and "boom" in res["stderr"], res
+    assert "partial output" in res["stdout"], res
+    assert seen["buf"] is not None
+    assert getattr(d._OUT_TLS, "stdout", None) is None
+    assert getattr(d._OUT_TLS, "stderr", None) is None
+
+
+def test_daemon_survives_a_rejected_command(daemon):
+    resp = _wire(daemon.sock, {"argv": ["no-such-command"]})
+    assert resp["code"] != 0, resp
+    assert daemon.op({"op": "ping"}) == {"ok": True}
+
+
+# --- hooks per instance -----------------------------------------------------
+def _poll_eval(daemon, port, tid, expr, want, timeout=8):
+    deadline = time.time() + timeout
+    got = None
+    while time.time() < deadline:
+        got, resp = daemon.run("eval", tid, expr, port=port)
+        if resp["code"] == 0 and got == want:
+            return got
+        time.sleep(0.2)
+    return got
+
+
+def _start_instance(state_env, name, port):
+    p = subprocess.run([sys.executable, "-m", "chromectl", "start", "--name", name,
+                        "--port", str(port), "--ephemeral",
+                        f"--chrome-arg={MOCK_KEYCHAIN}", "--json"],
+                       capture_output=True, text=True, timeout=120, env=state_env)
+    assert p.returncode == 0, p.stdout + p.stderr
+
+
+def _stop_instance(state_env, name):
+    with contextlib.suppress(Exception):
+        subprocess.run([sys.executable, "-m", "chromectl", "stop", name, "--purge",
+                        "--force", "--json"], capture_output=True, text=True, timeout=60,
+                       env=state_env)
+
+
+def _wait_port_down(port, timeout=10):
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        try:
+            with socket.create_connection(("127.0.0.1", port), 0.3):
+                time.sleep(0.1)
+        except OSError:
+            return
+    raise AssertionError(f"port {port} never went down")
+
+
+@pytest.fixture
+def second(state_env):
+    port = free_port()
+    name = f"daemon-second-{port}"
+    _start_instance(state_env, name, port)
+    try:
+        yield port
+    finally:
+        _stop_instance(state_env, name)
+
+
+def test_hooks_are_per_instance_and_remove_only_where_addressed(daemon, second, server, chrome):
+    reg_a, ra = daemon.run("hook", "add", "--id", "mark",
+                           "--source", "window.__MARK = 'one'", port=chrome)
+    reg_b, rb = daemon.run("hook", "add", "--id", "mark",
+                           "--source", "window.__MARK = 'two'", port=second)
+    assert ra["code"] == 0 and reg_a["id"] == "mark", reg_a
+    assert rb["code"] == 0 and reg_b["id"] == "mark", reg_b
+    assert reg_a.get("instance") != reg_b.get("instance")
+
+    la, _ = daemon.run("hook", "list", port=chrome)
+    lb, _ = daemon.run("hook", "list", port=second)
+    assert la["attached"] is True and lb["attached"] is True
+    assert [h["id"] for h in la["hooks"]] == ["mark"]
+    assert [h["id"] for h in lb["hooks"]] == ["mark"]
+    assert la["hooks"][0]["instance"] != lb["hooks"][0]["instance"]
+    assert la["hooks"][0]["attached"] is True and lb["hooks"][0]["attached"] is True
+
+    opened = []
+    try:
+        oa, r = daemon.run("open", f"{server}/index.html", port=chrome)
+        assert r["code"] == 0, r
+        ob, r = daemon.run("open", f"{server}/index.html", port=second)
+        assert r["code"] == 0, r
+        opened = [(chrome, oa["id"]), (second, ob["id"])]
+        assert _poll_eval(daemon, chrome, oa["id"], "window.__MARK", "one") == "one"
+        assert _poll_eval(daemon, second, ob["id"], "window.__MARK", "two") == "two"
+
+        rm, r = daemon.run("hook", "remove", "--id", "mark", port=chrome)
+        assert r["code"] == 0 and rm["removed"] is True, rm
+        la, _ = daemon.run("hook", "list", port=chrome)
+        lb, _ = daemon.run("hook", "list", port=second)
+        assert la["hooks"] == [], la
+        assert [h["id"] for h in lb["hooks"]] == ["mark"] and lb["attached"] is True, lb
+
+        # a tab opened on the other instance still gets its hook
+        oc, r = daemon.run("open", f"{server}/index.html", port=second)
+        assert r["code"] == 0, r
+        opened.append((second, oc["id"]))
+        assert _poll_eval(daemon, second, oc["id"], "window.__MARK", "two") == "two"
+    finally:
+        for port, tid in opened:
+            with contextlib.suppress(Exception):
+                daemon.run("close", tid, port=port)
+        for port in (chrome, second):
+            with contextlib.suppress(Exception):
+                daemon.run("hook", "clear", port=port)
+
+
+def test_hooks_survive_browser_restart_and_reattach(daemon, state_env, server):
+    port = free_port()
+    name = f"hook-restart-{port}"
+    _start_instance(state_env, name, port)
+    try:
+        reg, r = daemon.run("hook", "add", "--id", "keep",
+                            "--source", "window.__KEEP = 'yes'", port=port)
+        assert r["code"] == 0 and reg["id"] == "keep", reg
+        lst, _ = daemon.run("hook", "list", port=port)
+        assert lst["attached"] is True and lst["hooks"][0]["id"] == "keep"
+
+        _stop_instance(state_env, name)
+        _wait_port_down(port)
+        deadline = time.time() + 8
+        while time.time() < deadline:
+            lst, _ = daemon.run("hook", "list", port=port)
+            if lst.get("attached") is False:
+                break
+            time.sleep(0.25)
+        assert lst["attached"] is False, lst
+        assert [h["id"] for h in lst["hooks"]] == ["keep"], lst
+        assert lst["hooks"][0]["attached"] is False, lst
+
+        _start_instance(state_env, name, port)
+        deadline = time.time() + 12
+        while time.time() < deadline:
+            lst, _ = daemon.run("hook", "list", port=port)
+            if lst.get("attached") is True:
+                break
+            time.sleep(0.25)
+        assert lst["attached"] is True, lst
+
+        opened, r = daemon.run("open", f"{server}/index.html", port=port)
+        assert r["code"] == 0, r
+        try:
+            assert _poll_eval(daemon, port, opened["id"], "window.__KEEP", "yes") == "yes"
+        finally:
+            daemon.run("close", opened["id"], port=port)
+    finally:
+        with contextlib.suppress(Exception):
+            daemon.run("hook", "clear", port=port)
+        _stop_instance(state_env, name)
+
+
+# --- capture buffers --------------------------------------------------------
+def _wait_buffer_count(daemon, tid, n=1, timeout=6):
+    deadline = time.time() + timeout
+    info = {}
+    while time.time() < deadline:
+        info, resp = daemon.run("buffer", "list", tid)
+        if resp["code"] == 0 and info["count"] >= n:
+            return info
+        time.sleep(0.15)
+    raise AssertionError(f"buffer {tid} never recorded {n}: {info}")
+
+
+def test_buffers_are_per_tab_and_report_a_closed_tab(daemon, tab, server, jcli):
+    t1 = tab(f"{server}/index.html")
+    t2 = tab(f"{server}/page2.html")
+    a, ra = daemon.run("buffer", "start", t1, "--maxlen", "10")
+    b, rb = daemon.run("buffer", "start", t2, "--maxlen", "20")
+    assert ra["code"] == 0 and a["id"] == t1, (a, ra)
+    assert rb["code"] == 0 and b["id"] == t2, (b, rb)
+
+    assert daemon.run("goto", t1, f"{server}/index.html?buf=1")[1]["code"] == 0
+    assert daemon.run("goto", t2, f"{server}/page2.html?buf=2")[1]["code"] == 0
+    i1 = _wait_buffer_count(daemon, t1)
+    i2 = _wait_buffer_count(daemon, t2)
+    assert i1["running"] is True and i1["id"] == t1, i1
+    assert i2["running"] is True and i2["id"] == t2, i2
+    assert any("index.html" in (x["url"] or "") for x in i1["transactions"]), i1
+    assert any("page2.html" in (x["url"] or "") for x in i2["transactions"]), i2
+
+    latest, _ = daemon.run("buffer", "list")
+    assert latest["id"] == t2 and latest["running"] is True, latest
+
+    # a request only in tab 1's buffer is what replay --last finds for tab 1
+    ev, er = daemon.run("eval", t1,
+                        f"fetch('{server}/data.json?t1only=1').then(r => r.status)")
+    assert er["code"] == 0 and ev == 200, (ev, er)
+    deadline = time.time() + 6
+    while time.time() < deadline:
+        cur, _ = daemon.run("buffer", "list", t1)
+        if any("t1only=1" in (x["url"] or "") for x in cur["transactions"]):
+            break
+        time.sleep(0.15)
+    assert any("t1only=1" in (x["url"] or "") for x in cur["transactions"]), cur
+    rep, rr = daemon.run("replay", "--last=1", t1, "--bodycap", "40")
+    assert rr["code"] == 0 and rep["ok"] is True, (rep, rr)
+    assert "t1only=1" in rep["request"]["url"], rep
+
+    stopped, rs = daemon.run("buffer", "stop", t1)
+    assert rs["code"] == 0 and stopped["stopped"] is True, stopped
+    still, _ = daemon.run("buffer", "list", t2)
+    assert still["running"] is True, still
+    latest, _ = daemon.run("buffer", "list")
+    assert latest["id"] == t2 and latest["running"] is True, latest
+
+    t3 = tab(f"{server}/empty.html")
+    c, rc = daemon.run("buffer", "start", t3)
+    assert rc["code"] == 0 and c["id"] == t3, (c, rc)
+    jcli("close", t3)
+    deadline = time.time() + 6
+    closed = {}
+    while time.time() < deadline:
+        closed, _ = daemon.run("buffer", "list", t3)
+        if closed.get("running") is False and closed.get("closed") is True:
+            break
+        time.sleep(0.2)
+    assert closed["running"] is False and closed["closed"] is True, closed
+    _got, human = daemon.run("buffer", "list", t3, json_mode=False)
+    assert human["code"] == 0 and "closed" in human["stdout"].lower(), human
+
+    daemon.run("buffer", "stop", t2)
+    daemon.run("buffer", "stop", t3)

@@ -26,6 +26,56 @@ class CDPTimeout(TimeoutError):
     that one means "nothing is there" while this one means "the page is stuck"."""
 
 
+class _CmdLock:
+    """Re-entrant lock for one pooled connection, tracking which thread holds it.
+
+    The owner counts let the daemon release whatever a command thread still holds
+    in a ``finally`` (even if the command failed before ``close()``) and let
+    ``connect()`` spot a two-command lock cycle before blocking forever.
+    """
+
+    def __init__(self):
+        self._lock = threading.RLock()
+        self._guard = threading.Lock()
+        self._counts = {}
+        self._owner = None
+
+    def acquire(self, timeout=None):
+        me = threading.get_ident()
+        if timeout is None:
+            ok = self._lock.acquire()
+        else:
+            ok = self._lock.acquire(timeout=max(0.0, timeout))
+        if ok:
+            with self._guard:
+                self._counts[me] = self._counts.get(me, 0) + 1
+                self._owner = me
+        return ok
+
+    def release_one(self):
+        me = threading.get_ident()
+        with self._guard:
+            n = self._counts.get(me, 0)
+            if n <= 0:
+                return False
+            if n == 1:
+                del self._counts[me]
+                if self._owner == me:
+                    self._owner = None
+            else:
+                self._counts[me] = n - 1
+        self._lock.release()
+        return True
+
+    def release_all_current(self):
+        while self.release_one():
+            pass
+
+    def owner(self):
+        with self._guard:
+            return self._owner
+
+
 def events(c, deadline=None, poll=0.2):
     """Yield messages for `c`, buffered events first, then the live queue.
 
@@ -78,6 +128,7 @@ class CDP:
         self.begun = time.time()      # when the current command started
         self._pooled = False
         self._idle = False
+        self._cmd_lock = _CmdLock()
         self._untracked = set()       # request ids whose replies are dropped
         self._reply_hooks = {}        # request id -> callable(reply)
         self._cond = threading.Condition()
@@ -99,6 +150,8 @@ class CDP:
             while self._alive:
                 data = self.conn.recv()
                 if not data:
+                    if not getattr(self.conn, "connected", True):
+                        raise ConnectionError("connection closed")
                     continue
                 if isinstance(data, bytes):
                     data = data.decode("utf-8", "replace")
@@ -198,6 +251,7 @@ class CDP:
             pass
         if self._pooled:
             self._idle = True
+            self._cmd_lock.release_one()
             return
         self._alive = False
         try:
