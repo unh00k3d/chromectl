@@ -46,6 +46,11 @@ from chromectl import cli as cx  # noqa: E402
 HERE = os.path.dirname(os.path.abspath(__file__))
 FIXTURES = os.path.join(HERE, "fixtures")
 REPROS = os.path.join(os.path.dirname(HERE), "docs", "superpowers", "specs", "2026-12-27-gap-repros")
+# A throwaway HOME has no macOS keychain, and Chrome's cookie store waits for one before
+# it sends the first request: every page load hangs, now and then, for minutes.
+# Pass this to every Chrome the suite starts. (Never a product default: it would
+# lose the saved logins of a real profile.)
+MOCK_KEYCHAIN = "--use-mock-keychain"
 
 
 def require_chrome():
@@ -123,7 +128,7 @@ def chrome(state_env):
     name = f"pytest-{port}"
     proc = subprocess.run(
         [sys.executable, "-m", "chromectl", "start", "--name", name,
-         "--port", str(port), "--ephemeral"],
+         "--port", str(port), "--ephemeral", f"--chrome-arg={MOCK_KEYCHAIN}"],
         capture_output=True, text=True, timeout=120, env=state_env)
     if proc.returncode != 0:
         pytest.fail(f"could not start Chrome: {proc.stderr[-400:]}", pytrace=False)

@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from .conftest import free_port, require_chrome
+from .conftest import MOCK_KEYCHAIN, free_port, require_chrome
 
 
 # --- basics ---------------------------------------------------------------
@@ -469,7 +469,8 @@ def test_app_mode_injects_only_the_debug_port(manage, tmp_path):
     # Chrome 136+ refuses the debug port on a default profile, so pass one explicitly —
     # which also covers the "app with opt-in isolation" branch.
     p = manage("start", "--app", chrome_bin, "--name", name, "--port", port,
-               "--profile", str(tmp_path / "prof"), "--chrome-arg=--headless=new", "--json")
+               "--profile", str(tmp_path / "prof"), "--chrome-arg=--headless=new",
+               f"--chrome-arg={MOCK_KEYCHAIN}", "--json")
     try:
         assert p.returncode == 0, p.stdout + p.stderr
         got = json.loads(p.stdout)
@@ -507,7 +508,8 @@ def foreign_chrome(tmp_path):
     port = free_port()
     proc = subprocess.Popen(
         [chrome_bin, "--headless=new", f"--remote-debugging-port={port}",
-         f"--user-data-dir={tmp_path / 'foreign'}", "--no-first-run"],
+         f"--user-data-dir={tmp_path / 'foreign'}", "--no-first-run",
+         MOCK_KEYCHAIN],
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     try:
         for _ in range(60):
@@ -563,7 +565,8 @@ def test_adopting_a_port_we_manage_keeps_its_provenance(manage):
     chrome_bin = require_chrome()
     port = free_port()
     started = f"pytest-mine-{port}"
-    p = manage("start", "--name", started, "--port", port, "--ephemeral", "--json")
+    p = manage("start", "--name", started, "--port", port, "--ephemeral",
+               f"--chrome-arg={MOCK_KEYCHAIN}", "--json")
     if p.returncode != 0:
         pytest.fail(f"could not start Chrome: {p.stdout[-300:]}")
     relabelled = f"pytest-relabel-{port}"
