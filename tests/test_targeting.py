@@ -377,3 +377,35 @@ def test_a_modal_in_the_way_is_named(jcli, page):
         assert rc == 1 and "obscured by <dialog#m>" in got["error"]["message"], got
         got, rc = jcli("fill", tid, "x", "--selector", "#q", "--timeout", "800")
         assert rc == 1 and 'a "Promo link" has it' in got["error"]["message"], got
+
+
+def test_a_click_never_lands_on_what_slides_over_its_target(jcli, page):
+    """The mover covers the button only after the mouse has arrived, so the hit test before
+    the press cannot see it. The press must be held back and tried again."""
+    with page("/empty.html") as tid:
+        jcli("eval", tid, """document.body.innerHTML = `
+          <button id=t style="position:absolute;left:50px;top:50px;width:100px;height:40px">Target</button>
+          <button id=m style="position:absolute;left:400px;top:50px;width:100px;height:40px">Mover</button>`;
+          window.log = []; const $ = id => document.getElementById(id);
+          for (const e of ['pointerdown', 'mousedown', 'mouseup', 'click', 'focus'])
+            for (const id of ['t', 'm']) $(id).addEventListener(e, () => log.push(id + ':' + e));
+          $('t').addEventListener('mousemove', () => {
+            $('m').style.left = '50px'; setTimeout(() => { $('m').style.left = '400px'; }, 400); }, {once: true}); 1""")
+        got, rc = jcli("click", tid, "--selector", "#t")
+        assert rc == 0, got
+        log = value(jcli, tid, "log")
+        assert "t:click" in log and not [e for e in log if e.startswith("m:")], log
+
+
+def test_a_click_on_a_target_that_stays_covered_fails_and_names_the_cover(jcli, page):
+    with page("/empty.html") as tid:
+        jcli("eval", tid, """document.body.innerHTML = `<button id=t style="width:100px;height:40px">Target</button>
+          <div id=veil hidden style="position:fixed;inset:0"></div>`; window.clicks = 0;
+          const v = document.getElementById('veil'); v.onclick = () => clicks++;
+          document.getElementById('t').addEventListener('mousemove', () => { v.hidden = false; }); 1""")
+        got, rc = jcli("click", tid, "--selector", "#t", "--timeout", "1500")
+        assert rc == 1 and got["error"]["kind"] == "timeout" and "div#veil" in got["error"]["message"], got
+        assert value(jcli, tid, "clicks") == 0
+        # and our guard is gone: the page takes clicks again
+        assert jcli("click", tid, "--at", "20,20")[1] == 0
+        assert value(jcli, tid, "clicks") == 1

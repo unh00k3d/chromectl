@@ -210,7 +210,25 @@ JS_CLICK_ID = r"""function() {
           text: text(this).replace(/\s+/g, ' ').trim().slice(0, 1000)};
 }"""
 
-JS_HIT = r"""function(x, y) {
+# Is `el`, the innermost element under the mouse, the target `t` or a part of it (flat tree),
+# or a <label> that activates it? Returns {ok} or {ok: false, cover: "div#modal.open"}.
+JS_HIT_OF = r"""
+  const cxHitOf = (el, t) => {
+    const flatUp = n => n.assignedSlot || n.parentNode || n.host;
+    for (let n = el; n; n = flatUp(n)) if (n === t) return {ok: true};
+    for (let n = el; n; n = flatUp(n)) {
+      if (n.tagName === 'LABEL' && n.control && n.control === t) return {ok: true};
+    }
+    if (!el || !el.tagName) return {ok: false, cover: 'nothing'};
+    let d = el.tagName.toLowerCase();
+    if (el.id) d += '#' + el.id;
+    if (typeof el.className === 'string' && el.className.trim())
+      d += '.' + el.className.trim().split(/\s+/).join('.');
+    return {ok: false, cover: d};
+  };
+"""
+
+JS_HIT = "function(x, y) {" + JS_HIT_OF + r"""
   // What a real click at (x, y) would land on: elementFromPoint, drilled through open
   // shadow roots. (DOM.getNodeForLocation misreports hits on scrolled pages.)
   let el = document.elementFromPoint(x, y);
@@ -219,18 +237,29 @@ JS_HIT = r"""function(x, y) {
     if (!inner || inner === el) break;
     el = inner;
   }
-  const flatUp = n => n.assignedSlot || n.parentNode || n.host;
-  for (let n = el; n; n = flatUp(n)) if (n === this) return {ok: true};
-  for (let n = el; n; n = flatUp(n)) {
-    if (n.tagName === 'LABEL' && n.control && n.control === this) return {ok: true};
-  }
-  if (!el) return {ok: false, cover: 'nothing'};
-  let d = el.tagName.toLowerCase();
-  if (el.id) d += '#' + el.id;
-  if (typeof el.className === 'string' && el.className.trim())
-    d += '.' + el.className.trim().split(/\s+/).join('.');
-  return {ok: false, cover: d};
+  return cxHitOf(el, this);
 }"""
+
+# The page can move something over the target between the hit test and the press. So check the
+# press itself, as it arrives: one that would go elsewhere is held back from the page, whole.
+# It ends by itself, should we die in between.
+JS_GUARD = "function() {" + JS_HIT_OF + r"""
+  const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick',
+                 'auxclick', 'contextmenu'];
+  const g = {hit: null};
+  const on = ev => {
+    if (!ev.isTrusted) return;
+    if (!g.hit) g.hit = cxHitOf(ev.composedPath()[0], this);
+    if (!g.hit.ok) { ev.preventDefault(); ev.stopImmediatePropagation(); }
+  };
+  if (globalThis.__cxGuard) globalThis.__cxGuard.end();
+  for (const t of types) window.addEventListener(t, on, true);
+  g.end = () => { for (const t of types) window.removeEventListener(t, on, true); return g.hit; };
+  setTimeout(g.end, 5000);
+  globalThis.__cxGuard = g;
+}"""
+JS_GUARD_END = """(() => { const g = globalThis.__cxGuard; if (!g) return null;
+  globalThis.__cxGuard = null; return g.end(); })()"""
 
 JS_ROW_POINTS = r"""function() {
   const role = (this.getAttribute('role') || '').toLowerCase();
@@ -848,11 +877,35 @@ def _mouse(pg, typ, x, y, **kw):
     pg.c.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, **kw})
 
 
+def _press_on(pg, loc, timeout_ms, press):
+    """Aim at the element and call press(x, y), again if something got in its way."""
+    deadline = time.time() + timeout_ms / 1000
+    while True:
+        bid, (x, y), _ = _actionable(pg, loc, deadline)
+        _mouse(pg, "mouseMoved", x, y)
+        try:
+            pg.call_on(bid, JS_GUARD)
+        except Exception:               # replaced as the mouse arrived: aim again
+            if time.time() >= deadline:
+                raise DomError("detached") from None
+            continue
+        press(x, y)
+        try:
+            hit = pg.eval(JS_GUARD_END)
+        except Exception:
+            hit = None                  # the press took the page away
+        if not hit or hit["ok"]:
+            return
+        if time.time() >= deadline:
+            raise DomError(f"obscured by <{hit['cover']}>")
+        time.sleep(POLL)
+
+
 def click(pg, loc, timeout_ms):
-    _, (x, y), _ = _actionable(pg, loc, time.time() + timeout_ms / 1000)
-    _mouse(pg, "mouseMoved", x, y)
-    _mouse(pg, "mousePressed", x, y, button="left", buttons=1, clickCount=1)
-    _mouse(pg, "mouseReleased", x, y, button="left", buttons=0, clickCount=1)
+    def press(x, y):
+        _mouse(pg, "mousePressed", x, y, button="left", buttons=1, clickCount=1)
+        _mouse(pg, "mouseReleased", x, y, button="left", buttons=0, clickCount=1)
+    _press_on(pg, loc, timeout_ms, press)
 
 
 def hover(pg, loc, timeout_ms):
