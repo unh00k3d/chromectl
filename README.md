@@ -250,6 +250,11 @@ chromectl click example --text Delete --on-dialog accept  # answer the confirm()
 chromectl fill example "ada@x.com" --selector "#email" --enter   # fill + submit (auto-waits)
 chromectl hover example --selector ".menu"                # hover (reveals submenus)
 
+chromectl dblclick example --text "Q3 total"              # double-click; also: rightclick
+chromectl click example --text "Row 5" --modifiers Shift  # Shift, Ctrl, Alt, Meta, Mod
+chromectl drag example --text "Card A" --to-text "Done"   # pointer-based or native drag and drop
+chromectl scroll example --by 0,600                       # real wheel events (page or --selector)
+chromectl scroll example --until-text "Order 4711"        # virtual lists and infinite feeds
 chromectl expand example --path "Admin > Workflow > Approvals"   # open a menu tree level by level
 chromectl goto example https://app.example/ --wait networkidle      # SPA: wait for the app, not load
 
@@ -454,13 +459,13 @@ throwaway profile, and serve fixtures from `tests/fixtures` over a local HTTP se
 they never touch your own instances. They look for Chrome on PATH and in the usual
 macOS and Windows locations, and **fail** when there is none; set `CHROMECTL_SKIP_BROWSER=1`
 to skip them on purpose. `tests/test_gaps.py` holds the findings of
-`docs/superpowers/specs/2026-12-27-cross-stack-gap-analysis.md`; the open ones are strict
-`xfail`s, so remove the `@gap` marker when you fix one.
+`docs/superpowers/specs/2026-12-27-cross-stack-gap-analysis.md`, one test or more per finding.
 
 ## Layout
 - `chromectl/cli.py` — the CLI.
 - `chromectl/session.py` — the CDP connection: reader thread, dialogs, opened tabs, deadlines.
 - `chromectl/dom.py` — the element engine (locators, actionability, real input, AX snapshot).
+- `chromectl/netlog.py` — one record per request and redirect hop, and what is still in flight.
 - `chromectl/reading.py` — page text, Markdown, links and fields, through open shadow roots.
 - `chromectl/png.py` — joins the tiles of a full-page screenshot.
 - `chromectl/SKILL.md` — the agent skill, installed by `chromectl skill install`.

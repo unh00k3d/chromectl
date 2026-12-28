@@ -123,6 +123,24 @@ widgets and delegated handlers rather than native tags. The reliable loop:
   `screenshot` (CSS pixels). Use it for a canvas, or for what you can only see. `hit` says what is there.
 - `obscured by <div#modal>` in a timeout means that something covers the element: deal with that first.
 
+## Scrolling, dragging and other mouse actions
+
+```bash
+chromectl scroll example --by 0,600                      # real wheel events; negative values go up/left
+chromectl scroll example --selector '.grid' --to bottom  # inside a scrollable element
+chromectl scroll example --until-text "Order 4711"       # virtual lists and feeds: until it shows or the end
+chromectl dblclick example --text "Q3 total"             # e.g. to edit a grid cell
+chromectl rightclick example --selector '.row'           # a page's own context menu (then click its item)
+chromectl click example --text "Row 5" --modifiers Shift # Shift, Ctrl, Alt, Meta, Mod
+chromectl drag example --text "Card A" --to-text "Done"  # also --to X,Y, --by DX,DY, --to-selector, --to-ref
+```
+
+- `scroll` returns what it `scrolled`, the new `position` and `atEnd`. `scrolled: {x: 0, y: 0}` means nothing moved.
+- `drag` works for pointer-based widgets (sortable lists, sliders, canvas) and for native HTML5 drag and drop:
+  `native` says which one the page used. It reports the gesture, not what the page made of it, so check the result.
+- `expand` opens each level the way the widget wants it (`via`: its arrow, the row or the keyboard), waits for
+  children that load late, and leaves an open branch alone.
+
 ## Typing
 
 - **`fill` checks what it did.** The result has `verified: true` and `actual`. When the field
@@ -185,7 +203,8 @@ connection:
 
 - **`--daemon` (resident):** kept in a registry and re-applied to every current and
   future tab via browser-level auto-attach — survives navigations and new tabs.
-  Needs `chromectl daemon start`.
+  Needs `chromectl daemon start`. Hooks belong to the instance they were added for (`-i`), and
+  are applied again when that browser is restarted on the same port.
 - **inside `run` (per-tab, no daemon):** applied to one tab for the life of the run.
   Because it only affects a tab's *next* document, register it on a tab you already
   have, then navigate — `run --step 'open about:blank' --step 'hook stealth' --step 'goto URL'`.
@@ -201,7 +220,7 @@ itself still has side-channels.
   and `replay` take seconds, the others milliseconds), and every one accepts `5s` or `800ms`.
 - **target** (a tab): id-prefix, url/title substring, `browser`, or empty = first page. In `run`, omit to use the current tab. Prefer `list --json` + id-prefix.
 - **`--json`** works on **every** command → one plain, pipeable JSON value on stdout (errors included). See below.
-- Put **options after positionals**. Locate elements (click/fill/hover/wait) by `--selector`, `--text`, `--role`+`--name`, or `--ref N` (from last `snapshot`).
+- Put **options after positionals**. Locate elements (click/fill/hover/scroll/drag/wait…) by `--selector`, `--text`, `--role`+`--name`, or `--ref N` (from last `snapshot`).
 - **Emulation** (`emulate`/`resize`) reverts on exit — use `--shot`, `--hold`, or an `emulate` step in a `run`.
 - Non-zero exit on failure. `lighthouse` needs `npm i -g lighthouse`.
 - **instance kinds**: `instances --json` carries `kind` (`chrome`/`app`) and `managed`
@@ -232,6 +251,11 @@ mode and its result is captured:
 
 ## Reading the answers
 
+- **Network idle** means that nothing was in flight for 500 ms. WebSockets, EventSources and answers whose body
+  the page never reads do not count. `wait --network-idle` knows about requests that an earlier command started
+  (a click in one process, the wait in the next). A page that polls never gets idle: `goto --wait networkidle` then says
+  `networkIdle: false` and names the requests in `inflight`; `wait` fails with `timeout` and names them too.
+  Wait for a text or selector on such a page.
 - **`open` / `goto`** report `status` (the HTTP status) and `loaded`. A 404 or a 500 is a
   page that loaded: `ok: true` with that `status`. DNS, TLS and connection failures are
   `ok: false`, kind `navigation-failed`, and `open` then leaves no tab behind.
@@ -279,6 +303,12 @@ chromectl intercept --block '*doubleclick*' --block '*analytics*' --max 10
 chromectl intercept --stub '*/api/user=fixtures/user.json' --status 200 --max 10
 chromectl intercept --header 'X-Test: 1' --max 10
 ```
+
+**What `capture` and `watch` list.** Every hop of a redirect is its own record (`redirectURL`), with the headers
+that were really sent, cookies included. Requests of workers and of frames from other sites have `from: "worker"` or
+`"iframe"`. A WebSocket has `messages: {sent, received}`, an EventSource the number of `events`; neither keeps
+`capture --quiet` from ending. A request that never got an answer is listed without a `status`. When a page
+`fetch`es something and never reads the body, Chrome keeps no body: the record then has a `note` instead.
 
 Downloads need arming — headless Chrome discards them otherwise:
 
@@ -359,6 +389,9 @@ user-only Unix socket at `~/.chromectl/daemon.sock` speaking
 one-JSON-object-per-line — the same seam an agent holds open to drive Chrome as
 a live stream.
 
+Commands from several clients run at the same time. On the same tab they run one after the other, and the waiting
+counts against the command's `--timeout`.
+
 ### Capture buffer + `replay --last`
 
 The daemon can hold an always-on tap on a target's traffic — a bounded ring
@@ -374,6 +407,10 @@ chromectl --daemon replay --last               # replay the most recent request
 chromectl --daemon replay --last 3 --as b.json # 3rd-most-recent, as another identity
 chromectl --daemon buffer stop
 ```
+
+There is one buffer per tab, and several can run at once. `buffer list`, `buffer stop` and `replay --last` take a tab;
+without one they use the buffer started last in the addressed instance (`-i`). When the tab is closed the buffer
+stays readable, and `state` says `closed`.
 
 Records hold the full request (method/url/headers/body) — enough to replay and
 tamper — but not response bodies, so memory stays bounded by the ring size.

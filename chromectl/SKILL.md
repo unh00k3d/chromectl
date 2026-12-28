@@ -85,6 +85,9 @@ pixels of a plain `screenshot`. `click`/`fill`/`hover` auto-wait for the
 element to be visible, enabled, stable and uncovered, then send real mouse/keyboard
 events — no manual sleeps.
 
+Also: `scroll --by 0,600`, `scroll --until-text "Order 4711"` (virtual lists, feeds), `dblclick`, `rightclick`,
+`click --modifiers Shift`, `drag --text "Card A" --to-text "Done"` (it reports the gesture: check what the page made of it).
+
 Make waiting explicit rather than sleeping: `wait --selector X`, `--text X`,
 `--url X`, `--gone`, or `--network-idle`. Every `--timeout` accepts `5s` or `800ms`.
 
@@ -126,6 +129,9 @@ which clones the user's entire real Chrome profile.
 
 - `capture URL --json` — full request/response transactions, Burp-style. `--har out.har`
   to open in DevTools. Filter with `--type xhr`.
+  Redirect hops are separate records; `from` marks worker and frame requests; WebSockets carry `messages`.
+- `goto --wait networkidle` with `networkIdle: false` names what is still running in `inflight`. A polling page
+  never gets idle: wait for a text or selector there.
 - `watch --json --max 5` — a bounded one-line-per-request tail. **Always pass `--max`**
   or it runs until interrupted.
 - `intercept --block '*doubleclick*' --max 10` — block requests. Also
