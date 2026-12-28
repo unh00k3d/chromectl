@@ -383,8 +383,8 @@ Release downloads are verified against the SHA256SUMS.
 | `cheat (commands)` | `--json` | print the entire command surface in one call (agent-friendly) |
 | `open` | `<url> --json` | open a new tab at URL |
 | `close` | `<target> --json` | close a tab |
-| `goto (nav)` | `[target] <url> --json --timeout TIMEOUT --wait {load,domcontentloaded,networkidle,none} --wait-for-text STR --wait-for-selector CSS` | navigate a tab to URL |
-| `eval (js)` | `[target] js... --json --file PATH` | run JavaScript in a tab |
+| `goto (nav)` | `[target] <url> --json --timeout TIMEOUT --wait {load,domcontentloaded,networkidle,none} --wait-for-text STR --wait-for-selector CSS --on-dialog {accept,dismiss} --dialog-text TEXT` | navigate a tab to URL |
+| `eval (js)` | `[target] js... --json --file PATH --on-dialog {accept,dismiss} --dialog-text TEXT` | run JavaScript in a tab |
 | `html` | `[target] --json --out OUT --max MAX` | dump a tab's HTML |
 | `text` | `[target] --json` | dump a tab's visible text |
 | `cookies` | `[target] --json --set NAME=VALUE --delete NAME --clear --url URL --domain DOMAIN` | list, set, delete or clear cookies |
@@ -393,26 +393,26 @@ Release downloads are verified against the SHA256SUMS.
 | `read` | `[target] --json --out OUT --max MAX` | extract main content as clean Markdown |
 | `extract` | `[target] --json --field name=sel` | scrape fields to JSON: --field name=selector[@attr][] |
 | `links` | `[target] --json --internal --external` | list page links (text + href) |
-| `wait` | `[target] --json --selector SELECTOR --text TEXT --url URL --network-idle --gone --timeout TIMEOUT` | wait for a selector/text/url/network-idle |
-| `fill-form` | `<target> --json --set sel=value --submit SELECTOR --enter --timeout TIMEOUT` | fill multiple fields, optionally submit |
+| `wait` | `[target] --json --selector SELECTOR --text TEXT --url URL --network-idle --gone --timeout TIMEOUT --on-dialog {accept,dismiss} --dialog-text TEXT` | wait for a selector/text/url/network-idle |
+| `fill-form` | `<target> --json --set sel=value --submit SELECTOR --enter --timeout TIMEOUT --on-dialog {accept,dismiss} --dialog-text TEXT` | fill multiple fields, optionally submit |
 | `perf` | `[url] --json --attach TARGET --reload --wait WAIT --out OUT` | measure Core Web Vitals (+ optional trace) |
 | `lighthouse (lh)` | `<url> --json --categories CATEGORIES --preset {desktop,mobile} --out OUT` | run a Lighthouse audit (needs `npm i -g lighthouse`) |
 | `snapshot (snap)` | `[target] --json --out OUT --no-save --max MAX` | list interactive elements; saves refs |
-| `expand` | `[target] --json --path "A > B > C" --timeout TIMEOUT` | open a tree/menu by names, level by level: --path "A > B > C" |
-| `click` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --at X,Y --timeout TIMEOUT` | click an element (auto-waits until actionable) |
-| `fill` | `<target> value... --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --timeout TIMEOUT --enter` | fill an input, textarea, contenteditable or select |
-| `hover` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --at X,Y --timeout TIMEOUT` | hover an element |
+| `expand` | `[target] --json --path "A > B > C" --timeout TIMEOUT --on-dialog {accept,dismiss} --dialog-text TEXT` | open a tree/menu by names, level by level: --path "A > B > C" |
+| `click` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --at X,Y --timeout TIMEOUT --on-dialog {accept,dismiss} --dialog-text TEXT` | click an element (auto-waits until actionable) |
+| `fill` | `<target> value... --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --timeout TIMEOUT --enter --on-dialog {accept,dismiss} --dialog-text TEXT` | fill an input, textarea, contenteditable or select |
+| `hover` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --at X,Y --timeout TIMEOUT --on-dialog {accept,dismiss} --dialog-text TEXT` | hover an element |
 | `emulate` | `[target] --json --width WIDTH --height HEIGHT --scale SCALE --mobile --geo LAT,LON --throttle {offline,slow-3g,fast-3g,4g,none} --color {light,dark} --ua UA --shot PATH --hold --clear` | device/geo/network/color-scheme/UA emulation |
 | `resize` | `[target] <width> <height> --json --scale SCALE --mobile --shot PATH --hold` | set viewport size (device metrics) |
-| `press` | `<target> keys... --json --selector SELECTOR` | press key(s): Enter, Tab, ArrowDown, a, … |
-| `type` | `<target> text... --json --selector SELECTOR --enter` | type text into the focused (or --selector) element |
+| `press` | `<target> keys... --json --selector SELECTOR --on-dialog {accept,dismiss} --dialog-text TEXT` | press key(s): Enter, Tab, ArrowDown, a, … |
+| `type` | `<target> text... --json --selector SELECTOR --enter --on-dialog {accept,dismiss} --dialog-text TEXT` | type text into the focused (or --selector) element |
 | `upload` | `<target> files... --json --selector SELECTOR` | set files on a file <input> |
 | `dialog` | `[target] --json --accept --dismiss --text TEXT --max MAX` | auto-accept/dismiss JS dialogs (holds session) |
 | `heapsnapshot (heap)` | `[target] --json --out OUT` | capture a V8 heap snapshot |
-| `run` | `[file] --json --step CMD --target TARGET --keep-going` | run a sequence of steps in one process (script/batch) |
+| `run` | `[file] --json --step CMD --target TARGET --keep-going --on-dialog {accept,dismiss} --dialog-text TEXT` | run a sequence of steps in one process (script/batch) |
 | `back` | `[target] --json` | go back in history |
 | `forward` | `[target] --json` | go forward in history |
-| `reload` | `[target] --json --hard --timeout TIMEOUT` | reload a tab |
+| `reload` | `[target] --json --hard --timeout TIMEOUT --on-dialog {accept,dismiss} --dialog-text TEXT` | reload a tab |
 | `storage` | `[target] --json --session --get KEY --set KEY=VALUE --remove KEY --clear` | read/write localStorage or sessionStorage |
 | `auth` | `<{save,load}> <file> --json --origin URL --keep-tabs` | save/load a login (cookies + per-origin web storage) |
 | `a11y (ax)` | `[target] --json --all --max MAX` | dump the accessibility tree (roles + names) |

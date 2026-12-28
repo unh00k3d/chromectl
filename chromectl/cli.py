@@ -28,13 +28,13 @@ import math
 import os
 import queue
 import sys
-import threading
 import time
 from urllib.parse import urlsplit
 
 import websocket  # websocket-client
 
-from . import dom, png, reading
+from . import dom, png, reading, session
+from .session import CDP, CDPError, CDPTimeout
 
 # Lazy rich. Importing rich costs ~30-40ms and is only ever needed to render for
 # a human. Agents run with --json and never touch it, so we defer every rich
@@ -400,99 +400,8 @@ def get_protocol(host, port):
 
 
 # --------------------------------------------------------------------------
-# CDP session (websocket-client + background reader thread)
+# CDP session (websocket-client + background reader thread) lives in session.py
 # --------------------------------------------------------------------------
-class CDPError(RuntimeError):
-    pass
-
-
-class CDPTimeout(TimeoutError):
-    """The browser took a command and never answered it.
-
-    Its own class because a socket that cannot connect raises TimeoutError too, and
-    that one means "nothing is there" while this one means "the page is stuck"."""
-
-
-class CDP:
-    def __init__(self, ws_url, timeout=30):
-        # suppress_origin: modern Chrome rejects DevTools WS connections that carry
-        # a disallowed Origin header (a security fix against websites hitting the port).
-        # Sending no Origin (like curl/node do) is accepted.
-        self.conn = websocket.create_connection(
-            ws_url, max_size=None, timeout=timeout, enable_multithread=True,
-            suppress_origin=True,
-        )
-        self.conn.settimeout(None)
-        self._id = 0
-        self._lock = threading.Lock()
-        self.q = queue.Queue()
-        self.buf = []          # stray events seen while waiting on a call()
-        self._alive = True
-        threading.Thread(target=self._reader, daemon=True).start()
-
-    def _reader(self):
-        try:
-            while self._alive:
-                data = self.conn.recv()
-                if not data:
-                    continue
-                if isinstance(data, bytes):
-                    data = data.decode("utf-8", "replace")
-                self.q.put(json.loads(data))
-        except Exception as e:
-            if self._alive:
-                self.q.put({"__error__": str(e)})
-
-    def send(self, method, params=None, session_id=None):
-        """Fire a command without waiting; returns its id."""
-        with self._lock:
-            self._id += 1
-            mid = self._id
-        msg = {"id": mid, "method": method, "params": params or {}}
-        if session_id:
-            msg["sessionId"] = session_id
-        self.conn.send(json.dumps(msg))
-        return mid
-
-    def call(self, method, params=None, session_id=None, timeout=30):
-        """Send a command and wait for its matching reply."""
-        mid = self.send(method, params, session_id)
-        end = time.time() + timeout
-        while time.time() < end:
-            try:
-                m = self.q.get(timeout=max(0.05, end - time.time()))
-            except queue.Empty:
-                break
-            if "__error__" in m:
-                raise ConnectionError(m["__error__"])
-            if m.get("id") == mid:
-                if "error" in m:
-                    raise CDPError(m["error"].get("message", str(m["error"])))
-                return m.get("result", {})
-            self.buf.append(m)          # keep events for later consumers
-        raise CDPTimeout(f"{method} timed out after {timeout}s — the page may be busy, or "
-                         f"blocked by a JavaScript dialog")
-
-    def next(self, timeout):
-        """The next event, or None after `timeout` seconds.
-
-        call() sets aside whatever arrives while it waits for its reply, so a loop that
-        makes calls and reads only `q` never sees those events. Read through here."""
-        if self.buf:
-            return self.buf.pop(0)
-        try:
-            return self.q.get(timeout=timeout)
-        except queue.Empty:
-            return None
-
-    def close(self):
-        if getattr(self, "_pooled", False):
-            return                      # kept alive by an active `run` pool
-        self._alive = False
-        try:
-            self.conn.close()
-        except Exception:
-            pass
 
 
 # --------------------------------------------------------------------------
@@ -547,7 +456,25 @@ _RUN_ACTIVE = False
 _RUN_POOL = {}   # ws_url -> CDP
 
 
-def connect(host, port, match, require_page=True):
+WEDGED_HINT = ("the tab is blocked by a JavaScript dialog (or is busy) — recover with "
+               "`chromectl goto URL` or `chromectl reload`")
+TIMEOUT_MARGIN = 0.25   # lets a command's own poll notice its timeout before a call does
+
+
+def _wait_ready(c, timeout=None):
+    """Wait for the tab to answer. A page busy with its own script looks the same as one
+    blocked by a dialog, so give it time, but no more than the command itself has."""
+    if c.wait_page_ready(None if timeout is None else min(timeout, c.PAGE_READY_WAIT)):
+        return
+    if getattr(c, "_pooled", False):
+        c._idle = True
+    else:
+        c.close()
+    raise CDPTimeout(WEDGED_HINT)
+
+
+def connect(host, port, match, require_page=True, allow_wedged=False, timeout=None):
+    begun = time.time()
     t = resolve(host, port, match, require_page)
     ws = _target_ws(t)
     if _RUN_ACTIVE:
@@ -556,26 +483,78 @@ def connect(host, port, match, require_page=True):
             c = _attach(ws, t)
             c._pooled = True
             _RUN_POOL[ws] = c
+        else:
+            c._idle = False
         c.buf.clear()                 # start each step with a clean event buffer
         while True:                   # drain events that streamed in while idle
             try:
                 c.q.get_nowait()      # (a left-on Page/Network domain keeps emitting)
             except queue.Empty:
                 break
+        c.deadline = None
+        c.set_dialog_policy(None, None)
+        if not allow_wedged:
+            _wait_ready(c, timeout)
+        c.begun = begun
+        c.begin_command()
         return c, t
-    return _attach(ws, t), t
+    c = _attach(ws, t)
+    c.deadline = None
+    c.set_dialog_policy(None, None)
+    if not allow_wedged:
+        _wait_ready(c, timeout)
+    c.begun = begun
+    c.begin_command()
+    return c, t
 
 
 def _attach(ws, t):
-    """Connect to a tab and have it behave as the focused one while we are connected.
+    """Connect to a tab, focus it, and observe Page events (all sent, never awaited).
 
     Chrome renders no frames for a tab in the background, so whatever waits for one hangs
-    there (a role lookup took 30 s). Not waited for, and an error is not ours to report: a
-    worker, for one, has no focus to emulate."""
+    there (a role lookup took 30 s). Page.enable is sent for the cold/wedged cases too: a
+    dialog answers through it, and goto/reload must not wait for it before navigating."""
     c = CDP(ws)
+    c.target_id = t.get("id")
     if t.get("type") in ("page", "webview", "iframe"):
-        c.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        c.attach_page()
     return c
+
+
+def _apply_dialog_policy(c, a):
+    c.set_dialog_policy(getattr(a, "on_dialog", None), getattr(a, "dialog_text", None))
+
+
+def _report(c, payload, *, navigated=None, wait_open=0.0):
+    """Attach the session events observed since the last report to a command's payload."""
+    obs = c.take_observations(wait_open=wait_open)
+    if obs["dialogs"]:
+        payload["dialog"] = obs["dialogs"]
+    if obs["opened"]:
+        payload["opened"] = obs["opened"]
+    if navigated is not None:
+        payload["navigated"] = bool(obs["navigated"])
+    return obs
+
+
+def _render_report(obs, navigated=None):
+    for d in obs["dialogs"]:
+        text = f" text={d['text']!r}" if "text" in d else ""
+        console.print(f"[yellow]dialog[/yellow] {esc(d['type'])}: {esc(repr(d['message']))} "
+                      f"→ {d['action']}{esc(text)}")
+    for o in obs["opened"]:
+        console.print(f"[green]opened[/green] {esc(o.get('url', ''))}  [dim]{o['id']}[/dim]")
+    if navigated is not None:
+        console.print(f"[dim]navigated: {'yes' if navigated else 'no'}[/dim]")
+
+
+def _note_session(obs):
+    for d in obs["dialogs"]:
+        text = f" text={d['text']!r}" if "text" in d else ""
+        err.print(f"dialog {esc(d['type'])}: {esc(repr(d['message']))} → "
+                  f"{d['action']}{esc(text)}")
+    for o in obs["opened"]:
+        err.print(f"opened {esc(o.get('url', ''))}  {esc(o['id'])}")
 
 
 # --------------------------------------------------------------------------
@@ -1389,15 +1368,19 @@ def _readiness_hint(pg):
 
 GOTO_EVENTS = {"load": "Page.loadEventFired", "networkidle": "Page.loadEventFired",
                "domcontentloaded": "Page.domContentEventFired"}
+RELOAD_STATE_JS = """[location.href, document.readyState,
+  ((performance.getEntriesByType('navigation')[0]) || {}).type]"""
 
 
 def cmd_goto(a):
     _require_url(a.url)
-    c, t = connect(a.host, a.port, a.target)
+    c, t = connect(a.host, a.port, a.target, allow_wedged=True)
+    _apply_dialog_policy(c, a)
     pg = dom.Page(c)
+    recovering = c._page_enabled and not c._page_ready.is_set()
     try:
-        c.call("Page.enable")
-        deadline = time.time() + a.timeout
+        deadline = c.begun + a.timeout + TIMEOUT_MARGIN
+        c.deadline = deadline
         remaining_ms = lambda: max(0.0, (deadline - time.time()) * 1000)
         tracker = dom.NetworkTracker(pg) if a.wait == "networkidle" else None   # before navigating
         nav = c.call("Page.navigate", {"url": a.url})
@@ -1414,8 +1397,17 @@ def cmd_goto(a):
         status = None
         if not same_doc and not why and a.wait != "none":
             want = GOTO_EVENTS[a.wait]
-            for m in pg.events(deadline):
+            for m in session.events(c, deadline):
                 if m is None:
+                    # Recovering a wedged tab: Page.enable may have answered only after the
+                    # load event fired; the committed document's readyState is enough then.
+                    if recovering and c._page_ready.is_set():
+                        with contextlib.suppress(Exception):
+                            st = c.call("Runtime.evaluate",
+                                        {"expression": NAV_STATE_JS, "returnByValue": True})
+                            if st["result"]["value"][1] == "complete":
+                                loaded = True
+                                break
                     continue
                 if tracker:
                     tracker.feed(m)
@@ -1448,6 +1440,7 @@ def cmd_goto(a):
             hint = _readiness_hint(pg)
             if hint:
                 out["hint"] = hint
+        obs = _report(c, out)
 
         def render():
             state = ("(same document)" if same_doc else
@@ -1456,9 +1449,11 @@ def cmd_goto(a):
                           f"{state}{_http_note(status)}")
             if out.get("hint"):
                 console.print(f"[dim]{out['hint']}[/dim]")
+            _render_report(obs)
 
         return emit(a, out, render)
     finally:
+        c.deadline = None
         try:
             pg.close()
         finally:
@@ -1520,8 +1515,10 @@ def cmd_eval(a):
             raise UserError("give a JS expression, or --file script.js", "bad-args")
         expr = " ".join(js)
     c, t = connect(a.host, a.port, a.target)
+    _apply_dialog_policy(c, a)
     try:
         val = _eval_value(c, expr)
+        _note_session(c.take_observations())
 
         def render():
             if isinstance(val, (dict, list)):
@@ -1847,8 +1844,14 @@ def cmd_press(a):
                 dom.key(pg, key)
         except dom.DomError as e:
             raise _dom_error(e) from None
-        return emit(a, {"ok": True, "pressed": list(a.keys)},
-                    lambda: console.print(f"[green]pressed[/green] {esc(' '.join(a.keys))}"))
+        out = {"ok": True, "pressed": list(a.keys)}
+        obs = _report(pg.c, out)
+
+        def render():
+            console.print(f"[green]pressed[/green] {esc(' '.join(a.keys))}")
+            _render_report(obs)
+
+        return emit(a, out, render)
     finally:
         _dom_close(pg)
 
@@ -1875,11 +1878,15 @@ def cmd_type(a):
                 dom.key(pg, "Enter")
             except dom.DomError as e:
                 raise _dom_error(e) from None
-        return emit(a, {"ok": True, "chars": len(text), "enter": bool(a.enter),
-                        "focused": act.get("desc")},
-                    lambda: console.print(f"[green]typed[/green] {len(text)} chars into "
-                                          f"{esc(act.get('desc'))}"
-                                          + (" + Enter" if a.enter else "")))
+        out = {"ok": True, "chars": len(text), "enter": bool(a.enter), "focused": act.get("desc")}
+        obs = _report(pg.c, out)
+
+        def render():
+            console.print(f"[green]typed[/green] {len(text)} chars into {esc(act.get('desc'))}"
+                          + (" + Enter" if a.enter else ""))
+            _render_report(obs)
+
+        return emit(a, out, render)
     finally:
         _dom_close(pg)
 
@@ -1906,28 +1913,27 @@ def cmd_upload(a):
 def cmd_dialog(a):
     c, t = connect(a.host, a.port, a.target)
     verb = "accept" if a.accept else "dismiss"
+    c.set_dialog_policy(verb, a.text)
     quiet = getattr(a, "json", False)
-    seen = []
+    seen, read = [], 0
     if not quiet:
         console.print(Panel(f"auto-{verb} JS dialogs on {esc(t.get('url', t['id']))}  —  Ctrl-C to stop",
                             border_style="cyan"))
     try:
-        c.call("Page.enable")
         start = time.time()
         while not a.max or time.time() - start <= a.max:
-            m = c.next(0.5)
-            if m is None:
-                continue
-            if "__error__" in m:
+            records = c.dialogs()
+            while read < len(records):
+                rec = records[read]
+                read += 1
+                d = {"type": rec.get("type"), "message": rec.get("message", ""),
+                     "action": rec.get("action")}
+                seen.append(d)
+                if not quiet:
+                    console.print(f"[yellow]dialog[/yellow] {esc(d['type'])}: "
+                                  f"{esc(repr(d['message']))} → [green]{d['action']}[/green]")
+            if "__error__" in (c.next(0.05) or {}):      # the tab is gone
                 break
-            if m.get("method") != "Page.javascriptDialogOpening":
-                continue
-            p = m["params"]
-            seen.append({"type": p.get("type"), "message": p.get("message", ""), "action": verb})
-            if not quiet:
-                console.print(f"[yellow]dialog[/yellow] {esc(p.get('type'))}: {esc(repr(p.get('message', '')))} "
-                              f"→ [green]{verb}[/green]")
-            c.call("Page.handleJavaScriptDialog", {"accept": a.accept, "promptText": a.text or ""})
     except KeyboardInterrupt:
         if not quiet:
             console.print("\n[dim]stopped[/dim]")
@@ -2107,20 +2113,22 @@ def cmd_read(a):
 def cmd_wait(a):
     what = ""
     pg, t = _dom_page(a)
+    _limit(pg.c, a.timeout)
+    timeout_ms = a.timeout * 1000
     try:
         try:
             if a.selector:
                 what = f"selector {a.selector!r}" + (" gone" if a.gone else "")
-                dom.wait_selector(pg, a.selector, a.gone, a.timeout)
+                dom.wait_selector(pg, a.selector, a.gone, timeout_ms)
             elif a.text:
                 what = f"text {a.text!r}" + (" gone" if a.gone else "")
-                dom.wait_text(pg, a.text, a.gone, a.timeout)
+                dom.wait_text(pg, a.text, a.gone, timeout_ms)
             elif a.url:
                 what = f"url ~ {a.url!r}"
-                dom.wait_url(pg, a.url, a.timeout)
+                dom.wait_url(pg, a.url, timeout_ms)
             elif a.network_idle:
                 what = "network idle"
-                dom.wait_network_idle(pg, a.timeout)
+                dom.wait_network_idle(pg, timeout_ms)
             else:
                 raise UserError("specify --selector / --text / --url / --network-idle", "bad-args")
         except dom.DomError as e:
@@ -2128,6 +2136,7 @@ def cmd_wait(a):
             raise UserError(f"timeout waiting for {what}" if kind == "timeout" else str(e), kind)
         url = pg.url()
     finally:
+        pg.c.deadline = None
         _dom_close(pg)
     if a.json:
         out_json({"ok": True, "waited": what, "url": url})
@@ -2176,22 +2185,30 @@ def cmd_fillform(a):
                     "error": {"kind": e.kind, "message": str(e)}, **extra}
 
     pg, t = _dom_page(a)
+    c = pg.c
+    _limit(c, a.timeout)
+    timeout_ms = a.timeout * 1000
+    report, obs = {}, {"dialogs": [], "opened": [], "navigated": False}
     try:
         for sel, val in fields:
             results.append(attempt({"selector": sel},
-                                   lambda: dom.fill(pg, dom.by_selector(pg, sel), val, a.timeout)))
+                                   lambda: dom.fill(pg, dom.by_selector(pg, sel), val,
+                                                    timeout_ms)))
         # never submit a form we could not fill: a half-filled one may well be accepted
         if not failure and (a.submit or a.enter):
             sel = a.submit or fields[-1][0]
             loc = dom.by_selector(pg, sel)
             act = dom.click if a.submit else dom.press_enter
-            done = attempt({"submit": sel}, lambda: act(pg, loc, a.timeout))
+            done = attempt({"submit": sel}, lambda: act(pg, loc, timeout_ms))
             submitted = done["ok"]
             if not submitted:
                 results.append(done)
         time.sleep(0.15)
         url = pg.url()
+        report = {"fields": results, "submitted": submitted, "url": url}
+        obs = _report(c, report)
     finally:
+        c.deadline = None
         _dom_close(pg)
 
     def render():
@@ -2201,8 +2218,8 @@ def cmd_fillform(a):
                           f"{esc(r.get('selector') or r.get('submit'))}")
         if submitted:
             console.print(f"[green]submitted[/green] → {esc(url)}")
+        _render_report(obs)
 
-    report = {"fields": results, "submitted": submitted, "url": url}
     if failure:
         if not a.json:
             render()
@@ -2451,16 +2468,12 @@ def cmd_perf(a):
             elif a.reload:
                 c.call("Page.reload")
 
-            loaded = any(m.get("method") == "Page.loadEventFired" for m in c.buf)
-            c.buf.clear()
             deadline = time.time() + 20
             with console.status("[cyan]measuring…[/cyan]"):
-                while not loaded and time.time() < deadline:
-                    try:
-                        if c.q.get(timeout=0.3).get("method") == "Page.loadEventFired":
-                            loaded = True
-                    except queue.Empty:
-                        pass
+                for m in session.events(c, deadline):
+                    if m is not None and m.get("method") == "Page.loadEventFired":
+                        loaded = True
+                        break
                 time.sleep(a.wait)   # let LCP/CLS settle
 
         v = c.call("Runtime.evaluate",
@@ -2484,22 +2497,21 @@ def cmd_perf(a):
 
         if do_trace:
             mid = c.send("Tracing.end")
-            done = False
+            done_at = None
             end = time.time() + 30
-            while time.time() < end:
-                try:
-                    m = c.q.get(timeout=0.5)
-                except queue.Empty:
-                    if done:
+            for m in session.events(c, end):
+                if m is None:
+                    if done_at is not None and time.time() - done_at >= 0.5:
                         break
                     continue
                 if m.get("method") == "Tracing.dataCollected":
                     trace_events.extend(m["params"].get("value", []))
                 elif m.get("method") == "Tracing.tracingComplete":
-                    done = True
-                    end = time.time() + 0.5
+                    done_at = time.time()
                 elif m.get("id") == mid:
                     pass
+                if done_at is not None and time.time() - done_at >= 0.5:
+                    break
     finally:
         if script_id:
             try:
@@ -2638,8 +2650,20 @@ def _snap_file(a, target_id):
 
 def _dom_page(a):
     """Connect to the target and wrap it for the element engine. Returns (dom.Page, target)."""
-    c, t = connect(a.host, a.port, a.target)
+    c, t = connect(a.host, a.port, a.target, timeout=getattr(a, "timeout", None))
+    _apply_dialog_policy(c, a)
     return dom.Page(c), t
+
+
+def _limit(c, seconds):
+    """No call of this command waits longer than `seconds` after it began."""
+    c.deadline = c.begun + seconds + TIMEOUT_MARGIN
+
+
+def _acted(c):
+    """The action is done: what is left is reporting it, which a spent --timeout must not
+    turn into a failure."""
+    c.deadline = max(c.deadline or 0, time.time() + 5)
 
 
 def _dom_close(pg):
@@ -2822,6 +2846,8 @@ def cmd_snapshot(a):
 
 def cmd_click(a):
     pg, t = _dom_page(a)
+    c = pg.c
+    _limit(c, a.timeout)
     try:
         at = _at_point(a)
         if at is not None:
@@ -2838,37 +2864,45 @@ def cmd_click(a):
                 console.print(f"[green]clicked[/green] {x:g},{y:g} "
                               f"{esc(_hit_text(hit))}")
                 console.print(f"[dim]url now: {esc(url)}[/dim]")
+                _render_report(obs, obs["navigated"])
 
-            return emit(a, {"ok": True, "clicked": f"{x:g},{y:g}",
-                            "at": {"x": x, "y": y}, "matched": 1, "hit": hit, "url": url},
-                        render_at)
+            out = {"ok": True, "clicked": f"{x:g},{y:g}", "at": {"x": x, "y": y},
+                   "matched": 1, "hit": hit, "url": url}
+            obs = _report(c, out, navigated=True, wait_open=2.0)
+            return emit(a, out, render_at)
         loc, refound = _locate(pg, a, t)
-        _act("click", lambda: dom.click(pg, loc, a.timeout), loc)
+        _act("click", lambda: dom.click(pg, loc, a.timeout * 1000), loc)
+        _acted(c)
         time.sleep(0.15)
         url = pg.url()
+        out = {"ok": True, "clicked": loc.desc, "matched": loc.matches, "hit": loc.hit, "url": url}
+        if refound or loc.refound:
+            out["refound"] = True
+        obs = _report(c, out, navigated=True, wait_open=2.0)
 
         def render():
             console.print(f"[green]clicked[/green] {esc(loc.desc)}")
             _print_matched(loc)
             console.print(f"[dim]url now: {esc(url)}[/dim]")
+            _render_report(obs, obs["navigated"])
 
-        out = {"ok": True, "clicked": loc.desc, "matched": loc.matches, "hit": loc.hit,
-               "url": url}
-        if refound or getattr(loc, "refound", False):
-            out["refound"] = True
         return emit(a, out, render)
     finally:
+        c.deadline = None
         _dom_close(pg)
 
 
 def cmd_fill(a):
     value = " ".join(a.value)
     pg, t = _dom_page(a)
+    c = pg.c
+    _limit(c, a.timeout)
     try:
         loc, refound = _locate(pg, a, t)
-        info = _act("fill", lambda: dom.fill(pg, loc, value, a.timeout), loc) or {}
+        info = _act("fill", lambda: dom.fill(pg, loc, value, a.timeout * 1000), loc) or {}
         if a.enter:
-            _act("press Enter", lambda: dom.press_enter(pg, loc, a.timeout), loc)
+            _act("press Enter", lambda: dom.press_enter(pg, loc, a.timeout * 1000), loc)
+        _acted(c)
         url = pg.url()
         out = {"ok": True, "filled": loc.desc, "value": value, "enter": bool(a.enter),
                "matched": loc.matches, "hit": loc.hit, "url": url,
@@ -2877,6 +2911,7 @@ def cmd_fill(a):
             out["actual"] = info["actual"]
         if refound or loc.refound:
             out["refound"] = True
+        obs = _report(c, out)
 
         def render():
             shown = f"<{len(value)} characters>" if info.get("password") else repr(value)
@@ -2886,8 +2921,10 @@ def cmd_fill(a):
             if info.get("verified") is False:
                 console.print("[yellow]note:[/yellow] could not read the value back; "
                               "the effect is unverified")
+            _render_report(obs)
         return emit(a, out, render)
     finally:
+        c.deadline = None
         _dom_close(pg)
 
 
@@ -2896,26 +2933,34 @@ def cmd_expand(a):
     if not segments:
         raise UserError('give a path like --path "Admin > Workflow > Approvals"', "bad-args")
     pg, t = _dom_page(a)
+    c = pg.c
+    _limit(c, a.timeout * len(segments))       # --timeout is per level
     try:
         try:
-            steps = dom.expand_path(pg, segments, a.timeout)
+            steps = dom.expand_path(pg, segments, a.timeout * 1000)
         except dom.DomError as e:
             raise UserError(str(e), e.kind)
         time.sleep(0.15)
         url = pg.url()
+        out = {"ok": True, "steps": steps, "url": url}
+        obs = _report(c, out)
 
         def render():
             for s_ in steps:
                 console.print(f"[green]{s_['action']}[/green] {esc(s_['role'])} {esc(repr(s_['name']))}")
             console.print(f"[dim]url now: {esc(url)}[/dim]")
+            _render_report(obs)
 
-        return emit(a, {"ok": True, "steps": steps, "url": url}, render)
+        return emit(a, out, render)
     finally:
+        c.deadline = None
         _dom_close(pg)
 
 
 def cmd_hover(a):
     pg, t = _dom_page(a)
+    c = pg.c
+    _limit(c, a.timeout)
     try:
         at = _at_point(a)
         if at is not None:
@@ -2929,24 +2974,28 @@ def cmd_hover(a):
 
             def render_at():
                 console.print(f"[green]hovered[/green] {x:g},{y:g} {esc(_hit_text(hit))}")
+                _render_report(obs)
 
-            return emit(a, {"ok": True, "hovered": f"{x:g},{y:g}",
-                            "at": {"x": x, "y": y}, "matched": 1, "hit": hit, "url": url},
-                        render_at)
+            out = {"ok": True, "hovered": f"{x:g},{y:g}", "at": {"x": x, "y": y},
+                   "matched": 1, "hit": hit, "url": url}
+            obs = _report(c, out)
+            return emit(a, out, render_at)
         loc, refound = _locate(pg, a, t)
-        _act("hover", lambda: dom.hover(pg, loc, a.timeout), loc)
+        _act("hover", lambda: dom.hover(pg, loc, a.timeout * 1000), loc)
         url = pg.url()
+        out = {"ok": True, "hovered": loc.desc, "matched": loc.matches, "hit": loc.hit, "url": url}
+        if refound or loc.refound:
+            out["refound"] = True
+        obs = _report(c, out)
 
         def render():
             console.print(f"[green]hovered[/green] {esc(loc.desc)}")
             _print_matched(loc)
+            _render_report(obs)
 
-        out = {"ok": True, "hovered": loc.desc, "matched": loc.matches, "hit": loc.hit,
-               "url": url}
-        if refound or getattr(loc, "refound", False):
-            out["refound"] = True
         return emit(a, out, render)
     finally:
+        c.deadline = None
         _dom_close(pg)
 
 
@@ -3055,6 +3104,9 @@ def cmd_run(a):
             buf = io.StringIO()
             try:
                 sa = _parse_step(parser, line, a, current)
+                for opt in ("on_dialog", "dialog_text"):
+                    if hasattr(sa, opt) and getattr(sa, opt) is None:
+                        setattr(sa, opt, getattr(a, opt, None))
                 if agent and hasattr(sa, "json"):
                     sa.json = True               # every step speaks JSON inside a --json run
                 # a step's own rendering is captured, never interleaved with the batch JSON
@@ -3605,19 +3657,17 @@ def cmd_capture(a):
             c.call("Page.reload")
 
         # drain events already buffered during the setup calls
-        for m in c.buf:
+        for m in session.events(c, time.time()):
             handle(m)
-        c.buf.clear()
 
         start = time.time(); last = time.time()
         with console.status("[cyan]capturing…[/cyan]") as status:
             while True:
-                try:
-                    m = c.q.get(timeout=0.3)
+                for m in session.events(c, time.time() + 0.3):
+                    if m is None:
+                        continue
                     handle(m); last = time.time()
                     status.update(f"[cyan]capturing… {len(records)} requests[/cyan]")
-                except queue.Empty:
-                    pass
                 elapsed = time.time() - start
                 idle = time.time() - last
                 done = loaded["v"] and not body_reqs and idle > a.quiet and records
@@ -4309,13 +4359,11 @@ def cmd_seo(a):
         c = CDP(_target_ws(t)); opened = True
         c.call("Page.enable"); c.call("Page.navigate", {"url": a.target})
         deadline = time.time() + 15
-        loaded = any(m.get("method") == "Page.loadEventFired" for m in c.buf); c.buf.clear()
-        while not loaded and time.time() < deadline:
-            try:
-                if c.q.get(timeout=0.3).get("method") == "Page.loadEventFired":
-                    loaded = True
-            except queue.Empty:
-                pass
+        for m in session.events(c, deadline):
+            if m is None:
+                continue
+            if m.get("method") == "Page.loadEventFired":
+                break
         time.sleep(0.5)
         pg = dom.Page(c)
     else:
@@ -4534,25 +4582,40 @@ def cmd_forward(a):
 
 
 def cmd_reload(a):
-    c, t = connect(a.host, a.port, a.target)
+    c, t = connect(a.host, a.port, a.target, allow_wedged=True)
+    _apply_dialog_policy(c, a)
+    recovering = c._page_enabled and not c._page_ready.is_set()
     try:
-        c.call("Page.enable")
+        deadline = c.begun + a.timeout + TIMEOUT_MARGIN
+        c.deadline = deadline
         c.call("Page.reload", {"ignoreCache": bool(a.hard)})
         loaded = False
-        deadline = time.time() + a.timeout
-        while time.time() < deadline:
-            try:
-                m = c.q.get(timeout=0.3)
-            except queue.Empty:
+        for m in session.events(c, deadline):
+            if m is None:
+                if recovering and c._page_ready.is_set():
+                    with contextlib.suppress(Exception):
+                        r = c.call("Runtime.evaluate",
+                                   {"expression": RELOAD_STATE_JS, "returnByValue": True})
+                        _href, ready, typ = r["result"]["value"]
+                        if ready == "complete" and typ == "reload":
+                            loaded = True
+                            break
                 continue
             if m.get("method") == "Page.loadEventFired":
                 loaded = True
                 break
-        return emit(a, {"ok": True, "url": t.get("url", ""), "hard": bool(a.hard),
-                        "loaded": loaded},
-                    lambda: console.print(f"[green]reloaded[/green] {esc(t.get('url',''))}"
-                                          f" {'(loaded)' if loaded else '(load not confirmed)'}"))
+        c.deadline = None
+        out = {"ok": True, "url": t.get("url", ""), "hard": bool(a.hard), "loaded": loaded}
+        obs = _report(c, out)
+
+        def render():
+            console.print(f"[green]reloaded[/green] {esc(t.get('url',''))}"
+                          f" {'(loaded)' if loaded else '(load not confirmed)'}")
+            _render_report(obs)
+
+        return emit(a, out, render)
     finally:
+        c.deadline = None
         c.close()
 
 
@@ -4934,36 +4997,38 @@ def cmd_download(a):
             console.print(Panel(f"downloads → {esc(outdir)}  —  waiting up to {a.wait}s",
                                 border_style="cyan"))
         deadline = time.time() + a.wait
-        while time.time() < deadline:
+        stop = False
+        while time.time() < deadline and not stop:
             try:
-                m = c.q.get(timeout=0.3)
-            except queue.Empty:
-                continue
-            if "__error__" in m:
+                for m in session.events(c, min(deadline, time.time() + 0.3)):
+                    if m is None:
+                        continue
+                    method, p = m.get("method"), m.get("params", {})
+                    if method == "Browser.downloadWillBegin":
+                        seen[p["guid"]] = p.get("suggestedFilename", p["guid"])
+                        if not quiet:
+                            console.print(f"[cyan]start[/cyan] {esc(seen[p['guid']])}")
+                    elif method == "Browser.downloadProgress" and p.get("state") in ("completed", "canceled"):
+                        name = seen.get(p["guid"], p["guid"])
+                        # allowAndName stores the file under its guid, not its display name
+                        stored = os.path.join(outdir, p["guid"])
+                        final = os.path.join(outdir, name)
+                        if p["state"] == "completed" and os.path.exists(stored):
+                            try:
+                                os.replace(stored, final)
+                            except OSError:
+                                final = stored
+                        done.append({"name": name, "state": p["state"],
+                                     "path": final if p["state"] == "completed" else None,
+                                     "bytes": int(p.get("receivedBytes") or 0)})
+                        if not quiet:
+                            color = "green" if p["state"] == "completed" else "red"
+                            console.print(f"[{color}]{p['state']}[/{color}] {esc(name)}")
+                        if not a.all:
+                            stop = True
+                            break
+            except ConnectionError:
                 break
-            method, p = m.get("method"), m.get("params", {})
-            if method == "Browser.downloadWillBegin":
-                seen[p["guid"]] = p.get("suggestedFilename", p["guid"])
-                if not quiet:
-                    console.print(f"[cyan]start[/cyan] {esc(seen[p['guid']])}")
-            elif method == "Browser.downloadProgress" and p.get("state") in ("completed", "canceled"):
-                name = seen.get(p["guid"], p["guid"])
-                # allowAndName stores the file under its guid, not its display name
-                stored = os.path.join(outdir, p["guid"])
-                final = os.path.join(outdir, name)
-                if p["state"] == "completed" and os.path.exists(stored):
-                    try:
-                        os.replace(stored, final)
-                    except OSError:
-                        final = stored
-                done.append({"name": name, "state": p["state"],
-                             "path": final if p["state"] == "completed" else None,
-                             "bytes": int(p.get("receivedBytes") or 0)})
-                if not quiet:
-                    color = "green" if p["state"] == "completed" else "red"
-                    console.print(f"[{color}]{p['state']}[/{color}] {esc(name)}")
-                if not a.all:
-                    break
     finally:
         c.close()
     if not done and not quiet:
@@ -5225,6 +5290,29 @@ def cmd_client(a):
 # --------------------------------------------------------------------------
 # argument parsing
 # --------------------------------------------------------------------------
+def _timeout_arg(unit):
+    """argparse type: `5s`, `800ms`, or a plain number in this command's unit ("s"/"ms").
+
+    Returns seconds, so every command can set CDP.deadline the same way.
+    """
+    scale = 1.0 if unit == "s" else 0.001
+
+    def parse(text):
+        s = str(text).strip().lower()
+        try:
+            if s.endswith("ms"):
+                return float(s[:-2]) / 1000.0
+            if s.endswith("s"):
+                return float(s[:-1])
+            return float(s) * scale
+        except ValueError:
+            plain = "seconds" if unit == "s" else "milliseconds"
+            raise argparse.ArgumentTypeError(
+                f"invalid timeout {text!r}: use {plain} (e.g. 5 or 800) or a unit (5s, 800ms)")
+
+    return parse
+
+
 def build_parser():
     p = Parser(
         prog="chromectl", description="Friendly CLI for the Chrome DevTools Protocol.",
@@ -5322,20 +5410,29 @@ def build_parser():
     sp = sub.add_parser("close", parents=[jsonopt], help="close a tab")
     target_arg(sp, required=True); sp.set_defaults(fn=cmd_close)
 
+    def dialog_args(sp):
+        sp.add_argument("--on-dialog", choices=["accept", "dismiss"],
+                        help="answer JS dialogs accept/dismiss (default: dismiss; beforeunload accepted)")
+        sp.add_argument("--dialog-text", metavar="TEXT",
+                        help="prompt() answer when accepting a dialog")
+
     sp = sub.add_parser("goto", aliases=["nav"], parents=[jsonopt], help="navigate a tab to URL")
-    target_arg(sp); sp.add_argument("url"); sp.add_argument("--timeout", type=float, default=15,
-                                                            help="seconds (default 15)")
+    target_arg(sp); sp.add_argument("url")
+    sp.add_argument("--timeout", type=_timeout_arg("s"), default=15,
+                    help="seconds (default 15); 5s / 800ms also work")
     sp.add_argument("--wait", choices=["load", "domcontentloaded", "networkidle", "none"],
                     default="load", help="what to wait for (default load; SPAs: networkidle)")
     sp.add_argument("--wait-for-text", dest="wait_for_text", metavar="STR",
                     help="then wait until this text is visible")
     sp.add_argument("--wait-for-selector", dest="wait_for_selector", metavar="CSS",
                     help="then wait until this selector is visible")
+    dialog_args(sp)
     sp.set_defaults(fn=cmd_goto)
 
     sp = sub.add_parser("eval", aliases=["js"], parents=[jsonopt], help="run JavaScript in a tab")
     target_arg(sp); sp.add_argument("js", nargs="*", help="JS expression (let/const may be re-declared)")
     sp.add_argument("--file", metavar="PATH", help="run the script in this file instead")
+    dialog_args(sp)
     sp.set_defaults(fn=cmd_eval)
 
     sp = sub.add_parser("html", parents=[jsonopt], help="dump a tab's HTML")
@@ -5373,7 +5470,8 @@ def build_parser():
         if at:
             sp.add_argument("--at", metavar="X,Y",
                             help="viewport CSS px point to click/hover instead of a locator")
-        sp.add_argument("--timeout", type=float, default=10000, help="ms (default 10000)")
+        sp.add_argument("--timeout", type=_timeout_arg("ms"), default=10.0,
+                        help="ms (default 10000); 5s / 800ms also work")
 
     sp = sub.add_parser("read", parents=[jsonopt], help="extract main content as clean Markdown")
     target_arg(sp); sp.add_argument("--out", help="save Markdown to file")
@@ -5398,7 +5496,9 @@ def build_parser():
     sp.add_argument("--selector"); sp.add_argument("--text"); sp.add_argument("--url")
     sp.add_argument("--network-idle", dest="network_idle", action="store_true")
     sp.add_argument("--gone", action="store_true", help="wait for it to DISAPPEAR (selector/text)")
-    sp.add_argument("--timeout", type=float, default=10000, help="ms (default 10000)")
+    sp.add_argument("--timeout", type=_timeout_arg("ms"), default=10.0,
+                    help="ms (default 10000); 5s / 800ms also work")
+    dialog_args(sp)
     sp.set_defaults(fn=cmd_wait)
 
     sp = sub.add_parser("fill-form", parents=[jsonopt], help="fill multiple fields, optionally submit")
@@ -5407,7 +5507,9 @@ def build_parser():
                     help="repeatable: CSS selector = value")
     sp.add_argument("--submit", metavar="SELECTOR", help="click this selector after filling")
     sp.add_argument("--enter", action="store_true", help="press Enter on the last field instead")
-    sp.add_argument("--timeout", type=float, default=10000)
+    sp.add_argument("--timeout", type=_timeout_arg("ms"), default=10.0,
+                    help="ms (default 10000); 5s / 800ms also work")
+    dialog_args(sp)
     sp.set_defaults(fn=cmd_fillform)
 
     sp = sub.add_parser("perf", parents=[jsonopt], help="measure Core Web Vitals (+ optional trace)")
@@ -5437,19 +5539,22 @@ def build_parser():
                         help='open a tree/menu by names, level by level: --path "A > B > C"')
     target_arg(sp)
     sp.add_argument("--path", required=True, metavar='"A > B > C"', help="item names separated by >")
-    sp.add_argument("--timeout", type=float, default=10000, help="ms per level (default 10000)")
+    sp.add_argument("--timeout", type=_timeout_arg("ms"), default=10.0,
+                    help="ms per level (default 10000); 5s / 800ms also work")
+    dialog_args(sp)
     sp.set_defaults(fn=cmd_expand)
 
     sp = sub.add_parser("click", parents=[jsonopt], help="click an element (auto-waits until actionable)")
-    target_arg(sp); loc_args(sp, at=True); sp.set_defaults(fn=cmd_click)
+    target_arg(sp); loc_args(sp, at=True); dialog_args(sp); sp.set_defaults(fn=cmd_click)
 
     sp = sub.add_parser("fill", parents=[jsonopt], help="fill an input, textarea, contenteditable or select")
     target_arg(sp, required=True); sp.add_argument("value", nargs="+"); loc_args(sp)
     sp.add_argument("--enter", action="store_true", help="press Enter after")
+    dialog_args(sp)
     sp.set_defaults(fn=cmd_fill)
 
     sp = sub.add_parser("hover", parents=[jsonopt], help="hover an element")
-    target_arg(sp); loc_args(sp, at=True); sp.set_defaults(fn=cmd_hover)
+    target_arg(sp); loc_args(sp, at=True); dialog_args(sp); sp.set_defaults(fn=cmd_hover)
 
     sp = sub.add_parser("emulate", parents=[jsonopt], help="device/geo/network/color-scheme/UA emulation")
     target_arg(sp)
@@ -5473,12 +5578,14 @@ def build_parser():
     sp = sub.add_parser("press", parents=[jsonopt], help="press key(s): Enter, Tab, ArrowDown, a, …")
     target_arg(sp, required=True); sp.add_argument("keys", nargs="+")
     sp.add_argument("--selector", help="focus this CSS selector first")
+    dialog_args(sp)
     sp.set_defaults(fn=cmd_press)
 
     sp = sub.add_parser("type", parents=[jsonopt], help="type text into the focused (or --selector) element")
     target_arg(sp, required=True); sp.add_argument("text", nargs="+")
     sp.add_argument("--selector", help="focus this CSS selector first")
     sp.add_argument("--enter", action="store_true", help="press Enter after")
+    dialog_args(sp)
     sp.set_defaults(fn=cmd_type)
 
     sp = sub.add_parser("upload", parents=[jsonopt], help="set files on a file <input>")
@@ -5503,6 +5610,7 @@ def build_parser():
     sp.add_argument("--step", action="append", metavar="CMD", help="a step (repeatable), instead of a file")
     sp.add_argument("--target", default="", help="default target for steps that omit one")
     sp.add_argument("--keep-going", action="store_true", help="continue after a failing step")
+    dialog_args(sp)
     sp.set_defaults(fn=cmd_run)
 
     sp = sub.add_parser("back", parents=[jsonopt], help="go back in history")
@@ -5514,7 +5622,9 @@ def build_parser():
     sp = sub.add_parser("reload", parents=[jsonopt], help="reload a tab")
     target_arg(sp)
     sp.add_argument("--hard", action="store_true", help="bypass the cache")
-    sp.add_argument("--timeout", type=float, default=15, help="seconds to await load")
+    sp.add_argument("--timeout", type=_timeout_arg("s"), default=15,
+                    help="seconds to await load (default 15); 5s / 800ms also work")
+    dialog_args(sp)
     sp.set_defaults(fn=cmd_reload)
 
     sp = sub.add_parser("storage", parents=[jsonopt],
@@ -5652,7 +5762,8 @@ def build_parser():
                          "fetch = through --attach tab, real session; auto = fetch if --attach else raw")
     sp.add_argument("--attach", metavar="TARGET", help="tab to run the fetch engine in")
     target_arg(sp)
-    sp.add_argument("--timeout", type=float, default=30, help="raw send timeout (seconds)")
+    sp.add_argument("--timeout", type=_timeout_arg("s"), default=30,
+                    help="raw send timeout (seconds; 5s / 800ms also work)")
     sp.add_argument("--out", metavar="FILE", help="write the response body to a file")
     sp.add_argument("--bodycap", type=int, default=2000, help="max body chars shown")
     sp.set_defaults(fn=cmd_replay)
