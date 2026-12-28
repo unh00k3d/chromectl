@@ -1,0 +1,9 @@
+<!doctype html>
+<!-- Laid-out controls that Chrome keeps out of the accessibility tree. Only `Shown` can be used. -->
+<title>hidden controls</title>
+<button>Shown</button>
+<button style="visibility:hidden">Ghost</button>
+<div inert><button>Inert</button></div>
+<div aria-hidden="true"><button tabindex="-1">AriaHidden</button></div>
+<button role="presentation" tabindex="-1" disabled>Presentation</button>
+<div style="content-visibility:hidden"><a href="#x">Skipped</a></div>

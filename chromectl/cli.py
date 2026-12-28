@@ -539,7 +539,7 @@ def connect(host, port, match, require_page=True):
     if _RUN_ACTIVE:
         c = _RUN_POOL.get(ws)
         if c is None:
-            c = CDP(ws)
+            c = _attach(ws, t)
             c._pooled = True
             _RUN_POOL[ws] = c
         c.buf.clear()                 # start each step with a clean event buffer
@@ -549,7 +549,19 @@ def connect(host, port, match, require_page=True):
             except queue.Empty:
                 break
         return c, t
-    return CDP(ws), t
+    return _attach(ws, t), t
+
+
+def _attach(ws, t):
+    """Connect to a tab and have it behave as the focused one while we are connected.
+
+    Chrome renders no frames for a tab in the background, so whatever waits for one hangs
+    there (a role lookup took 30 s). Not waited for, and an error is not ours to report: a
+    worker, for one, has no focus to emulate."""
+    c = CDP(ws)
+    if t.get("type") in ("page", "webview", "iframe"):
+        c.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+    return c
 
 
 # --------------------------------------------------------------------------
@@ -883,9 +895,38 @@ def _launch_flags(a, port, profile):
             # The User-Agent is left honest on purpose (no --user-agent here).
             flags += ["--disable-blink-features=AutomationControlled",
                       "--window-size=1920,1080"]
+        elif not a.headful:
+            # headless Chrome opens at 756x469, where sites serve their narrow layout
+            flags.append("--window-size=1440,900")
         if not a.headful:
             flags.insert(0, "--headless=new")
     return _merge_chrome_flags(flags, _extra_chrome_args(a))
+
+
+def _disable_leak_detection(user_data_dir, profile_dir="Default"):
+    """Turn off the "change your password" dialog in a Chrome profile.
+
+    After a login with a password from a known breach Chrome opens it as browser UI: no
+    CDP event, nothing in the page, and until somebody closes it the tab gets no input,
+    while every click still reports success. Preferences we cannot parse are left alone."""
+    path = os.path.join(user_data_dir, profile_dir, "Preferences")
+    try:
+        with open(path, encoding="utf-8") as f:
+            prefs = json.load(f)
+    except FileNotFoundError:
+        prefs = {}
+    except (OSError, ValueError):
+        return
+    section = prefs.setdefault("profile", {}) if isinstance(prefs, dict) else None
+    if not isinstance(section, dict) or section.get("password_manager_leak_detection") is False:
+        return
+    section["password_manager_leak_detection"] = False
+    os.makedirs(user_data_dir, mode=0o700, exist_ok=True)
+    os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+    tmp = f"{path}.chromectl-{os.getpid()}"
+    with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600), "w", encoding="utf-8") as f:
+        json.dump(prefs, f, ensure_ascii=False)
+    os.replace(tmp, path)
 
 
 def _tail(path, n=800):
@@ -945,6 +986,8 @@ def cmd_start(a):
         profile = existing["profile"]
     else:                                          # stable, persistent per name (logins survive restarts)
         profile = os.path.expanduser(os.path.join("~", ".chromectl", "profiles", label))
+    # An existing directory the user named is theirs; everything else is ours to set up.
+    theirs = a.profile and os.path.isdir(profile) and not (a.copy_profile or a.from_profile)
 
     if a.copy_profile or a.from_profile:
         src = a.from_profile or _default_profile_dir()
@@ -974,10 +1017,14 @@ def cmd_start(a):
                         "bad-args")
     flags = _launch_flags(a, port, profile)            # user flags override ours
     port = int(_switch_value(flags, "--remote-debugging-port") or port)
-    profile = _switch_value(flags, "--user-data-dir") or profile
+    named = _switch_value(flags, "--user-data-dir")
+    if named and named != profile:                      # passed by hand, after `--`
+        profile, theirs = named, os.path.isdir(named)
     if _port_alive(a.host, port):
         raise UserError(f"port {port} already has a live browser — drive it with "
                         f"`chromectl adopt {port}`, or pick another --port / --auto-port", "exists")
+    if profile and not a.app and not theirs:
+        _disable_leak_detection(profile, _switch_value(flags, "--profile-directory") or "Default")
     if needs_auth:
         proxy_flags.append(_start_relay(needs_auth, proxy_info, port, quiet=a.json))
     flags = _merge_chrome_flags(flags, proxy_flags)
@@ -2452,16 +2499,37 @@ def _state_label(st):
     return ("[" + ", ".join(bits) + "]") if bits else ""
 
 
+def _snapshot_warnings(a, unreadable):
+    """Say what a snapshot left out, and what to run instead."""
+    out = []
+    frames = ({t["id"]: t for t in list_targets(a.host, a.port)}
+              if any(u["kind"] == "frame" for u in unreadable) else {})
+    for u in unreadable:
+        size = f"{u['width']}x{u['height']}"
+        if u["kind"] == "canvas":
+            out.append({"kind": "canvas", "message": f"canvas {size} not readable, use `screenshot`"})
+            continue
+        target = frames.get(u["frameId"])
+        w = {"kind": "frame", "url": target["url"] if target else u["url"]}
+        w["message"] = f"iframe {size} not included ({w['url'][:80] or 'no url'})"
+        if target:
+            w["target"] = target["id"]
+            w["message"] += f", use `snapshot {target['id']}`"
+        out.append(w)
+    return out
+
+
 def cmd_snapshot(a):
     pg, t = _dom_page(a)
     try:
         try:
-            els = dom.snapshot(pg, a.max)
+            els, total, unreadable = dom.snapshot(pg, a.max)
         except dom.DomError as e:
             raise UserError(str(e), e.kind)
         url = pg.url() or t.get("url", "")
     finally:
         _dom_close(pg)
+    warnings = _snapshot_warnings(a, unreadable)
     out = None
     if not a.no_save:
         out = a.out or _snap_file(a, t["id"])
@@ -2477,6 +2545,8 @@ def cmd_snapshot(a):
             tbl.add_row(str(e["ref"]), esc(e["role"]), esc(e["name"]) or "—", esc(_state_label(e["states"])),
                         esc(e["selector"]))
         console.print(tbl)
+        for w in warnings:
+            console.print(f"[yellow]warning:[/yellow] {esc(w['message'])}", soft_wrap=True)
         where = f"refs saved to {out}" if out else "refs not saved (--no-save)"
         if not els:
             console.print(f"[dim]{EMPTY_SNAPSHOT_HINT}[/dim]")
@@ -2485,10 +2555,12 @@ def cmd_snapshot(a):
         named = next((e for e in els if e["role"] != dom.CLICKABLE and e["name"]), None)
         alt = (f" or `chromectl click {tgt}--role {esc(named['role'])} --name \"{esc(named['name'])}\"`"
                if named else "")
-        console.print(f"[dim]{len(els)} elements → {esc(where)}. "
+        count = f"{len(els)} of {total} elements (--max 0 for all)" if total > len(els) else f"{total} elements"
+        console.print(f"[dim]{count} → {esc(where)}. "
                       f"Act with `chromectl click {esc(tgt)}--ref {(named or els[0])['ref']}`{alt}[/dim]")
 
-    payload = {"ok": True, "url": url, "count": len(els), "refs": out, "elements": els}
+    payload = {"ok": True, "url": url, "count": len(els), "total": total, "truncated": total > len(els),
+               "warnings": warnings, "refs": out, "elements": els}
     if not els:
         payload["hint"] = EMPTY_SNAPSHOT_HINT
     return emit(a, payload, render)

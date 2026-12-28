@@ -667,15 +667,15 @@ NATIVE = {"A", "BUTTON", "INPUT", "SELECT", "TEXTAREA", "SUMMARY"}
 
 
 def _must_cover(docs):
-    """Backend ids the AX tree must contain before we trust it: laid-out native controls
-    and elements with an interactive ARIA role, from the DOM snapshot."""
+    """Backend ids the AX tree should contain before we trust it: laid-out, visible native
+    controls and elements with an interactive ARIA role, from the DOM snapshot."""
     want = set()
     for d in docs:
         for i in d["box"]:
             if d["type"][i] != 1:
                 continue
             b = d["box"][i]
-            if b[2] <= 0 or b[3] <= 0:
+            if b[2] <= 0 or b[3] <= 0 or d["vis"].get(i) in ("hidden", "collapse"):
                 continue
             if d["name"][i] in NATIVE or d["attrs"][i].get("role") in INTERACTIVE:
                 want.add(d["backend"][i])
@@ -686,14 +686,37 @@ def _ax_nodes(pg, must=(), settle_s=3.0):
     """Non-ignored AX nodes of the main frame and its same-process child frames.
 
     The first Accessibility.enable on a renderer serves a stale tree for up to ~1s while
-    Chrome builds its AX cache, so poll until every id in `must` is present."""
+    Chrome builds its AX cache, so poll until every id in `must` is present — or Chrome
+    says it never will be (see _never_in_tree)."""
     deadline = time.time() + settle_s
+    waiting = set(must)
     while True:
         nodes = _ax_fetch(pg)
-        have = {n.get("backendDOMNodeId") for n in nodes}
-        if not set(must) - have or time.time() >= deadline:
+        waiting -= {n.get("backendDOMNodeId") for n in nodes}
+        while waiting and time.time() < deadline:
+            bid = next(iter(waiting))
+            if not _never_in_tree(pg, bid):
+                break
+            waiting.discard(bid)
+        if not waiting or time.time() >= deadline:
             return [n for n in nodes if not n.get("ignored")]
         time.sleep(0.1)
+
+
+def _never_in_tree(pg, backend_id):
+    """Does Chrome keep this element out of the accessibility tree on purpose?
+
+    The full tree leaves these out without a word: inert, aria-hidden, a presentational
+    role, content-visibility, an <a> without href. Asked about the one node, Chrome
+    answers `ignored`. Waiting for them made every snapshot of such a page 3 s slower."""
+    try:
+        nodes = pg.c.call("Accessibility.getPartialAXTree",
+                          {"backendNodeId": backend_id, "fetchRelatives": False}).get("nodes", [])
+    except (ConnectionError, TimeoutError):
+        raise
+    except Exception:
+        return True                     # the node is gone
+    return bool(nodes and nodes[0].get("ignored"))
 
 
 def _ax_fetch(pg):
@@ -742,6 +765,7 @@ def _dom_snapshot(pg):
             "name": [S(x) for x in n["nodeName"]], "value": n.get("nodeValue", []),
             "backend": n["backendNodeId"], "attrs": attrs, "clickable": clickable,
             "box": box, "cursor": cursor, "vis": vis, "S": S,
+            "framed": set(n.get("contentDocumentIndex", {}).get("index", [])),
             "scroll": (d.get("scrollOffsetX", 0), d.get("scrollOffsetY", 0)),
         })
     return docs
@@ -764,10 +788,43 @@ def _css_path(doc, i):
     return ("body > " + " > ".join(parts)) if parts else "body"
 
 
+CANVAS_MIN_AREA = 100_000               # CSS px²; a sparkline or an icon is not worth a warning
+FRAME_MIN = (20, 10)                    # smaller is a tracking pixel, not content
+
+
+def _unreadable(pg, docs):
+    """What the page shows that a snapshot cannot list: `[{kind, width, height, …}]`.
+
+    A canvas is pixels. A frame without its document in the DOM snapshot runs in another
+    process; its `frameId` is also its id in `list`, where it can be driven as a target."""
+    out = []
+    for d in docs:
+        for i, b in d["box"].items():
+            name = d["name"][i]
+            if name not in ("CANVAS", "IFRAME", "FRAME") or d["vis"].get(i) in ("hidden", "collapse"):
+                continue
+            size = {"width": round(b[2]), "height": round(b[3])}
+            if name == "CANVAS":
+                item = {"kind": "canvas", **size}
+                if b[2] * b[3] >= CANVAS_MIN_AREA and item not in out:   # layers of one drawing
+                    out.append(item)
+            elif i not in d["framed"] and b[2] >= FRAME_MIN[0] and b[3] >= FRAME_MIN[1]:
+                try:
+                    node = pg.c.call("DOM.describeNode", {"backendNodeId": d["backend"][i]})["node"]
+                except (ConnectionError, TimeoutError):
+                    raise
+                except Exception:
+                    continue            # removed since the DOM snapshot
+                out.append({"kind": "frame", **size, "frameId": node.get("frameId"),
+                            "url": d["attrs"][i].get("src", "")})
+    return out
+
+
 def snapshot(pg, max_n=200):
-    """Interactive elements from the AX tree, plus pointer/click-listener elements with no
-    interactive role, in document order. Each: role, name, value, states, backendNodeId,
-    selector (informational), inViewport, nth (among equal role+name in the AX tree)."""
+    """(elements, total, unreadable). Elements: from the AX tree, plus pointer/click-listener
+    elements with no interactive role, in document order, at most `max_n` of `total`. Each:
+    role, name, value, states, backendNodeId, selector (informational), inViewport, nth
+    (among equal role+name in the AX tree). For `unreadable` see _unreadable."""
     docs = _dom_snapshot(pg)
     ax = _ax_nodes(pg, _must_cover(docs))
     by_backend = {}
@@ -862,14 +919,15 @@ def snapshot(pg, max_n=200):
             picked.append(((doc["i"], i), entry))
     picked.sort(key=lambda x: x[0])
     els = [e for _, e in picked]
-    if max_n and len(els) > max_n:
+    total = len(els)
+    if max_n and total > max_n:
         rank = lambda e: 0 if e["inViewport"] else (1 if e["_main"] else 2)
         keep = sorted(range(len(els)), key=lambda k: (rank(els[k]), k))[:max_n]
         els = [els[k] for k in sorted(keep)]
     for k, e in enumerate(els):
         e.pop("_main", None)
         e["ref"] = k
-    return els
+    return els, total, _unreadable(pg, docs)
 
 
 def _under(doc, i, pred):

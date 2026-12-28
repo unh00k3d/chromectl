@@ -221,7 +221,6 @@ def test_b5_a_tree_click_hits_the_items_own_row(jcli, tab, repros):
 
 
 # --- C. only one visible tab and one frame are modelled -----------------------------
-@gap("C1", 1)
 @pytest.mark.parametrize("how", [["--role", "button", "--name", "Same"], ["--selector", "button:nth-of-type(3)"]],
                          ids=["role", "selector"])
 def test_c1_a_background_tab_can_be_driven(jcli, tab, repros, how):
@@ -251,7 +250,6 @@ def test_c3_an_element_in_a_same_origin_frame_can_be_clicked(jcli, tab, repros):
     assert rc == 0, got
 
 
-@gap("C3", 1)
 def test_c3_snapshot_discloses_a_frame_it_cannot_read(jcli, tab, repros):
     tid = tab(f"{repros}/cross-origin-frame.html")
     got, rc = jcli("snapshot", tid)
@@ -439,7 +437,6 @@ def test_e4_a_full_screenshot_shows_the_page_below_16384_px(jcli, tab, repros, t
     assert pixel == band
 
 
-@gap("E5", 1)
 def test_e5_a_capped_snapshot_says_so(jcli, cli, tab, repros):
     tid = tab(f"{repros}/brackets.html")
     got, rc = jcli("snapshot", tid)
@@ -449,7 +446,6 @@ def test_e5_a_capped_snapshot_says_so(jcli, cli, tab, repros):
     assert "2 of 3" in cli("snapshot", tid, "--max", "2").stdout
 
 
-@gap("E6", 1)
 def test_e6_a_hidden_control_does_not_slow_the_snapshot(jcli, tab, repros):
     tid = tab(f"{repros}/snapshot-hidden-control-3s.html")
     jcli("snapshot", tid)                               # the first one builds the AX cache
@@ -459,7 +455,6 @@ def test_e6_a_hidden_control_does_not_slow_the_snapshot(jcli, tab, repros):
     assert time.time() - started < 1.5
 
 
-@gap("E7", 1)
 def test_e7_snapshot_warns_about_a_large_canvas(jcli, cli, page):
     with page("/canvas.html") as tid:
         got, rc = jcli("snapshot", tid)
@@ -467,6 +462,22 @@ def test_e7_snapshot_warns_about_a_large_canvas(jcli, cli, page):
         assert [w["kind"] for w in got.get("warnings", [])] == ["canvas"], got
         assert "1000x600" in got["warnings"][0]["message"] and "screenshot" in got["warnings"][0]["message"]
         assert "canvas 1000x600" in cli("snapshot", tid).stdout
+
+
+def test_e6_no_kind_of_unreachable_control_slows_the_snapshot(jcli, page):
+    """visibility, inert, aria-hidden, content-visibility: none of these ever reaches the
+    accessibility tree, so there is nothing to wait for."""
+    with page("/hidden_controls.html") as tid:
+        jcli("snapshot", tid)
+        started = time.time()
+        got, rc = jcli("snapshot", tid)
+        assert rc == 0 and "Shown" in [e["name"] for e in got["elements"]], got
+        assert "Ghost" not in [e["name"] for e in got["elements"]]
+        assert time.time() - started < 1.5
+
+
+def test_e7_a_plain_page_has_no_warnings(jcli, tab, repros):
+    assert jcli("snapshot", tab(f"{repros}/press-keys.html"))[0]["warnings"] == []
 
 
 # --- F. the CLI contract is inconsistent --------------------------------------------
@@ -620,6 +631,31 @@ def test_f4_start_prints_nothing_but_json(manage, tmp_path, extra):
     assert json.loads(p.stdout)["ok"] is True
 
 
+def _leak_pref(profile):
+    prefs = profile / "Default" / "Preferences"
+    got = json.loads(prefs.read_text()) if prefs.exists() else {}
+    return got.get("profile", {}).get("password_manager_leak_detection")
+
+
+def test_a4_a_profile_chromectl_creates_has_no_leak_dialog(manage, tmp_path):
+    """After a login with a breached password Chrome opens a dialog of its own that a
+    headless caller cannot see, and swallows all input to the tab."""
+    port, name, prof = free_port(), "leak-new", tmp_path / "prof"
+    p = manage("start", "--name", name, "--port", port, "--profile", prof, f"--chrome-arg={MOCK_KEYCHAIN}")
+    manage("stop", name)
+    assert p.returncode == 0, p.stderr
+    assert _leak_pref(prof) is False
+
+
+def test_a4_a_profile_the_user_already_had_is_not_changed(manage, tmp_path):
+    port, name, prof = free_port(), "leak-own", tmp_path / "prof"
+    prof.mkdir()
+    p = manage("start", "--name", name, "--port", port, "--profile", prof, f"--chrome-arg={MOCK_KEYCHAIN}")
+    manage("stop", name)
+    assert p.returncode == 0, p.stderr
+    assert _leak_pref(prof) is None
+
+
 def test_f4_auth_load_of_a_file_that_is_not_json(jcli, tmp_path):
     bad = tmp_path / "state.json"
     bad.write_text("not json")
@@ -759,7 +795,6 @@ def test_g_expand_opens_every_kind_of_tree(jcli, tab, repros, name, path, check,
 
 
 # --- H. setup and defaults ----------------------------------------------------------
-@gap("H2", 1)
 def test_h2_the_default_window_is_desktop_sized(jcli, tab, repros):
     tid = tab(f"{repros}/press-keys.html")
     width, height = value(jcli, tid, "[innerWidth, innerHeight]")

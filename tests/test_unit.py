@@ -364,6 +364,37 @@ def test_user_window_size_still_wins_over_stealth():
     assert "--window-size=1920,1080" not in flags
 
 
+def test_a_headless_window_is_desktop_sized_by_default():
+    size = lambda **kw: [f for f in cli._launch_flags(_launch_args(**kw), 9222, "/tmp/p")
+                         if f.startswith("--window-size")]
+    assert size() == ["--window-size=1440,900"]
+    assert size(stealth=True) == ["--window-size=1920,1080"]
+    assert size(chrome_arg=["--window-size=640,480"]) == ["--window-size=640,480"]
+    assert size(headful=True) == []                    # a real window keeps the size its user gave it
+
+
+# --- password leak detection (A4) -----------------------------------------
+def test_leak_detection_is_turned_off_without_losing_other_preferences(tmp_path):
+    prefs = tmp_path / "prof" / "Default" / "Preferences"
+    cli._disable_leak_detection(str(tmp_path / "prof"))
+    assert json.loads(prefs.read_text()) == {"profile": {"password_manager_leak_detection": False}}
+    prefs.write_text(json.dumps({"a": "ğ", "profile": {"name": "x", "password_manager_leak_detection": True}}),
+                     encoding="utf-8")
+    cli._disable_leak_detection(str(tmp_path / "prof"))
+    assert json.loads(prefs.read_text(encoding="utf-8")) == {
+        "a": "ğ", "profile": {"name": "x", "password_manager_leak_detection": False}}
+    assert os.listdir(prefs.parent) == ["Preferences"]
+
+
+@pytest.mark.parametrize("content", ["not json", "[1]", '{"profile": 3}'])
+def test_preferences_we_cannot_read_are_left_alone(tmp_path, content):
+    prefs = tmp_path / "Default" / "Preferences"
+    prefs.parent.mkdir()
+    prefs.write_text(content)
+    cli._disable_leak_detection(str(tmp_path))
+    assert prefs.read_text() == content
+
+
 # --- the instance registry ------------------------------------------------
 def test_registry_roundtrip_and_lookup(monkeypatch, tmp_path):
     monkeypatch.setattr(cli, "STATE_FILE", str(tmp_path / "instances.json"))
