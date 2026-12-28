@@ -10,6 +10,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
+from chromectl import cli as cx
+
 from .conftest import free_port
 
 
@@ -550,3 +552,15 @@ def test_perf_attach_fails_on_an_error_page(jcli, tab):
         got, rc = jcli("perf", "--attach", tid, "--wait", "0.1")
         assert rc == 1 and got["ok"] is False, got
         assert got["error"]["kind"] == "navigation-failed", got
+
+
+# --- diff of a HAR body, which Chrome stores as text whatever the charset was -------
+def test_diff_compares_a_har_text_body_with_the_decoded_response():
+    har = {"status": 200, "headers": {"Content-Type": "text/html; charset=windows-1254"}, "body": "İşlem"}
+    live = {"status": 200, "headers": dict(har["headers"]), "body": "İşlem".encode("windows-1254")}
+    diff = cx._diff_responses(har, live)
+    assert diff["body"]["identical"] is True and diff["significant"] is False, diff
+
+
+def test_svg_is_text():
+    assert not cx._is_binary(b"<svg/>", {"content-type": "image/svg+xml"})

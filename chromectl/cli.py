@@ -3932,7 +3932,7 @@ def _is_binary(body, headers=None):
     body = bytes(body)
     ct = str(_header_get(headers, "content-type") or "").lower()
     mime = ct.split(";", 1)[0].strip()
-    if (mime.startswith(("image/", "audio/", "video/", "font/"))
+    if (mime != "image/svg+xml" and mime.startswith(("image/", "audio/", "video/", "font/"))
             or mime in {"application/octet-stream", "application/pdf", "application/zip",
                         "application/gzip", "application/x-gzip", "application/wasm"}):
         return True
@@ -3981,12 +3981,15 @@ def _diff_responses(base, other):
     removed = {lb[k]: hb[lb[k]] for k in lb if k not in lo}
     changed = {lb[k]: [hb[lb[k]], ho[lo[k]]] for k in lb
                if k in lo and hb[lb[k]] != ho[lo[k]]}
-    bb, bo = _body_bytes(base.get("body")), _body_bytes(other.get("body"))
+    rb, ro = base.get("body"), other.get("body")
+    binary = _is_binary(rb, hb) or _is_binary(ro, ho)
+    # a HAR stores text bodies already decoded, so a text body is compared as text
+    as_text = (isinstance(rb, str) or isinstance(ro, str)) and not binary
+    bb, bo = (_body_bytes(_as_text(b, h) if as_text else b) for b, h in ((rb, hb), (ro, ho)))
     identical = bb == bo
-    binary = _is_binary(bb, hb) or _is_binary(bo, ho)
     unified = ""
     if not identical and not binary:
-        tb, to = _as_text(bb, hb), _as_text(bo, ho)
+        tb, to = _as_text(rb, hb), _as_text(ro, ho)
         unified = "".join(difflib.unified_diff(
             tb.splitlines(keepends=True), to.splitlines(keepends=True),
             "baseline", "replay", n=2))[:4000]
