@@ -62,7 +62,8 @@ globalThis.__cx = (() => {
     return el.checkVisibility ? el.checkVisibility() : true;
   }
   // same fold as Python's _fold: Turkish İ lower-cases to i + U+0307, drop the dot
-  const norm = s => (s || '').replace(/\s+/g, ' ').trim().normalize('NFC').toLowerCase().replace(/\u0307/g, '');
+  const wsN = s => (s || '').replace(/\s+/g, ' ').trim().normalize('NFC');
+  const norm = s => wsN(s).toLowerCase().replace(/\u0307/g, '');
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'HEAD', 'TITLE']);
   function textOf(el, memo) {
     // textContent minus <script>/<style>/<template> bodies, through open shadow roots
@@ -76,25 +77,91 @@ globalThis.__cx = (() => {
     memo.set(el, t);
     return t;
   }
-  function textMatches(needle) {
-    needle = norm(needle);
-    const memo = new Map();
-    const hits = allElements(document).filter(el => !SKIP.has(el.tagName) && norm(textOf(el, memo)).includes(needle));
-    const set = new Set(hits);
-    // innermost: no child element (light or shadow) also matches
-    return hits.filter(el => {
+  const labelOf = el => wsN(el.getAttribute('aria-label') || el.innerText || el.textContent
+                             || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 70);
+  const elInfo = el => el ? {tag: el.tagName.toLowerCase(), name: labelOf(el)} : null;
+  function innermost(list) {
+    const set = new Set(list);
+    return list.filter(el => {
       for (const c of el.children) if (set.has(c)) return false;
       if (el.shadowRoot) for (const c of el.shadowRoot.children) if (set.has(c)) return false;
       return true;
     });
   }
-  const pick = list => list.find(visible) || list[0] || null;
+  function textMatches(needle) {
+    needle = norm(needle);
+    const memo = new Map();
+    return innermost(allElements(document).filter(el => !SKIP.has(el.tagName)
+      && norm(textOf(el, memo)).includes(needle)));
+  }
+  function textFind(needle, exact) {
+    const memo = new Map(), q = wsN(needle), qf = norm(needle);
+    const ranks = [[], [], []];
+    for (const el of allElements(document)) {
+      if (SKIP.has(el.tagName)) continue;
+      const raw = wsN(textOf(el, memo));
+      if (exact) { if (raw === q) ranks[0].push(el); continue; }
+      if (raw === q) ranks[0].push(el);
+      else if (norm(raw) === qf) ranks[1].push(el);
+      else if (norm(raw).includes(qf)) ranks[2].push(el);
+    }
+    let cands = [];
+    for (const r of ranks) {
+      const inn = innermost(r);
+      if (inn.length) { cands = inn; break; }
+    }
+    const vis = cands.filter(visible);
+    const chosen = vis[0] || cands[0] || null;
+    __cx.lastMatch = {matched: cands.length, hit: elInfo(chosen)};
+    return chosen;
+  }
+  function resolvePath(root, parts, idx) {
+    const els = [...root.querySelectorAll(parts[idx])];
+    if (idx === parts.length - 1) return els;
+    let out = [];
+    for (const el of els) if (el.shadowRoot) out.push(...resolvePath(el.shadowRoot, parts, idx + 1));
+    return out;
+  }
+  function selectAll(root, sel) {
+    if (!sel.includes('>>>')) return deepAll(root, sel);
+    const parts = sel.split(/\s*>>>\s*/).map(s => s.trim());
+    if (parts.some(p => !p)) throw new DOMException('invalid shadow selector', 'SyntaxError');
+    return resolvePath(root, parts, 0);
+  }
+  function selectorFind(sel) {
+    const els = selectAll(document, sel);
+    const vis = els.filter(visible);
+    const chosen = vis[0] || els[0] || null;
+    __cx.lastMatch = {matched: els.length, hit: elInfo(chosen)};
+    return chosen;
+  }
+  function hitAt(x, y) {
+    let el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    if (!el) return null;
+    const info = elInfo(el);
+    if (!info.name && el.id) info.name = '#' + el.id;
+    return info;
+  }
+  function clickableFind(tag, text) {
+    const memo = new Map();
+    const els = allElements(document).filter(el => el.tagName.toLowerCase() === tag
+      && wsN(textOf(el, memo)).slice(0, 1000) === text);
+    const chosen = els[0] || null;
+    __cx.lastMatch = {matched: els.length, hit: elInfo(chosen)};
+    return chosen;
+  }
   return {
-    bySelector: sel => pick(deepAll(document, sel)),
-    byText: t => pick(textMatches(t)),
-    anyVisibleSelector: sel => deepAll(document, sel).some(visible),
+    bySelector: selectorFind,
+    byText: (t, exact) => textFind(t, exact),
+    byClickable: clickableFind,
+    anyVisibleSelector: sel => selectAll(document, sel).some(visible),
     anyVisibleText: t => textMatches(t).some(visible),
-    visible,
+    visible, hitAt, elInfo,
   };
 })();
 """
@@ -118,6 +185,29 @@ JS_CONTAINS = r"""function(hit) {
   return false;
 }"""
 
+JS_VISIBLE = r"""function() {
+  if (!this.isConnected) return false;
+  const r = this.getBoundingClientRect(), s = getComputedStyle(this);
+  return r.width > 0 && r.height > 0 && s.visibility !== 'hidden' && s.display !== 'none'
+         && (this.checkVisibility ? this.checkVisibility() : true);
+}"""
+
+JS_CLICK_ID = r"""function() {
+  if (!this.isConnected) return null;
+  const SKIP = new Set(['SCRIPT','STYLE','NOSCRIPT','TEMPLATE','HEAD','TITLE']);
+  const text = (el) => {
+    let t = '';
+    const kids = el.shadowRoot ? [...el.shadowRoot.childNodes, ...el.childNodes] : el.childNodes;
+    for (const n of kids) {
+      if (n.nodeType === 3) t += n.nodeValue;
+      else if (n.nodeType === 1 && !SKIP.has(n.tagName)) t += ' ' + text(n) + ' ';
+    }
+    return t;
+  };
+  return {connected: true, tag: this.tagName ? this.tagName.toLowerCase() : '',
+          text: text(this).replace(/\s+/g, ' ').trim().slice(0, 1000)};
+}"""
+
 JS_HIT = r"""function(x, y) {
   // What a real click at (x, y) would land on: elementFromPoint, drilled through open
   // shadow roots. (DOM.getNodeForLocation misreports hits on scrolled pages.)
@@ -127,13 +217,117 @@ JS_HIT = r"""function(x, y) {
     if (!inner || inner === el) break;
     el = inner;
   }
-  for (let n = el; n; n = n.parentNode || n.host) if (n === this) return {ok: true};
+  const flatUp = n => n.assignedSlot || n.parentNode || n.host;
+  for (let n = el; n; n = flatUp(n)) if (n === this) return {ok: true};
+  for (let n = el; n; n = flatUp(n)) {
+    if (n.tagName === 'LABEL' && n.control && n.control === this) return {ok: true};
+  }
   if (!el) return {ok: false, cover: 'nothing'};
   let d = el.tagName.toLowerCase();
   if (el.id) d += '#' + el.id;
   if (typeof el.className === 'string' && el.className.trim())
     d += '.' + el.className.trim().split(/\s+/).join('.');
   return {ok: false, cover: d};
+}"""
+
+JS_ROW_POINTS = r"""function() {
+  const role = (this.getAttribute('role') || '').toLowerCase();
+  if (role !== 'treeitem' && !role.startsWith('menuitem')) return null;
+  const vw = document.documentElement.clientWidth || window.innerWidth;
+  const vh = document.documentElement.clientHeight || window.innerHeight;
+  const own = this.getBoundingClientRect();
+  const clip = r => {
+    const x0 = Math.max(r.left, 0), x1 = Math.min(r.right, vw);
+    const y0 = Math.max(r.top, 0), y1 = Math.min(r.bottom, vh);
+    return (x1 - x0 >= 1 && y1 - y0 >= 1) ? {left:x0, right:x1, top:y0, bottom:y1} : null;
+  };
+  const isItem = el => {
+    const r = (el.getAttribute && el.getAttribute('role') || '').toLowerCase();
+    return r === 'treeitem' || r.startsWith('menuitem');
+  };
+  const blocked = [];
+  const collect = el => {
+    if (el.shadowRoot) for (const c of el.shadowRoot.children) {
+      if (isItem(c)) { const r = c.getBoundingClientRect(); if (r.width > 0 && r.height > 0) blocked.push(r); }
+      collect(c);
+    }
+    for (const c of el.children) {
+      if (isItem(c)) { const r = c.getBoundingClientRect(); if (r.width > 0 && r.height > 0) blocked.push(r); }
+      collect(c);
+    }
+  };
+  collect(this);
+  const inBlocked = (x, y) => blocked.some(r => x >= r.left && x <= r.right && y >= r.top && y <= r.bottom);
+  const pts = [];
+  const push = (x, y) => {
+    if (x < 0 || y < 0 || x >= vw || y >= vh) return;
+    if (x < own.left || x > own.right || y < own.top || y > own.bottom) return;
+    if (inBlocked(x, y)) return;
+    if (pts.some(p => Math.abs(p[0] - x) < 2 && Math.abs(p[1] - y) < 2)) return;
+    pts.push([x, y]);
+  };
+  const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE']);
+  const ARROW = /^[\s\u25b2-\u25c5\u2190-\u21ff\u2023\u00b7\u2022\u25b6\u25bc\u25b8\u25be\u25c0\u25c2\u25c4+\u2212-]+$/;
+  const blockedNode = n => {
+    for (let x = n.parentElement || (n.parentNode && n.parentNode.host);
+         x && x !== this; x = x.parentElement || (x.parentNode && x.parentNode.host)) {
+      if (isItem(x)) return true;
+    }
+    return false;
+  };
+  const isControlLike = el => {
+    const tag = el.tagName;
+    if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION'].includes(tag)) return true;
+    const r = (el.getAttribute('role') || '').toLowerCase();
+    if (r === 'button' || r === 'checkbox') return true;
+    const al = (el.getAttribute('aria-label') || '').toLowerCase();
+    if (/\b(toggle|expand|collapse|arrow|chevron)\b/.test(al)) return true;
+    const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+    return /\b(arrow|toggle|expander|chevron|caret|icon)\b/.test(cls);
+  };
+  const textNodes = [];
+  const walkText = el => {
+    const kids = el.shadowRoot ? [...el.shadowRoot.childNodes, ...el.childNodes] : el.childNodes;
+    for (const n of kids) {
+      if (n.nodeType === 3) {
+        const t = (n.nodeValue || '').trim();
+        if (t && !ARROW.test(t) && !blockedNode(n)) textNodes.push(n);
+      } else if (n.nodeType === 1 && !SKIP.has(n.tagName) && !isControlLike(n)) walkText(n);
+    }
+  };
+  const kids = this.shadowRoot ? [...this.shadowRoot.childNodes, ...this.childNodes] : this.childNodes;
+  for (const n of kids) {
+    if (n.nodeType === 3) {
+      const t = (n.nodeValue || '').trim();
+      if (t && !ARROW.test(t)) textNodes.push(n);
+    } else if (n.nodeType === 1 && !SKIP.has(n.tagName) && !isControlLike(n)) walkText(n);
+  }
+  for (const n of textNodes) {
+    const range = document.createRange();
+    range.selectNodeContents(n);
+    for (const r of range.getClientRects()) {
+      if (r.width < 1 || r.height < 1) continue;
+      const c = clip(r);
+      if (c) push((c.left + c.right) / 2, (c.top + c.bottom) / 2);
+    }
+  }
+  // Also allow free points of the row (no label text, or its point is obscured).
+  const ownC = clip(own);
+  if (ownC) {
+    const step = Math.max(2, Math.min(8, (ownC.bottom - ownC.top) / 6));
+    for (let y = ownC.top + step / 2; y < ownC.bottom && pts.length < 8; y += step) {
+      const intervals = blocked.filter(r => y >= r.top && y <= r.bottom)
+        .map(r => [Math.max(r.left, ownC.left), Math.min(r.right, ownC.right)])
+        .filter(a => a[1] > a[0]).sort((a, b) => a[0] - b[0]);
+      let x = ownC.left, found = false;
+      for (const [a, b] of intervals) {
+        if (a - x >= 4) { push((x + a) / 2, y); found = true; break; }
+        if (b > x) x = b;
+      }
+      if (!found && ownC.right - x >= 4) push((x + ownC.right) / 2, y);
+    }
+  }
+  return pts.slice(0, 8);
 }"""
 
 JS_SELECT_ALL = r"""function() {
@@ -222,20 +416,7 @@ JS_ACTIVE_INFO = "function() {" + JS_INPUT_HELPERS + r"""
 }"""
 
 JS_FOCUS_SELECTOR = "function(sel) {" + JS_INPUT_HELPERS + r"""
-  function deepAll(root, s) {
-    const out = [...root.querySelectorAll(s)];
-    for (const el of root.querySelectorAll('*'))
-      if (el.shadowRoot) out.push(...deepAll(el.shadowRoot, s));
-    return out;
-  }
-  function visible(el) {
-    const r = el.getBoundingClientRect();
-    if (r.width <= 0 || r.height <= 0) return false;
-    const s = getComputedStyle(el);
-    return s.visibility !== 'hidden' && s.display !== 'none';
-  }
-  const all = deepAll(document, sel);
-  const el = all.find(visible) || all[0] || null;
+  const el = __cx.bySelector(sel);
   if (!el) return {notFound: true};
   try { el.focus(); } catch (e) {}
   const active = cxDeepActive(document);
@@ -382,32 +563,82 @@ def _fold(s):
 # --------------------------------------------------------------------------
 # locators
 # --------------------------------------------------------------------------
+def _connected(pg, bid):
+    try:
+        return bool(pg.call_on(bid, "function(){return this.isConnected}"))
+    except Exception:
+        return False
+
+
 class Locator:
-    """A re-resolvable element query. ``find()`` returns a backendNodeId or None."""
+    """A re-resolvable element query. ``find()`` returns a backendNodeId or None
+    and records how many matched and which one was chosen in ``matches``/``hit``."""
 
     def __init__(self, pg, desc, find):
         self.pg, self.desc, self._find = pg, desc, find
+        self.matches = 0
+        self.hit = None
+        self.refound = False
+        self._pinned = None
+
+    def pin(self, bid):
+        """The element has been acted on: stay with it while it is attached. Its own text
+        or name may follow the new value, and must not make it look like another one."""
+        self._pinned = bid
 
     def find(self):
-        return self._find()
+        if self._pinned is not None:
+            if _connected(self.pg, self._pinned):
+                return self._pinned
+            res = self._find()            # replaced by a re-render; the counts stay
+            return res[0] if isinstance(res, tuple) else res
+        self.matches = 0
+        self.hit = None
+        res = self._find()
+        if isinstance(res, tuple):
+            bid, self.matches, self.hit = res
+            return bid
+        return res
 
 
 def by_selector(pg, sel):
     import json as _j
     def find():
-        return pg.backend_of(pg.eval(f"__cx.bySelector({_j.dumps(sel)})", by_value=False))
+        remote = pg.eval(f"__cx.bySelector({_j.dumps(sel)})", by_value=False)
+        info = pg.eval("__cx.lastMatch") or {}
+        bid = pg.backend_of(remote)
+        return bid, int(info.get("matched") or 0), info.get("hit")
     return Locator(pg, f"selector {sel!r}", find)
 
 
-def by_text(pg, text):
+def by_text(pg, text, exact=False):
     import json as _j
     def find():
-        return pg.backend_of(pg.eval(f"__cx.byText({_j.dumps(text)})", by_value=False))
+        remote = pg.eval(f"__cx.byText({_j.dumps(text)}, {'true' if exact else 'false'})",
+                         by_value=False)
+        info = pg.eval("__cx.lastMatch") or {}
+        bid = pg.backend_of(remote)
+        return bid, int(info.get("matched") or 0), info.get("hit")
     return Locator(pg, f"text {text!r}", find)
 
 
-def role_matches(pg, role, name=None, exact=False):
-    """Non-ignored AX nodes with this role (and name), in document order: [(backend_id, name)]."""
+def _ws(s):
+    return " ".join((s or "").split())
+
+
+def _rank(text, query, exact=False):
+    if exact:
+        return 0 if _ws(text) == _ws(query) else None
+    if _ws(text) == _ws(query):
+        return 0
+    if _fold(text) == _fold(query):
+        return 1
+    if _fold(query) in _fold(text):
+        return 2
+    return None
+
+
+def _role_nodes(pg, role):
     pg.enable("DOM")
     pg.enable("Accessibility")
     root = pg.c.call("DOM.getDocument", {"depth": 0})["root"]["backendNodeId"]
@@ -418,14 +649,22 @@ def role_matches(pg, role, name=None, exact=False):
         if n.get("ignored") or not n.get("backendDOMNodeId"):
             continue
         nm = ((n.get("name") or {}).get("value")) or ""
+        props = {p["name"]: _ax_val(p.get("value")) for p in n.get("properties", [])}
+        out.append((n["backendDOMNodeId"], nm, props))
+    return out
+
+
+def role_matches(pg, role, name=None, exact=False):
+    """Non-ignored AX nodes with this role (and name), in document order: [(backend_id, name)]."""
+    out = []
+    for bid, nm, props in _role_nodes(pg, role):
         if name is not None:
             if exact:
-                if " ".join(nm.split()) != " ".join(name.split()):
+                if _ws(nm) != _ws(name):
                     continue
             elif _fold(name) not in _fold(nm):
                 continue
-        props = {p["name"]: _ax_val(p.get("value")) for p in n.get("properties", [])}
-        out.append((n["backendDOMNodeId"], nm, props))
+        out.append((bid, nm, props))
     return out
 
 
@@ -436,25 +675,50 @@ def _has_box(pg, bid):
         return False
 
 
+def _is_visible(pg, bid):
+    try:
+        return bool(pg.call_on(bid, JS_VISIBLE))
+    except Exception:
+        return False
+
+
 def by_role(pg, role, name=None, exact=False, nth=None):
     def find():
-        hits = role_matches(pg, role, name, exact)
+        ranked = []
+        for bid, nm, props in _role_nodes(pg, role):
+            r = 0 if name is None else _rank(nm, name, exact)
+            if r is not None:
+                ranked.append((r, bid, nm, props))
+        if not ranked:
+            return None, 0, None
+        best = min(x[0] for x in ranked)
+        hits = [x for x in ranked if x[0] == best]
+        n = len(hits)
         if nth is not None:
-            return hits[nth][0] if nth < len(hits) else None
-        for bid, _, _ in hits:
-            if _has_box(pg, bid):
-                return bid
-        return hits[0][0] if hits else None
+            if nth >= n:
+                return None, n, None
+            bid, nm = hits[nth][1], hits[nth][2]
+            return bid, n, {"role": role, "name": _ws(nm)}
+        chosen = None
+        for _, bid, nm, _ in hits:
+            if _is_visible(pg, bid):
+                chosen = (bid, nm)
+                break
+        if chosen is None:
+            chosen = (hits[0][1], hits[0][2])
+        return chosen[0], n, {"role": role, "name": _ws(chosen[1])}
     return Locator(pg, f"role={role} name={name!r}", find)
 
 
-def by_backend(pg, bid, desc):
+def by_backend(pg, bid, desc, hit=None):
     def find():
         try:
             st = pg.call_on(bid, "function(){return this.isConnected}")
         except Exception:
-            return None
-        return bid if st else None
+            return None, 0, None
+        if not st:
+            return None, 0, None
+        return bid, 1, hit
     return Locator(pg, desc, find)
 
 
@@ -514,23 +778,30 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
                         pg.c.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": bid})
                     except Exception:
                         pass
-                    aim = _own_row(pg, bid)   # an expanded treeitem: its row, not its children
-                    pt = _quad(pg, aim)
-                    if pt is None:
+                    pts = _row_points(pg, bid)
+                    if not pts:
                         why = "not visible"
                         last = None
-                    elif last is None or abs(pt[0] - last[0]) >= 1 or abs(pt[1] - last[1]) >= 1:
-                        last = pt          # moved since the last poll: not stable yet
-                        why = "not stable (moving)"
-                    elif not hit_test:
-                        return bid, pt, st
                     else:
-                        hit = pg.call_on(aim, JS_HIT, pt[0], pt[1])
-                        if hit.get("ok"):
-                            return bid, pt, st
-                        # it stood still; keep `last` so the next poll re-tests the hit
-                        # instead of reporting a phantom "moving"
-                        why = f"obscured by <{hit.get('cover') or 'nothing'}>"
+                        pt0 = pts[0]
+                        if last is None or abs(pt0[0] - last[0]) >= 1 or abs(pt0[1] - last[1]) >= 1:
+                            last = pt0     # moved since the last poll: not stable yet
+                            why = "not stable (moving)"
+                        elif not hit_test:
+                            return bid, pt0, st
+                        else:
+                            chosen, cover = None, None
+                            for pt in pts:
+                                hit = pg.call_on(bid, JS_HIT, pt[0], pt[1])
+                                if hit.get("ok"):
+                                    chosen = pt
+                                    break
+                                cover = hit.get("cover") or "nothing"
+                            if chosen is not None:
+                                return bid, chosen, st
+                            # it stood still; keep `last` so the next poll re-tests the hit
+                            # instead of reporting a phantom "moving"
+                            why = f"obscured by <{cover or 'nothing'}>"
         except JSError:
             raise
         except DomError:
@@ -543,26 +814,19 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
         time.sleep(0.05 if why.startswith("not stable") else POLL)
 
 
-JS_OWN_ROW = r"""function() {
-  // A container widget (an expanded treeitem/menuitem) holds its children's list inside
-  // it, so its centre can sit on a child. Aim at its own row: the first child element
-  // that is not the nested group/menu.
-  const nested = [...this.children].some(c => ['group', 'menu', 'tree'].includes(c.getAttribute('role')));
-  if (!nested) return this;
-  return [...this.children].find(c => !['group', 'menu', 'tree'].includes(c.getAttribute('role'))
-                                      && c.getBoundingClientRect().height > 0) || this;
-}"""
-
-
-def _own_row(pg, bid):
+def _row_points(pg, bid):
+    """Candidate click points, best first: a treeitem/menuitem's own row label (not a
+    descendant item, checkbox or arrow), else the element's visible centre."""
     try:
-        oid = pg._object(bid)
-        r = pg.c.call("Runtime.callFunctionOn", {"functionDeclaration": JS_OWN_ROW, "objectId": oid,
-                                                 "objectGroup": WORLD})
-        row = pg.backend_of(r.get("result", {}))
-        return row or bid
+        pts = pg.call_on(bid, JS_ROW_POINTS)
     except Exception:
-        return bid
+        pts = None
+    if pts:
+        out = [(float(p[0]), float(p[1])) for p in pts if isinstance(p, list) and len(p) == 2]
+        if out:
+            return out
+    pt = _quad(pg, bid)
+    return [pt] if pt else []
 
 
 def _mouse(pg, typ, x, y, **kw):
@@ -578,6 +842,31 @@ def click(pg, loc, timeout_ms):
 
 def hover(pg, loc, timeout_ms):
     _, (x, y), _ = _actionable(pg, loc, time.time() + timeout_ms / 1000, enabled=False)
+    _mouse(pg, "mouseMoved", x, y)
+
+
+def _check_point(pg, x, y):
+    vw, vh = _viewport(pg)
+    if not vw or not vh:
+        raise DomError("could not read the viewport size", "bad-args")
+    if not (0 <= x < vw and 0 <= y < vh):
+        raise DomError(f"point {x:g},{y:g} is outside the viewport ({vw:g}x{vh:g} CSS px)",
+                       "bad-args")
+
+
+def hit_at(pg, x, y):
+    return pg.eval(f"__cx.hitAt({x!r}, {y!r})")
+
+
+def click_at(pg, x, y):
+    _check_point(pg, x, y)
+    _mouse(pg, "mouseMoved", x, y)
+    _mouse(pg, "mousePressed", x, y, button="left", buttons=1, clickCount=1)
+    _mouse(pg, "mouseReleased", x, y, button="left", buttons=0, clickCount=1)
+
+
+def hover_at(pg, x, y):
+    _check_point(pg, x, y)
     _mouse(pg, "mouseMoved", x, y)
 
 
@@ -636,7 +925,10 @@ def _compare_values(expected, actual, info):
 def _focus_note(pg, loc):
     """Where the focus went, for the message of a mismatch. Not an error by itself: a
     one-time-code field moves on by design once it has its digit."""
-    bid = loc.find()
+    try:
+        bid = loc.find()
+    except NotFound:
+        bid = None
     fs = _focus_state(pg, bid) if bid is not None else None
     return f" ({fs.get('active') or 'another element'} has the focus now)" if fs and not fs.get("took") else ""
 
@@ -648,7 +940,10 @@ def _read_back(pg, loc, expected):
     deadline = time.time() + VERIFY_POLL
     last = None
     while True:
-        bid = loc.find()
+        try:
+            bid = loc.find()
+        except NotFound:
+            bid = None
         info = None
         if bid is not None:
             try:
@@ -691,6 +986,7 @@ def fill(pg, loc, value, timeout_ms):
     fs = _focus_state(pg, bid)
     if not fs or not fs.get("took"):
         raise _focus_failed(loc, fs, value)
+    loc.pin(bid)
     if tag == "select":
         chosen = pg.call_on(bid, JS_SELECT_OPTION, value)
         if chosen is None:
@@ -996,6 +1292,7 @@ NOT_TARGETS = {"RootWebArea", "WebArea", "Iframe", "IframePresentational", "row"
                "dialog", "main", "navigation"}
 STATE_KEYS = ("expanded", "checked", "selected", "disabled", "pressed", "level", "required")
 CLICKABLE = "generic-clickable"
+TEXT_LIMIT = 1000
 
 
 def _ax_val(v):
@@ -1111,6 +1408,24 @@ def _dom_snapshot(pg):
     return docs
 
 
+def _css_escape(ident):
+    out = []
+    for i, ch in enumerate(ident):
+        code = ord(ch)
+        if code == 0:
+            out.append("\ufffd")
+        elif (code <= 0x1f or code == 0x7f or (i == 0 and ch.isdigit())
+              or (i == 1 and ch.isdigit() and ident[0] == "-")):
+            out.append(f"\\{code:x} ")
+        elif i == 0 and ch == "-" and len(ident) == 1:
+            out.append("\\-")
+        elif code >= 0x80 or ch in "-_" or ch.isalnum():
+            out.append(ch)
+        else:
+            out.append("\\" + ch)
+    return "".join(out)
+
+
 def _css_path(doc, i):
     parts = []
     while i is not None and i >= 0:
@@ -1119,13 +1434,89 @@ def _css_path(doc, i):
             break
         a = doc["attrs"][i]
         if a.get("id"):
-            parts.insert(0, "#" + a["id"])
+            parts.insert(0, "#" + _css_escape(a["id"]))
             return " > ".join(parts)
         p = doc["parent"][i]
         sibs = [j for j in doc["children"].get(p, []) if doc["name"][j] == doc["name"][i]]
         parts.insert(0, nm + (f":nth-of-type({sibs.index(i) + 1})" if len(sibs) > 1 else ""))
         i = p
     return ("body > " + " > ".join(parts)) if parts else "body"
+
+
+def _selector_map(pg):
+    """backendNodeId → a unique CSS selector, crossing open shadow roots with ` >>> `.
+    Built from DOM.getDocument(pierce=True), whose shadow roots keep their real parent;
+    duplicate ids are never used as anchors."""
+    try:
+        pg.enable("DOM")
+        root = pg.c.call("DOM.getDocument", {"depth": -1, "pierce": True}, timeout=60)["root"]
+    except Exception:
+        return {}
+    out = {}
+
+    def attrs_of(node):
+        a = node.get("attributes") or []
+        return {a[i]: a[i + 1] for i in range(0, len(a) - 1, 2)}
+
+    def elem_children(node):
+        return [c for c in node.get("children", []) if c.get("nodeType") == 1]
+
+    def id_counts(container):
+        counts = {}
+
+        def gather(n):
+            for c in n.get("children", []):
+                if c.get("nodeType") != 1:
+                    continue
+                v = attrs_of(c).get("id")
+                if v:
+                    counts[v] = counts.get(v, 0) + 1
+                gather(c)
+        gather(container)
+        return counts
+
+    def walk_root(container, prefix, is_doc=False):
+        ids = id_counts(container)
+
+        def walk_all(sibs, parent_chain):
+            total, seen = {}, {}
+            for n in sibs:
+                tag = (n.get("nodeName") or "").lower()
+                total[tag] = total.get(tag, 0) + 1
+            for n in sibs:
+                tag = (n.get("nodeName") or "").lower()
+                seen[tag] = seen.get(tag, 0) + 1
+                walk_elem(n, tag, f":nth-of-type({seen[tag]})" if total[tag] > 1 else "", parent_chain)
+
+        def walk_elem(node, tag, nth, parent_chain):
+            a = attrs_of(node)
+            idv = a.get("id")
+            if idv and ids.get(idv) == 1:
+                chain = ["#" + _css_escape(idv)]
+            else:
+                chain = parent_chain + [tag + nth]
+            local = " > ".join(chain)
+            full = f"{prefix} >>> {local}" if prefix else local
+            if node.get("backendNodeId"):
+                out[node["backendNodeId"]] = full
+            walk_all(elem_children(node), chain)
+            for sr in node.get("shadowRoots", []):
+                walk_root(sr, full)
+
+        if is_doc:
+            html = next((c for c in container.get("children", [])
+                         if c.get("nodeType") == 1 and (c.get("nodeName") or "").lower() == "html"), None)
+            body = None
+            if html:
+                body = next((c for c in html.get("children", [])
+                             if c.get("nodeType") == 1 and (c.get("nodeName") or "").lower() == "body"), None)
+            if body is not None:
+                walk_elem(body, "body", "", [])
+                return
+        walk_all(elem_children(container), [])
+
+    walk_root(root, "", True)
+    return out
 
 
 CANVAS_MIN_AREA = 100_000               # CSS px²; a sparkline or an icon is not worth a warning
@@ -1167,6 +1558,7 @@ def snapshot(pg, max_n=200):
     (among equal role+name in the AX tree). For `unreadable` see _unreadable."""
     docs = _dom_snapshot(pg)
     ax = _ax_nodes(pg, _must_cover(docs))
+    sel_map = _selector_map(pg)
     by_backend = {}
     nth_count = {}
     for n in ax:
@@ -1232,12 +1624,15 @@ def snapshot(pg, max_n=200):
             bid = doc["backend"][i]
             info = by_backend.get(bid)
             b = doc["box"][i]
+            tag = click_text = None
             if src == "ax":
                 role, name, nth = info["role"], info["name"], info["nth"]
                 props, value = info["props"], info["value"]
             else:
                 role, props, value, nth = CLICKABLE, {}, None, None
-                name = (info or {}).get("name") or _node_text(doc, i)
+                tag = doc["name"][i].lower()
+                click_text = _node_text(doc, i, limit=TEXT_LIMIT)
+                name = (info or {}).get("name") or click_text
             states = {}
             for k in STATE_KEYS:
                 v = props.get(k)
@@ -1250,14 +1645,28 @@ def snapshot(pg, max_n=200):
                          and b[0] + b[2] > sx and b[0] < sx + vw)
             in_main = _under(doc, i, lambda j: doc["name"][j] == "MAIN" or doc["attrs"][j].get("role") == "main")
             entry = {"role": role, "name": (name or "")[:70], "value": value, "states": states,
-                     "backendNodeId": bid, "selector": _css_path(doc, i), "inViewport": in_vp,
-                     "nth": nth, "_main": in_main}
+                     "backendNodeId": bid,
+                     "selector": sel_map.get(bid) or _css_path(doc, i),
+                     "inViewport": in_vp, "nth": nth, "_main": in_main}
+            if tag is not None:
+                entry["tag"] = tag
+            if click_text is not None:
+                entry["text"] = click_text
             if name and len(name) > 70:
                 entry["nameFull"] = name          # the ref fallback matches the whole name
             if not main_doc:
                 entry["frame"] = True             # inside an iframe: not actionable by ref
             picked.append(((doc["i"], i), entry))
     picked.sort(key=lambda x: x[0])
+    counts = {}
+    for _, e in picked:
+        key = ((CLICKABLE, e.get("tag"), e.get("text")) if e["role"] == CLICKABLE
+               else (e["role"], e.get("nameFull") or e["name"]))
+        counts[key] = counts.get(key, 0) + 1
+    for _, e in picked:
+        key = ((CLICKABLE, e.get("tag"), e.get("text")) if e["role"] == CLICKABLE
+               else (e["role"], e.get("nameFull") or e["name"]))
+        e["unique"] = counts[key] == 1
     els = [e for _, e in picked]
     total = len(els)
     if max_n and total > max_n:
@@ -1291,24 +1700,112 @@ def _node_text(doc, i, limit=70):
     return " ".join(" ".join(out).split())[:limit]
 
 
+def _ref_expected_name(entry):
+    return _ws(entry.get("nameFull") or entry.get("name") or "")
+
+
+def _current_ref_identity(pg, bid, role):
+    """The node's live role/name (or tag/text for generic-clickable) as a dict, or None
+    when the node is gone."""
+    try:
+        if role == CLICKABLE:
+            cur = pg.call_on(bid, JS_CLICK_ID)
+            if not cur or not cur.get("connected"):
+                return None
+            return {"tag": cur.get("tag", ""), "text": _ws(cur.get("text", ""))}
+        connected = pg.call_on(bid, "function(){return this.isConnected === true}")
+        if not connected:
+            return None
+    except Exception:
+        return None
+    try:
+        pg.enable("Accessibility")
+        nodes = pg.c.call("Accessibility.getPartialAXTree",
+                          {"backendNodeId": bid, "fetchRelatives": False}).get("nodes", [])
+    except Exception:
+        return None
+    if not nodes:
+        return None
+    n = nodes[0]
+    if n.get("ignored"):
+        return {"ignored": True, "role": "", "name": ""}
+    return {"role": _ax_val(n.get("role")) or "",
+            "name": _ws(_ax_val(n.get("name")) or "")}
+
+
+def _same_identity(entry, cur):
+    if not cur or cur.get("ignored"):
+        return False
+    if entry.get("role") == CLICKABLE:
+        tag = entry.get("tag") or ""
+        text = _ws(entry.get("text") if entry.get("text") is not None
+                   else entry.get("nameFull") or entry.get("name") or "")
+        return cur.get("tag") == tag and cur.get("text") == text
+    return (cur.get("role") == entry.get("role")
+            and cur.get("name") == _ref_expected_name(entry))
+
+
+def _clickable_matches(pg, tag, text):
+    import json as _j
+    remote = pg.eval(f"__cx.byClickable({_j.dumps(tag)}, {_j.dumps(text)})", by_value=False)
+    info = pg.eval("__cx.lastMatch") or {}
+    return info.get("matched") or 0, remote
+
+
 def ref_locator(pg, entry, label):
-    """A Locator for a saved snapshot entry: the original node when it still exists,
-    else its role+exact name (+nth). Returns (locator, refound). Raises NotFound."""
+    """A Locator for a saved snapshot entry: the original node while it is connected and
+    still has the same role and full name (tag and text for generic-clickable); otherwise
+    a unique role+exact-name match, only if the pair was unique in the snapshot too.
+    Raises NotFound with a message that says what the element is called now."""
     if entry.get("frame"):
         raise DomError(f"{label} is inside an iframe — chromectl acts on the main frame only; "
                        f"open the frame's URL in its own tab to act on it", "bad-args")
-    bid = entry.get("backendNodeId")
-    if bid:
-        loc = by_backend(pg, bid, label)
-        if loc.find():
-            return loc, False
-    role, name, nth = entry.get("role"), entry.get("nameFull") or entry.get("name"), entry.get("nth")
-    if role and role != CLICKABLE and nth is not None:
-        hits = role_matches(pg, role, name, exact=True)
-        if nth < len(hits):
-            bid2 = hits[nth][0]
-            return by_backend(pg, bid2, label + " (re-found by role+name)"), True
-    raise NotFound(f"{label} is gone — the page changed; run `snapshot` again")
+    bid0 = entry.get("backendNodeId")
+    role = entry.get("role")
+    expected_name = _ref_expected_name(entry)
+    unique = bool(entry.get("unique"))
+
+    def find():
+        loc.refound = False
+        cur = _current_ref_identity(pg, bid0, role) if bid0 else None
+        if cur and _same_identity(entry, cur):
+            hit = ({"tag": cur.get("tag", ""), "name": cur.get("text", "")}
+                   if role == CLICKABLE else {"role": role, "name": cur.get("name", expected_name)})
+            return bid0, 1, hit
+        # Stale: refind only when the snapshot's pair was unique and is still unique now.
+        if unique:
+            if role == CLICKABLE:
+                tag, text = entry.get("tag"), entry.get("text") or expected_name
+                if tag and text:
+                    try:
+                        n, remote = _clickable_matches(pg, tag, text)
+                    except Exception:
+                        n, remote = 0, None
+                    if n == 1:
+                        bid2 = pg.backend_of(remote)
+                        if bid2:
+                            loc.refound = True
+                            return bid2, 1, {"tag": tag, "name": text}
+            elif role:
+                hits = role_matches(pg, role, expected_name, exact=True)
+                if len(hits) == 1:
+                    loc.refound = True
+                    return hits[0][0], 1, {"role": role, "name": _ws(hits[0][1])}
+        if cur and cur.get("ignored"):
+            now = "its element is no longer in the accessibility tree"
+        elif cur:
+            if role == CLICKABLE:
+                now = f"the element is now {cur.get('tag') or '?'} {cur.get('text', '')[:60]!r}"
+            else:
+                now = f"the element is now {cur.get('role') or '?'} {cur.get('name', '')!r}"
+        else:
+            now = ""
+        if now:
+            raise NotFound(f"{label} is stale — {now}; run `snapshot` again")
+        raise NotFound(f"{label} is gone — the page changed; run `snapshot` again")
+
+    loc = Locator(pg, label, find)
+    return loc, False
 
 
 # --------------------------------------------------------------------------

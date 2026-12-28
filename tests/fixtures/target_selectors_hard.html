@@ -1,0 +1,27 @@
+<!doctype html>
+<title>selectors hard</title>
+<button id="1st:btn.one" data-hit="leading" type="button">Leading</button>
+<div><a id="same" href="#1" data-hit="dupa">Dup A</a></div>
+<div><a id="same" href="#2" data-hit="dupb">Dup B</a></div>
+<x-outer id="outer one" data-hit="outer"></x-outer>
+<script>
+  customElements.define('x-inner', class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({mode: 'open'}).innerHTML =
+        '<button id=":deep.9" data-hit="deep" type="button">Deep</button>'
+        + '<input id="in:field" aria-label="Shadow field">';
+    }
+  });
+  customElements.define('x-outer', class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({mode: 'open'}).innerHTML = '<x-inner id="in:one" data-hit="inner"></x-inner>';
+    }
+  });
+  window.HIT = '';
+  addEventListener('mousedown', e => {
+    const t = e.composedPath()[0];
+    window.HIT = t.dataset ? (t.dataset.hit || t.id || t.textContent) : '';
+  }, true);
+</script>

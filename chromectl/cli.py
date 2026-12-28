@@ -24,6 +24,7 @@ import base64
 import contextlib
 import io
 import json
+import math
 import os
 import queue
 import sys
@@ -1688,6 +1689,17 @@ def cmd_screenshot(a):
             return emit(a, {"ok": True, "out": os.path.abspath(out), "full": True,
                             "width": width, "height": height},
                         lambda: console.print(f"[green]saved[/green] → {esc(out)}"))
+        else:
+            # Keep a default viewport screenshot in CSS pixels at any device scale factor,
+            # so `click --at X,Y` matches its pixels.
+            info = c.call("Runtime.evaluate", {
+                "expression": "({dpr: window.devicePixelRatio || 1, sx: window.scrollX,"
+                              " sy: window.scrollY, w: window.innerWidth, h: window.innerHeight})",
+                "returnByValue": True}).get("result", {}).get("value") or {}
+            dpr = float(info.get("dpr") or 1)
+            if dpr != 1 and info.get("w") and info.get("h"):
+                params["clip"] = {"x": info.get("sx", 0), "y": info.get("sy", 0),
+                                  "width": info["w"], "height": info["h"], "scale": 1.0 / dpr}
         data = c.call("Page.captureScreenshot", params)["data"]
         if a.out:
             out = a.out
@@ -2662,9 +2674,48 @@ def _locate(pg, a, t):
     if getattr(a, "role", None):
         return dom.by_role(pg, a.role, getattr(a, "name", None), exact=getattr(a, "exact", False)), False
     if getattr(a, "text", None):
-        return dom.by_text(pg, a.text), False
+        return dom.by_text(pg, a.text, exact=getattr(a, "exact", False)), False
     raise UserError("specify a target element: --ref N | --selector CSS | --text STR | "
                     "--role ROLE [--name STR]", "bad-args")
+
+
+def _parse_at(spec):
+    parts = spec.split(",")
+    if len(parts) != 2:
+        raise UserError(f"bad --at {spec!r} — use X,Y in viewport CSS px", "bad-args")
+    try:
+        x, y = float(parts[0].strip()), float(parts[1].strip())
+    except ValueError:
+        raise UserError(f"bad --at {spec!r} — use X,Y in viewport CSS px", "bad-args") from None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        raise UserError(f"bad --at {spec!r} — use X,Y in viewport CSS px", "bad-args")
+    return x, y
+
+
+def _at_point(a):
+    """Validate `--at X,Y` and that it was not mixed with another locator."""
+    if getattr(a, "at", None) is None:
+        return None
+    for name in ("ref", "selector", "text", "role", "name"):
+        if getattr(a, name, None) is not None:
+            raise UserError(f"--at cannot be combined with --{name}", "bad-args")
+    if getattr(a, "exact", False):
+        raise UserError("--at cannot be combined with --exact", "bad-args")
+    return _parse_at(a.at)
+
+
+def _hit_text(hit):
+    if not hit:
+        return ""
+    if hit.get("role"):
+        return f"{hit['role']} {hit.get('name') or ''}".strip()
+    return f"<{hit.get('tag', '')}> {hit.get('name') or ''}".strip()
+
+
+def _print_matched(loc):
+    if getattr(loc, "matches", 0) > 1:
+        console.print(f"[yellow]{loc.matches} elements matched; acted on "
+                      f"{esc(_hit_text(loc.hit))}[/yellow]")
 
 
 def _act(verb, fn, loc):
@@ -2772,6 +2823,25 @@ def cmd_snapshot(a):
 def cmd_click(a):
     pg, t = _dom_page(a)
     try:
+        at = _at_point(a)
+        if at is not None:
+            x, y = at
+            try:
+                hit = dom.hit_at(pg, x, y)
+                dom.click_at(pg, x, y)
+            except dom.DomError as e:
+                raise UserError(str(e), e.kind) from None
+            time.sleep(0.15)
+            url = pg.url()
+
+            def render_at():
+                console.print(f"[green]clicked[/green] {x:g},{y:g} "
+                              f"{esc(_hit_text(hit))}")
+                console.print(f"[dim]url now: {esc(url)}[/dim]")
+
+            return emit(a, {"ok": True, "clicked": f"{x:g},{y:g}",
+                            "at": {"x": x, "y": y}, "matched": 1, "hit": hit, "url": url},
+                        render_at)
         loc, refound = _locate(pg, a, t)
         _act("click", lambda: dom.click(pg, loc, a.timeout), loc)
         time.sleep(0.15)
@@ -2779,10 +2849,12 @@ def cmd_click(a):
 
         def render():
             console.print(f"[green]clicked[/green] {esc(loc.desc)}")
+            _print_matched(loc)
             console.print(f"[dim]url now: {esc(url)}[/dim]")
 
-        out = {"ok": True, "clicked": loc.desc, "url": url}
-        if refound:
+        out = {"ok": True, "clicked": loc.desc, "matched": loc.matches, "hit": loc.hit,
+               "url": url}
+        if refound or getattr(loc, "refound", False):
             out["refound"] = True
         return emit(a, out, render)
     finally:
@@ -2799,14 +2871,18 @@ def cmd_fill(a):
             _act("press Enter", lambda: dom.press_enter(pg, loc, a.timeout), loc)
         url = pg.url()
         out = {"ok": True, "filled": loc.desc, "value": value, "enter": bool(a.enter),
-               "url": url, "verified": bool(info.get("verified"))}
+               "matched": loc.matches, "hit": loc.hit, "url": url,
+               "verified": bool(info.get("verified"))}
         if "actual" in info:
             out["actual"] = info["actual"]
+        if refound or loc.refound:
+            out["refound"] = True
 
         def render():
             shown = f"<{len(value)} characters>" if info.get("password") else repr(value)
             console.print(f"[green]filled[/green] {esc(loc.desc)} = {esc(shown)}"
                           + (" + Enter" if a.enter else ""))
+            _print_matched(loc)
             if info.get("verified") is False:
                 console.print("[yellow]note:[/yellow] could not read the value back; "
                               "the effect is unverified")
@@ -2841,11 +2917,35 @@ def cmd_expand(a):
 def cmd_hover(a):
     pg, t = _dom_page(a)
     try:
+        at = _at_point(a)
+        if at is not None:
+            x, y = at
+            try:
+                hit = dom.hit_at(pg, x, y)
+                dom.hover_at(pg, x, y)
+            except dom.DomError as e:
+                raise UserError(str(e), e.kind) from None
+            url = pg.url()
+
+            def render_at():
+                console.print(f"[green]hovered[/green] {x:g},{y:g} {esc(_hit_text(hit))}")
+
+            return emit(a, {"ok": True, "hovered": f"{x:g},{y:g}",
+                            "at": {"x": x, "y": y}, "matched": 1, "hit": hit, "url": url},
+                        render_at)
         loc, refound = _locate(pg, a, t)
         _act("hover", lambda: dom.hover(pg, loc, a.timeout), loc)
         url = pg.url()
-        return emit(a, {"ok": True, "hovered": loc.desc, "url": url},
-                    lambda: console.print(f"[green]hovered[/green] {esc(loc.desc)}"))
+
+        def render():
+            console.print(f"[green]hovered[/green] {esc(loc.desc)}")
+            _print_matched(loc)
+
+        out = {"ok": True, "hovered": loc.desc, "matched": loc.matches, "hit": loc.hit,
+               "url": url}
+        if refound or getattr(loc, "refound", False):
+            out["refound"] = True
+        return emit(a, out, render)
     finally:
         _dom_close(pg)
 
@@ -2885,12 +2985,12 @@ def _parse_step(parser, line, run, current):
     where = _command_index(tokens)
     missing = None
     try:
-        sa = parser.parse_args(tokens)
+        sa = parser.parse_args(_normalize_at(tokens))
     except UsageError as e:
         # maybe only a required target is missing — retry with a placeholder in its place
         missing = UserError(f"could not parse {line!r}: {e}", "bad-args")
         try:
-            sa = parser.parse_args(tokens[:where + 1] + [""] + tokens[where + 1:])
+            sa = parser.parse_args(_normalize_at(tokens[:where + 1] + [""] + tokens[where + 1:]))
             if sa.target != "":
                 raise e
         except (UsageError, AttributeError):
@@ -5263,13 +5363,16 @@ def build_parser():
     sp = sub.add_parser("pdf", parents=[jsonopt], help="print a tab to PDF")
     target_arg(sp); sp.add_argument("--out"); sp.set_defaults(fn=cmd_pdf)
 
-    def loc_args(sp):
+    def loc_args(sp, at=False):
         sp.add_argument("--ref", type=int, help="index from the last `snapshot`")
-        sp.add_argument("--selector", help="CSS selector")
+        sp.add_argument("--selector", help="CSS selector (`>>>` crosses an open shadow root)")
         sp.add_argument("--text", help="visible-text locator")
         sp.add_argument("--role", help="ARIA role (with optional --name)")
         sp.add_argument("--name", help="accessible name (with --role; case-insensitive substring)")
-        sp.add_argument("--exact", action="store_true", help="--name must match exactly")
+        sp.add_argument("--exact", action="store_true", help="--name/--text must match exactly")
+        if at:
+            sp.add_argument("--at", metavar="X,Y",
+                            help="viewport CSS px point to click/hover instead of a locator")
         sp.add_argument("--timeout", type=float, default=10000, help="ms (default 10000)")
 
     sp = sub.add_parser("read", parents=[jsonopt], help="extract main content as clean Markdown")
@@ -5338,7 +5441,7 @@ def build_parser():
     sp.set_defaults(fn=cmd_expand)
 
     sp = sub.add_parser("click", parents=[jsonopt], help="click an element (auto-waits until actionable)")
-    target_arg(sp); loc_args(sp); sp.set_defaults(fn=cmd_click)
+    target_arg(sp); loc_args(sp, at=True); sp.set_defaults(fn=cmd_click)
 
     sp = sub.add_parser("fill", parents=[jsonopt], help="fill an input, textarea, contenteditable or select")
     target_arg(sp, required=True); sp.add_argument("value", nargs="+"); loc_args(sp)
@@ -5346,7 +5449,7 @@ def build_parser():
     sp.set_defaults(fn=cmd_fill)
 
     sp = sub.add_parser("hover", parents=[jsonopt], help="hover an element")
-    target_arg(sp); loc_args(sp); sp.set_defaults(fn=cmd_hover)
+    target_arg(sp); loc_args(sp, at=True); sp.set_defaults(fn=cmd_hover)
 
     sp = sub.add_parser("emulate", parents=[jsonopt], help="device/geo/network/color-scheme/UA emulation")
     target_arg(sp)
@@ -5651,10 +5754,25 @@ class Parser(argparse.ArgumentParser):
         raise UsageError(message, self.format_usage())
 
 
+def _normalize_at(tokens):
+    """argparse takes `-1,10` for an option unless it is attached with `=`."""
+    out = []
+    i = 0
+    while i < len(tokens):
+        if (tokens[i] == "--at" and i + 1 < len(tokens) and tokens[i + 1].startswith("-")
+                and not tokens[i + 1].startswith("--")):
+            out.append("--at=" + tokens[i + 1])
+            i += 2
+        else:
+            out.append(tokens[i])
+            i += 1
+    return out
+
+
 def parse_argv(argv, parser=None):
     """Parse a full command line. On a mistake: report it (as JSON if asked) and exit 2."""
     try:
-        return (parser or build_parser()).parse_args(argv)
+        return (parser or build_parser()).parse_args(_normalize_at(list(argv)))
     except UsageError as e:
         wants_json = argparse.Namespace(json="--json" in argv)
         die(wants_json, e.kind, e, hint=e.usage.strip(), code=2)

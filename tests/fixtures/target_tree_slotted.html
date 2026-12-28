@@ -1,0 +1,31 @@
+<!doctype html>
+<title>tree-slotted</title>
+<style>:host { display: block; line-height: 24px; }</style>
+<div role="tree" aria-label="T">
+  <my-item id="p" role="treeitem" aria-expanded="true" aria-label="Parent">Parent
+    <my-item id="c1" role="treeitem" aria-expanded="true" aria-label="Child One" slot="children">Child One
+      <my-item id="g1" role="treeitem" aria-label="Grandchild" slot="children">Grandchild</my-item>
+    </my-item>
+    <my-item id="c2" role="treeitem" aria-label="Child Two" slot="children">Child Two</my-item>
+  </my-item>
+</div>
+<pre id="log"></pre>
+<script>
+  window.LOG = [];
+  document.getElementById('log').textContent = '';
+  customElements.define('my-item', class extends HTMLElement {
+    constructor() {
+      super();
+      this.attachShadow({mode: 'open'}).innerHTML =
+        '<style>:host{display:block;line-height:24px} .row{display:flex}</style>'
+        + '<div class="row"><span class="arrow">▸</span><slot></slot></div>'
+        + '<div role="group" style="padding-left:20px"><slot name="children"></slot></div>';
+      this.addEventListener('click', e => {
+        e.stopPropagation();
+        LOG.push(this.id);
+        document.getElementById('log').textContent = LOG.join(',');
+      });
+    }
+  });
+  document.querySelectorAll('my-item').forEach(el => el.classList.add('ready'));
+</script>

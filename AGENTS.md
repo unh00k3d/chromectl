@@ -399,9 +399,9 @@ Release downloads are verified against the SHA256SUMS.
 | `lighthouse (lh)` | `<url> --json --categories CATEGORIES --preset {desktop,mobile} --out OUT` | run a Lighthouse audit (needs `npm i -g lighthouse`) |
 | `snapshot (snap)` | `[target] --json --out OUT --no-save --max MAX` | list interactive elements; saves refs |
 | `expand` | `[target] --json --path "A > B > C" --timeout TIMEOUT` | open a tree/menu by names, level by level: --path "A > B > C" |
-| `click` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --timeout TIMEOUT` | click an element (auto-waits until actionable) |
+| `click` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --at X,Y --timeout TIMEOUT` | click an element (auto-waits until actionable) |
 | `fill` | `<target> value... --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --timeout TIMEOUT --enter` | fill an input, textarea, contenteditable or select |
-| `hover` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --timeout TIMEOUT` | hover an element |
+| `hover` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --at X,Y --timeout TIMEOUT` | hover an element |
 | `emulate` | `[target] --json --width WIDTH --height HEIGHT --scale SCALE --mobile --geo LAT,LON --throttle {offline,slow-3g,fast-3g,4g,none} --color {light,dark} --ua UA --shot PATH --hold --clear` | device/geo/network/color-scheme/UA emulation |
 | `resize` | `[target] <width> <height> --json --scale SCALE --mobile --shot PATH --hold` | set viewport size (device metrics) |
 | `press` | `<target> keys... --json --selector SELECTOR` | press key(s): Enter, Tab, ArrowDown, a, … |
