@@ -133,7 +133,7 @@ widgets and delegated handlers rather than native tags. The reliable loop:
   (Monaco) is replaced as a whole.
 - **`type`** needs an editable element with the focus, or `--selector`; otherwise it fails with
   `bad-args` and names what has the focus. `focused` says where the text went.
-- **`press`** takes combinations: `press TAB Mod+A Backspace`, `Shift+Tab`, `Ctrl+Shift+P`. `Mod` is
+- **`press`** takes combinations: `press example Mod+A Backspace`, `Shift+Tab`, `Ctrl+Shift+P`. `Mod` is
   Cmd on macOS and Ctrl elsewhere.
 
 ## Dialogs, new tabs and navigation

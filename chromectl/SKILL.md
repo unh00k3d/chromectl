@@ -88,7 +88,7 @@ events — no manual sleeps.
 Make waiting explicit rather than sleeping: `wait --selector X`, `--text X`,
 `--url X`, `--gone`, or `--network-idle`. Every `--timeout` accepts `5s` or `800ms`.
 
-Key combinations: `press TAB Mod+A Backspace` (`Mod` is Cmd on macOS, Ctrl elsewhere).
+Key combinations: `press example Mod+A Backspace` (`Mod` is Cmd on macOS, Ctrl elsewhere).
 
 ## SPAs and custom widgets
 
