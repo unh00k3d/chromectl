@@ -355,7 +355,6 @@ def test_d1_intercept_blocks_every_concurrent_request(jcli, chrome, tab, traffic
     assert report["counts"] == {"block": 20}, report["counts"]
 
 
-@gap("D2", 3)
 def test_d2_capture_keeps_a_request_that_redirects(jcli, chrome, tab, traffic, tmp_path):
     tid = tab(f"{traffic.base}/burst")
     har = tmp_path / "c.har"
@@ -367,7 +366,6 @@ def test_d2_capture_keeps_a_request_that_redirects(jcli, chrome, tab, traffic, t
     assert ("POST", 303) in [(e["request"]["method"], e["response"]["status"]) for e in entries]
 
 
-@gap("D3", 3)
 @pytest.mark.parametrize("name", ["worker.html", "cross-origin-frame.html"])
 def test_d3_network_idle_settles_on_a_static_page(jcli, tab, repros, name):
     tid = tab(f"{repros}/press-keys.html")
@@ -375,7 +373,6 @@ def test_d3_network_idle_settles_on_a_static_page(jcli, tab, repros, name):
     assert got["networkIdle"] is True, got
 
 
-@gap("D4", 3)
 def test_d4_wait_network_idle_sees_a_request_already_in_flight(jcli, tab, traffic):
     tid = tab(f"{traffic.base}/burst")
     assert jcli("click", tid, "--selector", "#sl")[1] == 0

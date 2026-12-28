@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>afterload</title>
+<h1>after load</h1>
+<script>
+  document.addEventListener('DOMContentLoaded', () => {
+    fetch('/slow').then(r => r.text()).then(() => { document.title = 'slowdone'; });
+    document.title = 'fetching';
+  });
+</script>

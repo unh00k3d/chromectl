@@ -14,6 +14,8 @@ import time
 
 import websocket
 
+from . import netlog
+
 
 class CDPError(RuntimeError):
     pass
@@ -26,12 +28,13 @@ class CDPTimeout(TimeoutError):
     that one means "nothing is there" while this one means "the page is stuck"."""
 
 
-def events(c, deadline=None, poll=0.2):
+def events(c, deadline=None, poll=0.2, sessions=False):
     """Yield messages for `c`, buffered events first, then the live queue.
 
     Messages carrying a `sessionId` belong to an attached child session and are ignored
-    here. With `deadline` (a time.time() value) it stops at the deadline and yields None
-    on an idle tick; buffered messages are drained even if the deadline has passed.
+    here unless `sessions=True` (network capture wants every session). With `deadline`
+    (a time.time() value) it stops at the deadline and yields None on an idle tick;
+    buffered messages are drained even if the deadline has passed.
     """
     while True:
         if c.buf:
@@ -49,7 +52,7 @@ def events(c, deadline=None, poll=0.2):
                 continue
         if isinstance(m, dict) and "__error__" in m:
             raise ConnectionError(m["__error__"])
-        if isinstance(m, dict) and m.get("sessionId"):
+        if isinstance(m, dict) and m.get("sessionId") and not sessions:
             continue
         yield m
 
@@ -91,6 +94,13 @@ class CDP:
         self._page_enabled = False
         self._page_ready = threading.Event()
         self._discover_armed = False
+        self.children = {}            # sessionId -> {type, targetId, url, parentSession}
+        self.tracker = netlog.RequestTracker()
+        self._net_enabled = False
+        self._autoattach = False
+        self._autoattach_ready = False
+        self._child_cb = None
+        self._last_attach = 0.0
         threading.Thread(target=self._reader, daemon=True).start()
 
     # ------------------------------------------------------------------ plumbing --
@@ -229,6 +239,113 @@ class CDP:
             return True
         return self._page_ready.wait(self.PAGE_READY_WAIT if timeout is None else timeout)
 
+    # ------------------------------------------------------------- child sessions --
+    def attach_children(self, on_attach=None):
+        """Attach cross-origin frames and workers (and their children) as CDP sessions.
+
+        Children start paused (`waitForDebuggerOnStart`), so the reader enables Network
+        and Page and resumes them with `send()` only. Idempotent; a pooled connection
+        keeps its children across steps.
+        """
+        with self._cond:
+            if on_attach is not None:
+                self._child_cb = on_attach
+            if self._autoattach:
+                return
+            self._autoattach = True
+
+        def armed(_m):
+            with self._cond:
+                self._autoattach_ready = True
+                self._cond.notify_all()
+
+        self.notify("Target.setAutoAttach",
+                    {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
+                    on_reply=armed)
+
+    def wait_children(self, timeout=1.0, quiet=0.12):
+        """Wait (bounded) until setAutoAttach answered and its first attachments settled."""
+        end = time.time() + timeout
+        with self._cond:
+            while not self._autoattach_ready:
+                remain = end - time.time()
+                if remain <= 0:
+                    break
+                self._cond.wait(remain)
+            while True:
+                now = time.time()
+                remain = end - now
+                if remain <= 0:
+                    break
+                wait = self._last_attach + quiet - now
+                if wait <= 0:
+                    break
+                self._cond.wait(min(remain, wait))
+            return len(self.children)
+
+    def start_network(self, wait=False):
+        """Enable Network for the connection tracker and request log, over all sessions.
+
+        With `wait=False` (acting commands) it is sent, not awaited: tracking must not
+        slow an ordinary click. With `wait=True` (capture, networkidle) it is confirmed
+        before the caller navigates.
+        """
+        first = not self._net_enabled
+        self._net_enabled = True
+        self.attach_children()
+        if first:
+            if wait:
+                self.call("Network.enable")
+            else:
+                self.send("Network.enable")
+            for sid in list(self.children):
+                self.send("Network.enable", session_id=sid)
+
+    def _on_child_attached(self, p, parent_sid):
+        sid = p.get("sessionId")
+        if not sid:
+            return
+        ti = p.get("targetInfo") or {}
+        info = {"type": ti.get("type", ""), "targetId": ti.get("targetId", ""),
+                "url": ti.get("url", ""), "parentSession": parent_sid}
+        with self._cond:
+            self.children[sid] = info
+            self._last_attach = time.time()
+            self._cond.notify_all()
+        if not self._alive:
+            return
+        try:
+            self.send("Target.setAutoAttach",
+                      {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True},
+                      session_id=sid)
+            if self._net_enabled:
+                self.send("Network.enable", session_id=sid)
+            if info["type"] in ("iframe", "page", "webview"):
+                self.send("Page.enable", session_id=sid)
+            self.send("Runtime.runIfWaitingForDebugger", session_id=sid)
+        except Exception:
+            pass
+        cb = self._child_cb
+        if cb is not None:
+            try:
+                cb(info)
+            except Exception:
+                pass
+
+    def _drop_child(self, sid):
+        self.children.pop(sid, None)
+        for s, info in list(self.children.items()):
+            if info.get("parentSession") == sid:
+                self._drop_child(s)
+
+    def _on_child_detached(self, p):
+        sid = p.get("sessionId")
+        if not sid:
+            return
+        with self._cond:
+            self._drop_child(sid)
+            self._cond.notify_all()
+
     def begin_command(self):
         """Start a command: a click's `navigated` describes this command only."""
         with self._cond:
@@ -280,13 +397,26 @@ class CDP:
     # ----------------------------------------------------------- event observers --
     def _observe(self, m):
         method = m.get("method")
-        if not method or m.get("sessionId"):
+        if not method:
+            return
+        sid = m.get("sessionId")
+        if method.startswith("Network."):
+            self.tracker.feed(m)
+        if method == "Target.attachedToTarget":
+            self._on_child_attached(m.get("params") or {}, sid)
+            return
+        if method == "Target.detachedFromTarget":
+            self._on_child_detached(m.get("params") or {})
             return
         if method == "Page.javascriptDialogOpening":
-            self._on_dialog_opening(m.get("params") or {})
-        elif method == "Page.javascriptDialogClosed":
+            self._on_dialog_opening(m.get("params") or {}, sid)
+            return
+        if method == "Page.javascriptDialogClosed":
             self._on_dialog_closed(m.get("params") or {})
-        elif method == "Target.targetCreated":
+            return
+        if sid:
+            return
+        if method == "Target.targetCreated":
             ti = (m.get("params") or {}).get("targetInfo") or {}
             if self.target_id and ti.get("openerId") == self.target_id:
                 url = ""
@@ -313,9 +443,9 @@ class CDP:
                 self._nav = True
                 self._cond.notify_all()
 
-    def _on_dialog_opening(self, p):
+    def _on_dialog_opening(self, p, session_id=None):
         rec = {"type": p.get("type"), "message": p.get("message", ""),
-               "answered": False, "timer": None}
+               "answered": False, "timer": None, "session": session_id}
         with self._cond:
             self._pending = rec
             explicit = self._dialog_policy is not None
@@ -333,6 +463,7 @@ class CDP:
     def _answer_dialog(self, rec):
         send = None
         timer = None
+        session = rec.get("session")
         with self._cond:
             timer = rec.get("timer")
             if self._pending is rec and not rec.get("answered"):
@@ -346,7 +477,7 @@ class CDP:
             timer.cancel()
         if send is not None:
             try:
-                self.notify("Page.handleJavaScriptDialog", send)
+                self.notify("Page.handleJavaScriptDialog", send, session_id=session)
             except Exception:
                 pass
 

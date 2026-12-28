@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>blob worker</title>
+<h1>blob worker</h1>
+<script>
+  const w = new Worker(URL.createObjectURL(new Blob(['self.onmessage = () => postMessage(1)'])));
+  w.onmessage = () => { document.title = 'blobdone'; };
+  w.postMessage(1);
+  fetch('data:application/json,{"a":1}').then(r => r.json()).then(() => {});
+</script>

@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>worker</title>
+<h1>worker page</h1>
+<script>
+  const w = new Worker('/net_worker.js');
+  w.postMessage('go');
+  w.onmessage = e => { document.title = 'worker:' + e.data; };
+</script>

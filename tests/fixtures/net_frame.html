@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>frame host</title>
+<h1>host</h1>
+<iframe id="f" width="300" height="200"></iframe>
+<script>
+  document.getElementById('f').src = location.href
+    .replace('127.0.0.1', 'localhost')
+    .replace('net_frame.html', 'net_frame_child.html');
+</script>
