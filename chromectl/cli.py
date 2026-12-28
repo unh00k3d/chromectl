@@ -2121,17 +2121,62 @@ def cmd_fillform(a):
 
 # ---- Tier 3: performance (Core Web Vitals + trace) and Lighthouse ----
 VITALS_JS = r"""(() => {
-  window.__v = {cls:0, lcp:0, fcp:0, ttfb:0, inp:0};
-  const obs = (type, cb) => { try { new PerformanceObserver(l => { for (const e of l.getEntries()) cb(e); })
-      .observe({type, buffered:true}); } catch (e) {} };
-  obs('largest-contentful-paint', e => { window.__v.lcp = e.renderTime || e.startTime; });
-  obs('layout-shift', e => { if (!e.hadRecentInput) window.__v.cls += e.value; });
-  obs('paint', e => { if (e.name === 'first-contentful-paint') window.__v.fcp = e.startTime; });
-  try { new PerformanceObserver(l => { for (const e of l.getEntries())
-      if (e.duration > window.__v.inp) window.__v.inp = e.duration; })
-      .observe({type:'event', buffered:true, durationThreshold:16}); } catch (e) {}
-  window.__vitals = () => { const n = performance.getEntriesByType('navigation')[0];
-    if (n) window.__v.ttfb = n.responseStart; return window.__v; };
+  const v = {lcp: null, cls: null, fcp: null, ttfb: null, inp: null};
+  const obs = [];
+  const watch = (type, fn, extra) => {
+    try {
+      if (PerformanceObserver.supportedEntryTypes &&
+          !PerformanceObserver.supportedEntryTypes.includes(type)) return false;
+    } catch (e) {}
+    try {
+      const o = new PerformanceObserver(list => {
+        for (const e of list.getEntries()) { try { fn(e); } catch (err) {} }
+      });
+      o.observe(Object.assign({type: type, buffered: true}, extra || {}));
+      obs.push(o);
+      return true;
+    } catch (e) { return false; }
+  };
+  watch('largest-contentful-paint', e => {
+    v.lcp = e.renderTime || e.startTime;
+  });
+  let clsSessions = [];
+  let clsMax = 0;
+  const clsOk = watch('layout-shift', e => {
+    if (e.hadRecentInput) return;
+    const t = e.startTime, last = clsSessions[clsSessions.length - 1];
+    if (last && t - last.last < 1000 && t - last.start < 5000) {
+      last.value += e.value; last.last = t;
+    } else {
+      clsSessions.push({start: t, last: t, value: e.value});
+    }
+    const cur = clsSessions[clsSessions.length - 1];
+    if (cur.value > clsMax) clsMax = cur.value;
+    v.cls = clsMax;
+  });
+  if (clsOk) v.cls = 0;
+  watch('paint', e => {
+    if (e.name === 'first-contentful-paint') v.fcp = e.startTime;
+  });
+  watch('event', e => {
+    if (v.inp === null || e.duration > v.inp) v.inp = e.duration;
+  }, {durationThreshold: 16});
+  window.__v = v;
+  window.__vobs = obs;
+  window.__vitals = () => {
+    let ttfb = null;
+    try {
+      const n = performance.getEntriesByType('navigation')[0];
+      if (n && typeof n.responseStart === 'number' && n.responseStart > 0) ttfb = n.responseStart;
+    } catch (e) {}
+    return {lcp: v.lcp, cls: v.cls, fcp: v.fcp, ttfb: ttfb, inp: v.inp,
+            href: location.href, ready: document.readyState};
+  };
+})()"""
+
+_VITALS_CLEANUP_JS = r"""(() => {
+  try { if (window.__vobs) window.__vobs.forEach(o => o.disconnect()); } catch (e) {}
+  try { delete window.__v; delete window.__vitals; delete window.__vobs; } catch (e) {}
 })()"""
 
 # The stealth bundle: patches the runtime JS fingerprints that only an automated /
@@ -2268,6 +2313,8 @@ def _scratch_target(a, hint):
 
 
 def _rate(metric, val):
+    if val is None:
+        return "dim", "not-measured"
     good, needs, _ = VITAL_THRESH[metric]
     if val <= good:
         return "green", "good"
@@ -2284,34 +2331,64 @@ def cmd_perf(a):
         c = CDP(_target_ws(t))
     trace_events = []
     do_trace = bool(a.out)
+    after_fact = bool(a.attach and not a.reload)
+    script_id = None
+    loaded = False
+    note = None
     try:
         c.call("Page.enable")
-        # register the vitals collector so it runs before the page's own scripts
-        c.call("Page.addScriptToEvaluateOnNewDocument", {"source": VITALS_JS})
         if do_trace:
             c.call("Tracing.start", {"transferMode": "ReportEvents",
                                      "traceConfig": {"recordMode": "recordUntilFull"}})
-        url = a.attach and t.get("url") or a.url
-        if not a.attach:
-            c.call("Page.navigate", {"url": a.url})
-        elif a.reload:
-            c.call("Page.reload")
+        if after_fact:
+            # The collector was not there for the load: run it now against Chrome's
+            # buffered observers, gather what it still has, then clean up below.
+            c.call("Runtime.evaluate", {"expression": VITALS_JS, "returnByValue": True})
+            url = t.get("url")
+            time.sleep(max(a.wait, 0.05))
+        else:
+            # register the vitals collector so it runs before the page's own scripts
+            added = c.call("Page.addScriptToEvaluateOnNewDocument", {"source": VITALS_JS})
+            script_id = added.get("identifier")
+            url = a.attach and t.get("url") or a.url
+            if not a.attach:
+                nav = c.call("Page.navigate", {"url": a.url})
+                if nav.get("errorText"):
+                    raise UserError(f"page did not load: {nav['errorText']}",
+                                    "navigation-failed")
+            elif a.reload:
+                c.call("Page.reload")
 
-        loaded = any(m.get("method") == "Page.loadEventFired" for m in c.buf)
-        c.buf.clear()
-        deadline = time.time() + 20
-        with console.status("[cyan]measuring…[/cyan]"):
-            while not loaded and time.time() < deadline:
-                try:
-                    if c.q.get(timeout=0.3).get("method") == "Page.loadEventFired":
-                        loaded = True
-                except queue.Empty:
-                    pass
-            time.sleep(a.wait)   # let LCP/CLS settle
+            loaded = any(m.get("method") == "Page.loadEventFired" for m in c.buf)
+            c.buf.clear()
+            deadline = time.time() + 20
+            with console.status("[cyan]measuring…[/cyan]"):
+                while not loaded and time.time() < deadline:
+                    try:
+                        if c.q.get(timeout=0.3).get("method") == "Page.loadEventFired":
+                            loaded = True
+                    except queue.Empty:
+                        pass
+                time.sleep(a.wait)   # let LCP/CLS settle
 
         v = c.call("Runtime.evaluate",
                    {"expression": "window.__vitals ? window.__vitals() : null",
                     "returnByValue": True})["result"].get("value") or {}
+        href = v.pop("href", "")
+        ready = v.pop("ready", None)
+        if after_fact:
+            loaded = ready == "complete"
+        if isinstance(href, str) and href.startswith("chrome-error://"):
+            attempted = href
+            try:
+                hist = c.call("Page.getNavigationHistory")
+                entries = hist.get("entries", [])
+                idx = hist.get("currentIndex", -1)
+                if 0 <= idx < len(entries):
+                    attempted = entries[idx].get("url") or href
+            except Exception:
+                pass
+            raise UserError(f"page did not load: {attempted}", "navigation-failed")
 
         if do_trace:
             mid = c.send("Tracing.end")
@@ -2332,12 +2409,30 @@ def cmd_perf(a):
                 elif m.get("id") == mid:
                     pass
     finally:
+        if script_id:
+            try:
+                c.call("Page.removeScriptToEvaluateOnNewDocument",
+                       {"identifier": script_id}, timeout=2)
+            except Exception:
+                pass
+        if a.attach:
+            try:
+                c.call("Runtime.evaluate", {"expression": _VITALS_CLEANUP_JS}, timeout=2)
+            except Exception:
+                pass
         if not a.attach:
             close_target(a.host, a.port, t["id"])
         c.close()
 
-    values = [("LCP", v.get("lcp", 0)), ("CLS", v.get("cls", 0)), ("INP", v.get("inp", 0)),
-              ("FCP", v.get("fcp", 0)), ("TTFB", v.get("ttfb", 0))]
+    values = [("LCP", v.get("lcp")), ("CLS", v.get("cls")), ("INP", v.get("inp")),
+              ("FCP", v.get("fcp")), ("TTFB", v.get("ttfb"))]
+    if values[-1][1] is not None and values[-1][1] <= 0:
+        values[-1] = ("TTFB", None)
+    if after_fact:
+        missing = [m for m, val in values if val is None]
+        note = "attached without reload: read Chrome's buffered performance entries"
+        if missing:
+            note += f"; not measured after the fact: {', '.join(missing)}"
     if do_trace:
         with open(a.out, "w") as f:
             json.dump({"traceEvents": trace_events}, f)
@@ -2347,19 +2442,23 @@ def cmd_perf(a):
         tbl = Table(header_style="bold cyan")
         tbl.add_column("metric"); tbl.add_column("value", justify="right"); tbl.add_column("rating")
         for metric, val in values:
-            color, label = _rate(metric, val)
             unit = VITAL_THRESH[metric][2]
-            shown = f"{val:.3f}" if metric == "CLS" else f"{val:.0f}{unit}"
-            note = "  [dim](needs interaction)[/dim]" if metric == "INP" and val == 0 else ""
-            tbl.add_row(metric, shown, f"[{color}]{label}[/{color}]{note}")
+            if val is None:
+                tbl.add_row(metric, "not measured", "[dim]not-measured[/dim]")
+            else:
+                color, label = _rate(metric, val)
+                shown = f"{val:.3f}" if metric == "CLS" else f"{val:.0f}{unit}"
+                tbl.add_row(metric, shown, f"[{color}]{label}[/{color}]")
         console.print(tbl)
+        if note:
+            console.print(f"[dim]{esc(note)}[/dim]")
         if do_trace:
             console.print(f"[green]trace[/green] ({len(trace_events):,} events) → {esc(a.out)}  "
                           f"[dim](DevTools ▸ Performance ▸ Load profile)[/dim]")
 
-    return emit(a, {"ok": True, "url": url,
-                    "metrics": {m: {"value": val, "unit": VITAL_THRESH[m][2], "rating": _rate(m, val)[1]}
-                                for m, val in values},
+    return emit(a, {"ok": True, "url": url, "loaded": loaded, "note": note,
+                    "metrics": {m: {"value": val, "unit": VITAL_THRESH[m][2],
+                                    "rating": _rate(m, val)[1]} for m, val in values},
                     "trace": os.path.abspath(a.out) if do_trace else None}, render)
 
 
@@ -3485,6 +3584,35 @@ def _parse_curl(text):
     return {"method": method or "GET", "url": url, "headers": headers, "body": body}
 
 
+def _add_header(headers, name, value):
+    """Add to a header dict, keeping repeated names as a list instead of dropping one."""
+    for existing in headers:
+        if existing.lower() == name.lower():
+            cur = headers[existing]
+            if isinstance(cur, list):
+                cur.append(value)
+            else:
+                headers[existing] = [cur, value]
+            return
+    headers[name] = value
+
+
+def _header_get(headers, name):
+    for k, v in (headers or {}).items():
+        if k.lower() == name.lower():
+            return ", ".join(v) if isinstance(v, list) else v
+    return None
+
+
+def _charset_of(headers):
+    import re
+    ct = _header_get(headers, "content-type")
+    if not ct:
+        return None
+    m = re.search(r'charset\s*=\s*"?([^";\s]+)"?', str(ct), re.I)
+    return m.group(1) if m else None
+
+
 def _parse_har_entry(text, index):
     try:
         har = json.loads(text)
@@ -3504,10 +3632,18 @@ def _parse_har_entry(text, index):
     baseline = None
     resp = e.get("response")
     if resp:
-        rh = {h["name"]: h["value"] for h in resp.get("headers", [])
-              if not h["name"].startswith(":")}
-        baseline = {"status": resp.get("status", 0), "headers": rh,
-                    "body": (resp.get("content") or {}).get("text", "")}
+        rh = {}
+        for h in resp.get("headers", []):
+            if not h["name"].startswith(":"):
+                _add_header(rh, h["name"], h["value"])
+        content = resp.get("content") or {}
+        btext = content.get("text", "")
+        if content.get("encoding") == "base64" and btext:
+            try:
+                btext = base64.b64decode(btext)
+            except Exception:
+                pass                     # not actually base64: compare what is stored
+        baseline = {"status": resp.get("status", 0), "headers": rh, "body": btext}
     return {"method": req.get("method", "GET"), "url": req.get("url", ""),
             "headers": headers, "body": body, "_baseline": baseline}
 
@@ -3569,19 +3705,21 @@ def _apply_mutations(req, a, session_file=None):
     for rm in a.remove_header or []:
         for k in [k for k in r["headers"] if k.lower() == rm.lower()]:
             del r["headers"][k]
+    set_names = set()
     for hv in a.set_header or []:
         if ":" not in hv:
             raise UserError(f"--set-header wants 'Name: value', got {hv!r}", "bad-args")
         k, v = hv.split(":", 1)
+        set_names.add(k.strip().lower())
         for existing in [x for x in r["headers"] if x.lower() == k.strip().lower()]:
             del r["headers"][existing]
         r["headers"][k.strip()] = v.strip()
+    r["_user_headers"] = set_names
     if a.body is not None or a.body_file:
         # The old length and framing describe the old body: the server would cut the new one
         # short, or wait for the rest. _send_raw adds the right length. A length the user
         # asked for stays, because a wrong one can be the point of the test.
-        asked = {hv.split(":", 1)[0].strip().lower() for hv in a.set_header or []}
-        for stale in {"content-length", "transfer-encoding"} - asked:
+        for stale in {"content-length", "transfer-encoding"} - set_names:
             for k in [k for k in r["headers"] if k.lower() == stale]:
                 del r["headers"][k]
     if session_file:
@@ -3593,36 +3731,153 @@ def _apply_mutations(req, a, session_file=None):
     return r
 
 
+def _filter_accept_encoding(value):
+    """Keep only the codings the raw engine can decode, so the server cannot pick br/zstd."""
+    keep = []
+    for part in str(value).split(","):
+        tok = part.strip()
+        if not tok:
+            continue
+        if tok.split(";", 1)[0].strip().lower() in ("gzip", "deflate", "identity"):
+            keep.append(tok)
+    return ", ".join(keep) if keep else "identity"
+
+
+def _decode_layer(data, coding):
+    """Decode one Content-Encoding layer. Returns (body | None, complete, note)."""
+    import zlib
+    if coding in ("gzip", "x-gzip"):
+        d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+        try:
+            out = d.decompress(data)
+            out += d.flush()
+        except zlib.error as e:
+            return None, False, f"content-encoding {coding} could not be decoded: {e}"
+        if not d.eof:
+            if out:
+                return (out, False,
+                        f"content-encoding {coding} was truncated; kept what decoded")
+            return None, False, f"content-encoding {coding} was truncated and decoded to nothing"
+        return out, True, None
+    if coding == "deflate":
+        for wbits in (zlib.MAX_WBITS, -zlib.MAX_WBITS):
+            d = zlib.decompressobj(wbits)
+            try:
+                out = d.decompress(data)
+                out += d.flush()
+            except zlib.error:
+                continue
+            if d.eof:
+                return out, True, None
+            if out:
+                return (out, False,
+                        "content-encoding deflate was truncated; kept what decoded")
+        return None, False, "content-encoding deflate could not be decoded"
+    return None, False, f"content-encoding {coding} cannot be decoded"
+
+
+def _decode_body(body, headers):
+    """Decode Content-Encoding. Returns (body, note, encoded_bytes, kept_encoding)."""
+    enc = _header_get(headers, "content-encoding")
+    if not enc:
+        return body, None, None, None
+    codings = [c.strip().lower() for c in str(enc).split(",") if c.strip()]
+    codings = [c for c in codings if c != "identity"]
+    if not codings:
+        return body, None, None, None
+    unsupported = [c for c in codings if c not in ("gzip", "x-gzip", "deflate")]
+    if unsupported:
+        label = str(enc).strip().lower()
+        names = ", ".join(unsupported)
+        return (body, f"content-encoding {names} cannot be decoded; kept the encoded bytes",
+                None, label)
+    cur = body
+    notes = []
+    for coding in reversed(codings):
+        res, complete, note = _decode_layer(cur, coding)
+        if res is None:
+            return (body, f"{note}; kept the encoded bytes",
+                    None, str(enc).strip().lower())
+        cur = res
+        if note:
+            notes.append(note)
+        if not complete:
+            break
+    return cur, ("; ".join(notes) if notes else None), len(body), None
+
+
+def _headers_from_resp(resp):
+    out = {}
+    for k, v in resp.getheaders():
+        _add_header(out, k, v)
+    return out
+
+
 def _send_raw(req, timeout=30):
     """Out-of-band send with full header control (true Burp-Repeater semantics):
     no forbidden-header stripping, no redirect following (you see the 3xx)."""
     import http.client
+    import socket
     import ssl
     u = urlsplit(req["url"])
     host, port = u.hostname, u.port or (443 if u.scheme == "https" else 80)
     path = (u.path or "/") + (("?" + u.query) if u.query else "")
-    if u.scheme == "https":
-        conn = http.client.HTTPSConnection(host, port, timeout=timeout,
-                                           context=ssl._create_unverified_context())
-    else:
-        conn = http.client.HTTPConnection(host, port, timeout=timeout)
     body = req.get("body")
     if isinstance(body, str):
         body = body.encode()
     headers = dict(req["headers"])
+    asked = {h.lower() for h in req.get("_user_headers", ())}
+    adjustments = []
+    if "accept-encoding" not in asked:
+        for k in list(headers):
+            if k.lower() == "accept-encoding":
+                old = headers[k]
+                new = _filter_accept_encoding(old)
+                if new != old:
+                    headers[k] = new
+                    adjustments.append({"name": k, "from": old, "to": new})
+                break
     have = {k.lower() for k in headers}
-    conn.putrequest(req["method"], path, skip_host=True, skip_accept_encoding=True)
-    for k, v in headers.items():
-        conn.putheader(k, v)
-    if "host" not in have:
-        conn.putheader("Host", u.netloc)
-    if body is not None and "content-length" not in have:
-        conn.putheader("Content-Length", str(len(body)))
-    conn.endheaders(body)
-    resp = conn.getresponse()
-    data = resp.read()
-    out = {"status": resp.status, "headers": dict(resp.getheaders()), "body": data}
-    conn.close()
+    conn = None
+    try:
+        if u.scheme == "https":
+            conn = http.client.HTTPSConnection(host, port, timeout=timeout,
+                                               context=ssl._create_unverified_context())
+        else:
+            conn = http.client.HTTPConnection(host, port, timeout=timeout)
+        conn.putrequest(req["method"], path, skip_host=True, skip_accept_encoding=True)
+        for k, v in headers.items():
+            conn.putheader(k, v)
+        if "host" not in have:
+            conn.putheader("Host", u.netloc)
+        if body is not None and "content-length" not in have:
+            conn.putheader("Content-Length", str(len(body)))
+        conn.endheaders(body)
+        resp = conn.getresponse()
+        data = resp.read()
+        status = resp.status
+        out_headers = _headers_from_resp(resp)
+    except (socket.timeout, TimeoutError):
+        raise UserError(f"replay timed out after {timeout}s", "timeout") from None
+    except ConnectionRefusedError:
+        raise UserError(f"connection refused: {host}:{port}", "connection") from None
+    except OSError as e:
+        raise UserError(f"connection failed: {e}", "connection") from None
+    except http.client.HTTPException as e:
+        raise UserError(f"connection failed: {e}", "connection") from None
+    finally:
+        if conn is not None:
+            conn.close()
+    note = encoded_bytes = kept_encoding = None
+    if req["method"].upper() == "HEAD" or status in (204, 304):
+        body_out = b""
+    else:
+        body_out, note, encoded_bytes, kept_encoding = _decode_body(data, out_headers)
+    out = {"status": status, "headers": out_headers, "body": body_out,
+           "_note": note, "_adjusted_headers": adjustments,
+           "_kept_encoding": kept_encoding}
+    if encoded_bytes is not None:
+        out["_encoded_bytes"] = encoded_bytes
     return out
 
 
@@ -3661,8 +3916,60 @@ def _send_fetch(a, req):
     return res
 
 
-def _as_text(body):
-    return body.decode("utf-8", "replace") if isinstance(body, (bytes, bytearray)) else (body or "")
+def _as_text(body, headers=None):
+    if not isinstance(body, (bytes, bytearray)):
+        return body or ""
+    enc = _charset_of(headers) or "utf-8"
+    try:
+        return bytes(body).decode(enc, "replace")
+    except (LookupError, UnicodeError):
+        return bytes(body).decode("utf-8", "replace")
+
+
+def _is_binary(body, headers=None):
+    if not isinstance(body, (bytes, bytearray)) or not body:
+        return False
+    body = bytes(body)
+    ct = str(_header_get(headers, "content-type") or "").lower()
+    mime = ct.split(";", 1)[0].strip()
+    if (mime.startswith(("image/", "audio/", "video/", "font/"))
+            or mime in {"application/octet-stream", "application/pdf", "application/zip",
+                        "application/gzip", "application/x-gzip", "application/wasm"}):
+        return True
+    enc = _charset_of(headers)
+    wide = bool(enc and enc.lower().replace("_", "-").startswith(("utf-16", "utf-32")))
+    if b"\x00" in body[:4096] and not wide:
+        return True
+    textual = (mime.startswith("text/") or mime in {
+        "application/json", "application/xml", "application/javascript",
+        "application/xhtml+xml", "image/svg+xml", "application/x-www-form-urlencoded"})
+    if enc:
+        try:
+            text = body.decode(enc)
+        except (LookupError, UnicodeError):
+            text = _as_text(body, headers)
+    else:
+        try:
+            text = body.decode("utf-8")
+        except UnicodeDecodeError:
+            if not textual:
+                return True
+            text = body.decode("utf-8", "replace")
+    sample = text[:4096]
+    bad = sum(1 for ch in sample if ord(ch) < 32 and ch not in "\r\n\t\f\b")
+    return bad > max(8, len(sample) * 0.1)
+
+
+def _body_bytes(body):
+    if body is None:
+        return b""
+    if isinstance(body, str):
+        return body.encode()
+    return bytes(body)
+
+
+_INSIGNIFICANT_DIFF_HEADERS = {"content-encoding", "content-length", "date",
+                               "transfer-encoding"}
 
 
 def _diff_responses(base, other):
@@ -3674,19 +3981,47 @@ def _diff_responses(base, other):
     removed = {lb[k]: hb[lb[k]] for k in lb if k not in lo}
     changed = {lb[k]: [hb[lb[k]], ho[lo[k]]] for k in lb
                if k in lo and hb[lb[k]] != ho[lo[k]]}
-    tb, to = _as_text(base["body"]), _as_text(other["body"])
-    unified = "".join(difflib.unified_diff(
-        tb.splitlines(keepends=True), to.splitlines(keepends=True),
-        "baseline", "replay", n=2))[:4000]
-    return {"status": [base["status"], other["status"]],
-            "status_changed": base["status"] != other["status"],
+    bb, bo = _body_bytes(base.get("body")), _body_bytes(other.get("body"))
+    identical = bb == bo
+    binary = _is_binary(bb, hb) or _is_binary(bo, ho)
+    unified = ""
+    if not identical and not binary:
+        tb, to = _as_text(bb, hb), _as_text(bo, ho)
+        unified = "".join(difflib.unified_diff(
+            tb.splitlines(keepends=True), to.splitlines(keepends=True),
+            "baseline", "replay", n=2))[:4000]
+    diff_headers = {k.lower() for k in list(added) + list(removed) + list(changed)}
+    status_changed = base["status"] != other["status"]
+    significant = (status_changed or not identical
+                   or any(n not in _INSIGNIFICANT_DIFF_HEADERS for n in diff_headers))
+    return {"significant": significant,
+            "status": [base["status"], other["status"]],
+            "status_changed": status_changed,
             "headers": {"added": added, "removed": removed, "changed": changed},
-            "body": {"baseline_bytes": len(tb), "replay_bytes": len(to),
-                     "identical": tb == to, "unified": unified}}
+            "body": {"baseline_bytes": len(bb), "replay_bytes": len(bo),
+                     "identical": identical, "binary": binary, "unified": unified}}
 
 
 def _do_send(a, req):
     return _send_fetch(a, req) if a.engine == "fetch" else _send_raw(req, a.timeout)
+
+
+def _preview_text(res):
+    body = res.get("body") or b""
+    enc = res.get("_kept_encoding")
+    if enc:
+        return f"<{len(body)} bytes, {enc}-encoded>"
+    if _is_binary(body, res.get("headers")):
+        return f"<{len(body)} bytes, binary>"
+    return _as_text(body, res.get("headers"))
+
+
+def _fmt_replay_headers(headers):
+    lines = []
+    for k, v in (headers or {}).items():
+        for value in (v if isinstance(v, list) else [v]):
+            lines.append(f"{k}: {value}")
+    return "\n".join(lines)
 
 
 def cmd_replay(a):
@@ -3713,18 +4048,24 @@ def cmd_replay(a):
         diff = _diff_responses({"status": base["status"], "headers": base["headers"],
                                 "body": base.get("body", "")}, res)
 
-    body_text = _as_text(res["body"])
+    body_text = _preview_text(res)
+    req_body = primary.get("body")
+    req_body_bytes = (len(req_body.encode()) if isinstance(req_body, str)
+                      else len(req_body or b""))
+    response = {"status": res["status"], "headers": res["headers"],
+                "bytes": len(res["body"]), "body_preview": body_text[:a.bodycap]}
+    if res.get("_encoded_bytes") is not None:
+        response["encoded_bytes"] = res["_encoded_bytes"]
     payload = {"ok": True, "engine": a.engine,
                "request": {"method": primary["method"], "url": primary["url"],
                            "headers": len(primary["headers"]),
-                           "body_bytes": len(primary.get("body") or "")},
+                           "body_bytes": req_body_bytes},
                "as": a.as_, "vs": a.vs,
-               "response": {"status": res["status"],
-                            "headers": res["headers"],
-                            "bytes": len(res["body"]),
-                            "body_preview": body_text[:a.bodycap]},
+               "response": response,
                "dropped_headers": res.get("_dropped", []),
                "note": res.get("_note"), "diff": diff}
+    if res.get("_adjusted_headers"):
+        payload["adjusted_headers"] = res["_adjusted_headers"]
     if a.out:
         with open(a.out, "wb") as f:
             f.write(res["body"] if isinstance(res["body"], bytes) else res["body"].encode())
@@ -3734,6 +4075,9 @@ def cmd_replay(a):
                            f"[dim]({a.engine})[/dim]"))
         if a.as_:
             console.print(f"  [cyan]as[/cyan] {esc(a.as_)}")
+        for adj in res.get("_adjusted_headers") or []:
+            console.print(f"  [yellow]adjusted[/yellow] {esc(adj['name'])}: "
+                          f"{esc(adj['from'])} → {esc(adj['to'])}")
         if res.get("_dropped"):
             console.print(f"  [yellow]dropped (forbidden in fetch):[/yellow] "
                           f"{esc(', '.join(res['_dropped']))}")
@@ -3757,7 +4101,7 @@ def cmd_replay(a):
             if b["unified"] and not b["identical"]:
                 console.print(Syntax(b["unified"], "diff", theme="ansi_dark"))
         else:
-            print(_fmt_headers(res["headers"]))
+            print(_fmt_replay_headers(res["headers"]))
             print("--- body ---")
             print(body_text[:a.bodycap] + (
                 f"\n… [truncated, {len(body_text)} chars]" if len(body_text) > a.bodycap else ""))

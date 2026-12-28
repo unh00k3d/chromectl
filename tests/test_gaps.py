@@ -901,7 +901,6 @@ def test_i_replay_keeps_a_content_length_the_user_asked_for(jcli, traffic, tmp_p
     assert rc == 0 and got["response"]["body_preview"] == "len=5 body=abcde", got
 
 
-@gap("I", 5)
 def test_i_perf_does_not_rate_a_missing_metric_as_good(jcli, tab, repros):
     tid = tab(f"{repros}/form-fields-alert-popup.html")
     got, rc = jcli("perf", "--attach", tid, "--wait", "0.2")
