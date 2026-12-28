@@ -1,25 +1,63 @@
 """Shared fixtures: a local HTTP server and one real headless Chrome per session.
 
 The browser-driven tests talk to a Chrome that this suite starts and stops itself,
-on a free port, with a throwaway profile — so they never touch the user's own
-instances or the `~/.chromectl` registry entries they care about.
+on a free port, with a throwaway profile. The whole suite, this process included, runs
+under a throwaway HOME and a dead default port, so not even a test that forgets to say
+which browser it means can reach the developer's own instances or `~/.chromectl`.
 """
+import atexit
 import contextlib
 import json
 import os
+import pathlib
 import shutil
+import site
 import socket
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from functools import partial
 from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 
-import pytest
 
-FIXTURES = os.path.join(os.path.dirname(os.path.abspath(__file__)), "fixtures")
-CHROME_BINARIES = ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser"]
+def _sandbox_environment():
+    """Must run before anything imports chromectl, which reads HOME at import time.
+
+    A short path on purpose: the daemon's Unix socket lives under HOME and macOS caps
+    socket paths at 104 bytes, which pytest's own tmp_path already exceeds."""
+    os.environ["PYTHONUSERBASE"] = site.getuserbase()      # dependencies may live under the real HOME
+    home = tempfile.mkdtemp(prefix="cx-", dir="/tmp" if os.path.isdir("/tmp") else None)
+    atexit.register(shutil.rmtree, home, ignore_errors=True)
+    os.environ["HOME"] = home
+    os.environ["CDP_PORT"] = "1"                           # nothing listens there; never 9222
+    os.environ["COLUMNS"] = "200"                          # rendered output must not depend on the terminal
+    for var in ("CDP_HOST", "CHROMECTL_DAEMON", "CHROMECTL_STATE"):
+        os.environ.pop(var, None)
+
+
+_sandbox_environment()
+
+import pytest  # noqa: E402
+
+from chromectl import cli as cx  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+FIXTURES = os.path.join(HERE, "fixtures")
+REPROS = os.path.join(os.path.dirname(HERE), "docs", "superpowers", "specs", "2026-12-27-gap-repros")
+
+
+def require_chrome():
+    """The Chrome this suite drives. Missing Chrome FAILS: a run that skips every browser
+    test proves nothing, and used to look green. Opt out with CHROMECTL_SKIP_BROWSER=1."""
+    if os.environ.get("CHROMECTL_SKIP_BROWSER"):
+        pytest.skip("browser tests skipped: CHROMECTL_SKIP_BROWSER is set")
+    found = cx.find_chrome()
+    if not found:
+        pytest.fail("no Chrome/Chromium found; install one, or set CHROMECTL_SKIP_BROWSER=1 "
+                    "to run only the tests that need no browser", pytrace=False)
+    return found
 
 
 def free_port():
@@ -38,14 +76,31 @@ class QuietHandler(SimpleHTTPRequestHandler):
         super().end_headers()
 
 
+@contextlib.contextmanager
+def serving(directory, handler=QuietHandler):
+    port = free_port()
+    httpd = ThreadingHTTPServer(("127.0.0.1", port), partial(handler, directory=str(directory)))
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 @pytest.fixture(scope="session")
 def server():
     """A no-cache static server over tests/fixtures. Yields its base URL."""
-    port = free_port()
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), partial(QuietHandler, directory=FIXTURES))
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    yield f"http://127.0.0.1:{port}"
-    httpd.shutdown()
+    with serving(FIXTURES) as base:
+        yield base
+
+
+@pytest.fixture
+def short_tmp():
+    """A temp dir short enough to hold a Unix socket (see _sandbox_environment)."""
+    d = tempfile.mkdtemp(prefix="cx-", dir=os.environ["HOME"])
+    yield pathlib.Path(d)
+    shutil.rmtree(d, ignore_errors=True)
 
 
 @pytest.fixture(scope="session")
@@ -63,8 +118,7 @@ def state_env(tmp_path_factory):
 @pytest.fixture(scope="session")
 def chrome(state_env):
     """Start one headless Chrome for the session; yield its port. Stop it after."""
-    if not any(shutil.which(b) for b in CHROME_BINARIES):
-        pytest.skip("no Chrome/Chromium on PATH")
+    require_chrome()
     port = free_port()
     name = f"pytest-{port}"
     proc = subprocess.run(
@@ -72,7 +126,7 @@ def chrome(state_env):
          "--port", str(port), "--ephemeral"],
         capture_output=True, text=True, timeout=120, env=state_env)
     if proc.returncode != 0:
-        pytest.skip(f"could not start Chrome: {proc.stderr[-400:]}")
+        pytest.fail(f"could not start Chrome: {proc.stderr[-400:]}", pytrace=False)
     try:
         yield port
     finally:

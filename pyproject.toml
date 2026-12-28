@@ -61,6 +61,7 @@ chromectl = ["protocol.json", "SKILL.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-# the browser-driven tests start and stop their own headless Chrome; they skip
-# cleanly when no Chrome is on PATH, so a bare `pytest` is always safe to run
+# the browser-driven tests start and stop their own headless Chrome under a throwaway
+# HOME, so a bare `pytest` is always safe to run. No Chrome is a failure, not a skip:
+# set CHROMECTL_SKIP_BROWSER=1 to run only the tests that need no browser
 addopts = "-q"

@@ -14,7 +14,7 @@ import time
 
 import pytest
 
-from .conftest import CHROME_BINARIES, free_port
+from .conftest import free_port, require_chrome
 
 
 # --- basics ---------------------------------------------------------------
@@ -386,12 +386,10 @@ def test_hook_one_shot_outside_a_run_is_flagged_ephemeral(jcli, page):
         assert got["ephemeral"] is True, "a one-shot hook can't persist past its connection"
 
 
-def test_hook_daemon_covers_a_tab_opened_after_registration(chrome, state_env, server, tmp_path):
+def test_hook_daemon_covers_a_tab_opened_after_registration(chrome, state_env, server, short_tmp):
     """The daemon-resident path re-applies via browser-level auto-attach, so a tab
     opened AFTER `hook stealth` is still patched — the thing a per-run hook can't do."""
-    if not any(shutil.which(b) for b in CHROME_BINARIES):
-        pytest.skip("no Chrome/Chromium on PATH")
-    env = dict(state_env, HOME=str(tmp_path))     # isolate the daemon's socket/state
+    env = dict(state_env, HOME=str(short_tmp))    # isolate the daemon's socket/state
 
     def cx(*args, timeout=60):
         cmd = [sys.executable, "-m", "chromectl", "--port", str(chrome)] + [str(x) for x in args]
@@ -465,9 +463,7 @@ def test_skill_install_and_refusal_to_clobber(cli, tmp_path):
 def test_app_mode_injects_only_the_debug_port(manage, tmp_path):
     """`--app` must not dictate headless or a profile: an app keeps its own session.
     Chrome stands in for the app here; what's asserted is the flags we chose."""
-    chrome_bin = next((shutil.which(b) for b in CHROME_BINARIES if shutil.which(b)), None)
-    if not chrome_bin:
-        pytest.skip("no Chrome/Chromium on PATH")
+    chrome_bin = require_chrome()
     port = free_port()
     name = f"pytest-app-{port}"
     # Chrome 136+ refuses the debug port on a default profile, so pass one explicitly —
@@ -488,10 +484,10 @@ def test_app_mode_injects_only_the_debug_port(manage, tmp_path):
 
 def test_a_binary_that_never_opens_the_port_is_a_typed_error(manage):
     """The 'you pointed me at something that isn't Electron' case."""
-    if not os.path.exists("/bin/true"):
-        pytest.skip("no /bin/true")
+    true = shutil.which("true")
+    assert true, "every POSIX system has `true`"
     port = free_port()
-    p = manage("start", "--app", "/bin/true", "--name", f"pytest-dead-{port}",
+    p = manage("start", "--app", true, "--name", f"pytest-dead-{port}",
                "--port", port, "--wait", "3", "--json")
     assert p.returncode != 0
     got = json.loads(p.stdout)
@@ -507,9 +503,7 @@ def foreign_chrome(tmp_path):
     Adopting is only honestly tested against a process chromectl knows nothing
     about — adopting one it started would exercise the relabel path instead.
     """
-    chrome_bin = next((shutil.which(b) for b in CHROME_BINARIES if shutil.which(b)), None)
-    if not chrome_bin:
-        pytest.skip("no Chrome/Chromium on PATH")
+    chrome_bin = require_chrome()
     port = free_port()
     proc = subprocess.Popen(
         [chrome_bin, "--headless=new", f"--remote-debugging-port={port}",
@@ -523,7 +517,7 @@ def foreign_chrome(tmp_path):
             except OSError:
                 time.sleep(0.25)
         else:
-            pytest.skip("hand-launched Chrome never opened its port")
+            pytest.fail("hand-launched Chrome never opened its port")
         yield port
     finally:
         proc.terminate()
@@ -566,14 +560,12 @@ def test_adopting_a_port_we_manage_keeps_its_provenance(manage):
     """Relabelling must not launder away the fact that we started it: the pid would
     be lost and `stop` would then refuse to clean up a browser that is ours, leaving
     it running with nothing left that knows how to reach it."""
-    chrome_bin = next((shutil.which(b) for b in CHROME_BINARIES if shutil.which(b)), None)
-    if not chrome_bin:
-        pytest.skip("no Chrome/Chromium on PATH")
+    chrome_bin = require_chrome()
     port = free_port()
     started = f"pytest-mine-{port}"
     p = manage("start", "--name", started, "--port", port, "--ephemeral", "--json")
     if p.returncode != 0:
-        pytest.skip(f"could not start Chrome: {p.stderr[-300:]}")
+        pytest.fail(f"could not start Chrome: {p.stdout[-300:]}")
     relabelled = f"pytest-relabel-{port}"
     try:
         got = json.loads(manage("adopt", port, "--name", relabelled, "--force", "--json").stdout)

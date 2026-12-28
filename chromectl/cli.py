@@ -548,6 +548,29 @@ CHROME_BINARIES = ["google-chrome", "google-chrome-stable", "chromium",
                    "chromium-browser", "chrome", "chrome.exe"]
 
 
+def find_chrome():
+    """Path of a Chrome/Chromium to launch, or None: PATH first, then the places the
+    macOS and Windows installers use (neither of them puts Chrome on PATH)."""
+    import platform
+    import shutil
+    for name in CHROME_BINARIES:
+        hit = shutil.which(name)
+        if hit:
+            return hit
+    places = []
+    if platform.system() == "Darwin":
+        for root in ("/Applications", os.path.expanduser("~/Applications")):
+            places += [os.path.join(root, f"{app}.app", "Contents", "MacOS", app)
+                       for app in ("Google Chrome", "Chromium")]
+    elif platform.system() == "Windows":
+        for var in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            root = os.environ.get(var)
+            if root:
+                places += [os.path.join(root, vendor, "Application", "chrome.exe")
+                           for vendor in (os.path.join("Google", "Chrome"), "Chromium")]
+    return next((p for p in places if os.path.isfile(p)), None)
+
+
 def _default_profile_dir():
     """Best-effort location of the user's real Chrome/Chromium user-data-dir."""
     import platform
@@ -816,9 +839,10 @@ def cmd_start(a):
             raise UserError("--copy-profile clones a Chrome profile; an app instance "
                             "already has its own (drop the flag, or use --profile)", "bad-args")
     else:
-        binary = a.binary or next((b for b in CHROME_BINARIES if shutil.which(b)), None)
+        binary = a.binary or find_chrome()
         if not binary:
-            raise UserError("no Chrome/Chromium found on PATH — pass --binary /path/to/chrome "
+            raise UserError("no Chrome/Chromium found on PATH or in the usual install "
+                            "locations — pass --binary /path/to/chrome "
                             "(or --app PATH for an Electron app)", "not-found")
     proxy_flags, needs_auth, proxy_info = _proxy_plan(a)   # fail on a bad proxy before anything runs
     port = _free_port(a.host) if a.auto_port else a.port

@@ -3,10 +3,13 @@ import argparse
 import json
 import os
 import platform
+import shutil
 
 import pytest
 
 from chromectl import cli
+
+from .conftest import require_chrome
 
 
 # --- the command surface --------------------------------------------------
@@ -101,6 +104,59 @@ def test_switch_helpers():
     assert cli._switch_name("--headful") == "--headful"
     assert cli._switch_value(["--port=9222", "--lang=tr"], "--lang") == "tr"
     assert cli._switch_value(["--lang=tr"], "--nope") is None
+
+
+# --- finding Chrome -------------------------------------------------------
+def test_find_chrome_prefers_path(monkeypatch):
+    monkeypatch.setattr(shutil, "which",
+                        lambda b: "/opt/bin/chromium" if b == "chromium" else None)
+    assert cli.find_chrome() == "/opt/bin/chromium"
+
+
+@pytest.mark.parametrize("system,env,location", [
+    ("Darwin", {}, "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    ("Darwin", {"HOME": "/Users/ada"},
+     "/Users/ada/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+    ("Darwin", {}, "/Applications/Chromium.app/Contents/MacOS/Chromium"),
+    ("Windows", {"PROGRAMFILES": "C:/PF"}, "C:/PF/Google/Chrome/Application/chrome.exe"),
+    ("Windows", {"LOCALAPPDATA": "C:/Local"}, "C:/Local/Google/Chrome/Application/chrome.exe"),
+])
+def test_find_chrome_looks_where_the_installer_puts_it(monkeypatch, system, env, location):
+    """Neither macOS nor Windows puts Chrome on PATH, so a clean machine has only these."""
+    monkeypatch.setattr(shutil, "which", lambda b: None)
+    monkeypatch.setattr(platform, "system", lambda: system)
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(cli.os.path, "isfile", lambda p: p.replace("\\", "/") == location)
+    assert (cli.find_chrome() or "").replace("\\", "/") == location
+
+
+def test_find_chrome_returns_none_when_there_is_none(monkeypatch):
+    monkeypatch.setattr(shutil, "which", lambda b: None)
+    monkeypatch.setattr(cli.os.path, "isfile", lambda p: False)
+    assert cli.find_chrome() is None
+
+
+# --- the suite itself -----------------------------------------------------
+def test_missing_chrome_fails_the_suite(monkeypatch):
+    """96 of 183 tests used to skip on macOS and the run was green."""
+    monkeypatch.delenv("CHROMECTL_SKIP_BROWSER", raising=False)
+    monkeypatch.setattr(cli, "find_chrome", lambda: None)
+    with pytest.raises(pytest.fail.Exception):
+        require_chrome()
+
+
+def test_missing_chrome_can_be_opted_out_of(monkeypatch):
+    monkeypatch.setenv("CHROMECTL_SKIP_BROWSER", "1")
+    with pytest.raises(pytest.skip.Exception):
+        require_chrome()
+
+
+def test_the_suite_cannot_reach_the_developers_browser():
+    assert cli.build_parser().parse_args(["list"]).port == 1
+    assert cli.STATE_FILE.startswith(os.environ["HOME"])
+    import pwd
+    assert os.environ["HOME"] != pwd.getpwuid(os.getuid()).pw_dir
 
 
 # --- origins / auth state -------------------------------------------------
@@ -359,7 +415,7 @@ def test_skill_has_no_unfilled_placeholders():
 
 
 # --- daemon (no browser needed: exercises protocol + dispatch capture) -----
-def test_daemon_lifecycle_protocol_and_routing(tmp_path, monkeypatch):
+def test_daemon_lifecycle_protocol_and_routing(short_tmp, monkeypatch):
     """Start the server in-process, then ping/status/route/shutdown over the socket.
 
     No Chrome: routing a command that can't reach a browser must come back as the
@@ -372,9 +428,9 @@ def test_daemon_lifecycle_protocol_and_routing(tmp_path, monkeypatch):
 
     from chromectl import daemon as d
 
-    monkeypatch.setattr(d, "_DIR", str(tmp_path))
-    monkeypatch.setattr(d, "SOCK", str(tmp_path / "daemon.sock"))
-    monkeypatch.setattr(d, "PIDFILE", str(tmp_path / "daemon.pid"))
+    monkeypatch.setattr(d, "_DIR", str(short_tmp))
+    monkeypatch.setattr(d, "SOCK", str(short_tmp / "daemon.sock"))
+    monkeypatch.setattr(d, "PIDFILE", str(short_tmp / "daemon.pid"))
 
     assert d.is_running() is False
     threading.Thread(target=d.serve, daemon=True).start()
@@ -438,7 +494,7 @@ def test_buffer_and_replay_last_refuse_outside_the_daemon():
     assert e2.value.kind == "bad-args"
 
 
-def test_daemon_subscribe_streams_events_concurrently(tmp_path, monkeypatch):
+def test_daemon_subscribe_streams_events_concurrently(short_tmp, monkeypatch):
     """A subscriber receives the confirmation then live events, and command
     requests still work while it streams (per-connection threads)."""
     import threading
@@ -446,9 +502,9 @@ def test_daemon_subscribe_streams_events_concurrently(tmp_path, monkeypatch):
 
     from chromectl import daemon as d
 
-    monkeypatch.setattr(d, "_DIR", str(tmp_path))
-    monkeypatch.setattr(d, "SOCK", str(tmp_path / "daemon.sock"))
-    monkeypatch.setattr(d, "PIDFILE", str(tmp_path / "daemon.pid"))
+    monkeypatch.setattr(d, "_DIR", str(short_tmp))
+    monkeypatch.setattr(d, "SOCK", str(short_tmp / "daemon.sock"))
+    monkeypatch.setattr(d, "PIDFILE", str(short_tmp / "daemon.pid"))
 
     threading.Thread(target=d.serve, daemon=True).start()
     for _ in range(60):
