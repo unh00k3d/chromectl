@@ -34,7 +34,8 @@ class NotFound(DomError):
 
 
 class NoFrame(NotFound):
-    """--frame names no (visible) frame, or not yet."""
+    """--frame names no (visible) frame, or not yet. `hidden`: there is one, but not on show."""
+    hidden = False
 
 
 class JSError(DomError):
@@ -551,8 +552,9 @@ class Page:
         self._info = {}
         self.owner_bid = None           # the iframe element, a node of the parent's session
         self.elem_id = ""
-        self._frames_cache = None       # these three: main frame only
+        self._frames_cache = None       # these four: main frame only
         self._frames_at = 0.0
+        self._silent = []               # iframe elements whose frame did not answer
         self._session_roots = {}
 
     # -- plumbing --
@@ -756,11 +758,31 @@ class Page:
             seen = {}
             frames = [f for f in frames if f.usable(seen)]
             if frame_sub and not frames:
-                raise NoFrame(f"the frame matching {frame_sub!r} is hidden")
+                e = NoFrame(f"the frame matching {frame_sub!r} is hidden")
+                e.hidden = True
+                raise e
         return frames
 
     def visible_frames(self, ttl=0.0, frame_sub=None):
         return self.frames(refresh=(ttl <= 0), ttl=ttl, visible_only=True, frame_sub=frame_sub)
+
+    def silent_frames(self, frame_sub=None):
+        """URLs of iframes on show whose frame did not answer when the frames were last
+        listed (its process is busy, or could not be attached to): what they hold is unknown."""
+        q = _fold(frame_sub or "")
+        out = []
+        for parent, o in (self.main_pg or self)._silent:
+            if not any(q in _fold(o[k] or "") for k in ("src", "name", "id", "frameId")):
+                continue
+            try:
+                st = parent.call_on(o["backend"], JS_FRAME_VISIBLE) or {}
+            except (ConnectionError, TimeoutError):
+                raise
+            except Exception:
+                continue                    # the iframe itself is gone
+            if _on_show(st) and parent.usable():
+                out.append(o["src"] or "no url")
+        return out
 
     def _matches_frame(self, sub):
         q = _fold(sub)
@@ -782,9 +804,8 @@ class Page:
         except (ConnectionError, TimeoutError):
             raise
         except Exception:
-            return False                    # the frame has just gone
-        return bool(st.get("visible") and st["width"] >= FRAME_MIN[0]
-                    and st["height"] >= FRAME_MIN[1])
+            return False                    # the iframe has just gone
+        return _on_show(st)
 
     # -- geometry: main = origin + scale * local, both in CSS px of a viewport --
     def _view(self):
@@ -835,6 +856,10 @@ class Page:
         x0, y0 = max(x, clip[0]), max(y, clip[1])
         x1, y1 = min(x + w, clip[2]), min(y + h, clip[3])
         return (x0, y0, x1, y1) if x1 - x0 >= 0.5 and y1 - y0 >= 0.5 else None
+
+
+def _on_show(st):
+    return bool(st.get("visible") and st["width"] >= FRAME_MIN[0] and st["height"] >= FRAME_MIN[1])
 
 
 def _descendants_of(frames, frame):
@@ -920,7 +945,8 @@ def _owner_elements(parent):
         attrs = node.get("attributes") or []
         amap = {attrs[i]: attrs[i + 1] for i in range(0, len(attrs) - 1, 2)}
         out.append({"idx": idx, "backend": node.get("backendNodeId"),
-                    "frameId": node.get("frameId"), "id": amap.get("id", "")})
+                    "frameId": node.get("frameId"), "id": amap.get("id", ""),
+                    "name": amap.get("name", ""), "src": amap.get("src", "")})
     return out
 
 
@@ -930,6 +956,7 @@ def _build_frames(root):
     known = {(f.frame_id, f.session_id): f for f in root._frames_cache or []}
     fid = root.ensure_frame_id()
     root._session_roots = {root.session_id: root}
+    root._silent = []
     if not root.eval(JS_HAS_FRAMES):
         return [root]
     root.c.attach_children()
@@ -954,15 +981,12 @@ def _build_frames(root):
 
     def visit(frame):
         ordered.append(frame)
-        mine = kids.get(frame.frame_id)
-        if not mine:
+        mine = kids.get(frame.frame_id, [])
+        # A frame of another process that did not answer is known by its iframe element only.
+        if not mine and frame is not root and not frame.eval(JS_HAS_FRAMES):
             return
-        try:
-            owners = {o["frameId"]: o for o in _owner_elements(frame)}
-        except (ConnectionError, TimeoutError):
-            raise
-        except Exception:
-            return                      # navigated just now: its frames went with it
+        owners = {o["frameId"]: o for o in _owner_elements(frame)}
+        root._silent += [(frame, o) for fid_, o in owners.items() if fid_ and fid_ not in descs]
         placed = [(owners[d["id"]], d) for d in mine if d["id"] in owners]
         for owner, d in sorted(placed, key=lambda x: x[0]["idx"]):
             sid = d["session"]
@@ -2324,29 +2348,38 @@ def _poll(pred, timeout_ms, what):
 
 def _wait_frames(pg, expr, gone, timeout_ms, what, frame_sub):
     """Until any visible frame says yes to `expr`; for `gone`, until all of them say no."""
-    quiet = [0]
-    lost = []
+    state = {"quiet": 0, "seen": False, "why": None}
 
     def pred():
-        frames, lost[:] = pg.visible_frames(frame_sub=frame_sub), []
+        state["why"] = None
+        try:
+            frames = pg.visible_frames(frame_sub=frame_sub)
+            state["seen"] = True
+        except NoFrame as e:
+            # Not there: a typo, or not yet, unless this wait has seen it before.
+            if not gone or not (state["seen"] or e.hidden):
+                state["why"] = str(e)
+                return False
+            frames = []
         if not gone:
             return any(r for _, _, r in _ask_frames(frames, lambda f: f.eval(expr)))
         # A frame that cannot be asked may still show it, and one that is reloading shows
         # nothing for a moment: with frames, "gone" has to hold twice.
-        quiet[0] = 0 if any([f.eval(expr) for f in frames]) else quiet[0] + 1
-        return quiet[0] >= (2 if len(frames) > 1 else 1)
-
-    def ask():
-        try:
-            return pred()
-        except NoFrame as e:
-            lost[:] = [str(e)]
-            return gone
+        silent = pg.silent_frames(frame_sub)
+        if silent:
+            state["why"] = "a frame does not answer: " + ", ".join(silent[:3])
+        if silent or any([f.eval(expr) for f in frames]):
+            state["quiet"] = 0
+            return False
+        state["quiet"] += 1
+        return state["quiet"] >= (2 if len(frames) != 1 or frame_sub else 1)
     try:
-        _poll(ask, timeout_ms, what)
+        _poll(pred, timeout_ms, what)
+    except JSError:
+        raise
     except DomError as e:
-        if lost:
-            raise DomError(f"{e}: {lost[0]}", e.kind) from None
+        if state["why"]:
+            raise DomError(f"{e}: {state['why']}", e.kind) from None
         raise
 
 

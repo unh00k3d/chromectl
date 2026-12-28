@@ -888,3 +888,38 @@ def test_i_perf_does_not_rate_a_missing_metric_as_good(jcli, tab, repros):
     assert rc == 0, got
     zeros = [k for k, m in got["metrics"].items() if k in ("LCP", "FCP", "TTFB") and not m["value"]]
     assert not [k for k in zeros if got["metrics"][k]["rating"] == "good"], got
+
+
+def test_a7_a_page_that_is_still_loading_has_its_status(jcli, tab, tmp_path):
+    """The document has arrived; an image on it never does."""
+    release = threading.Event()
+
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            if self.path == "/never.png":
+                release.wait(30)
+                return
+            body = b"<title>half</title><p>text</p><img src=/never.png>"
+            self.send_response(404 if self.path == "/missing" else 200)
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+        def log_message(self, *args):
+            pass
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    base = f"http://127.0.0.1:{srv.server_address[1]}"
+    try:
+        got, rc = jcli("open", f"{base}/half")
+        tid = got["id"]
+        try:
+            assert rc == 0 and got["loaded"] is False and got["status"] == 200, got
+            got, rc = jcli("goto", tid, f"{base}/missing", "--timeout", "2")
+            assert rc == 0 and got["loaded"] is False and got["status"] == 404, got
+        finally:
+            jcli("close", tid)
+    finally:
+        release.set()
+        srv.shutdown()

@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>drag inside a frame</title>
+<style>body { margin: 10px } div { box-sizing: border-box; width: 120px; height: 30px; border: 1px solid #888; margin: 6px }</style></head>
+<body>
+  <div id="src" draggable="true">card</div>
+  <div id="dst">target</div>
+  <div id="knob" style="touch-action: none">knob</div>
+  <p id="out">nothing</p>
+  <script>
+    const out = t => { document.getElementById('out').textContent = t; };
+    src.ondragstart = e => e.dataTransfer.setData('text/plain', 'from-frame');
+    dst.ondragover = e => e.preventDefault();
+    dst.ondrop = e => { e.preventDefault(); out('dropped:' + e.dataTransfer.getData('text/plain')); };
+    let from = null;
+    knob.onpointerdown = e => { from = e.clientX; knob.setPointerCapture(e.pointerId); };
+    knob.onpointerup = e => { out('moved:' + Math.round(e.clientX - from)); };
+  </script>
+</body>
+</html>

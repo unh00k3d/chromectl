@@ -1096,7 +1096,8 @@ def _is_passthrough(args):
 
 
 # Options and positionals that name a file or directory.
-_PATH_ARGS = ("out", "file", "files", "shot", "har", "burp", "curl", "body_file", "as_", "vs", "dir")
+_PATH_ARGS = ("out", "file", "files", "shot", "har", "burp", "curl", "body_file", "as_", "vs", "dir",
+              "from_")
 
 
 def _reads_stdin(args):

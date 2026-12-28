@@ -621,6 +621,9 @@ class _Main:
     def visible_frames(self, **_):
         return self._f
 
+    def silent_frames(self, _sub=None):
+        return []
+
 
 def test_gone_is_not_believed_while_a_frame_cannot_be_asked():
     from chromectl import dom
@@ -688,3 +691,59 @@ def test_navigated_is_about_the_page_not_a_frame(jcli, page, host):
         assert jcli("wait", tid, "--text", "Framed Help Article", "--timeout", "4s")[1] == 0
         got, rc = jcli("click", tid, "--selector", "#in")
         assert rc == 0 and got["navigated"] is True, got
+
+
+def test_gone_needs_a_frame_that_was_there(jcli, page):
+    with page("/frame_same.html") as tid:
+        got, rc = jcli("wait", tid, "--text", "Inner Frame", "--gone", "--frame", "typo", "--timeout", "1s")
+        assert rc == 1 and "typo" in got["error"]["message"], got
+        value(jcli, tid, "setTimeout(() => document.querySelector('#sf').remove(), 1500), 1")
+        got, rc = jcli("wait", tid, "--text", "Inner Frame", "--gone", "--frame", "frame_inner", "--timeout", "8s")
+        assert rc == 0, got
+
+
+def test_gone_with_a_frame_that_is_hidden(jcli, page):
+    with page("/frame_same.html") as tid:
+        value(jcli, tid, "document.querySelector('#sf').style.display = 'none', 1")
+        got, rc = jcli("wait", tid, "--text", "Inner Frame", "--gone", "--frame", "frame_inner", "--timeout", "3s")
+        assert rc == 0, got
+
+
+@pytest.mark.parametrize("busy_ms,timeout", [(12000, "5s"), (2500, "9s")])
+def test_a_busy_cross_origin_frame_is_not_gone(jcli, page, busy_ms, timeout):
+    """Its process does not answer, but the text is on the screen all the time."""
+    with page("/frame_scaled.html?host=localhost&scale=1&src=frame_busy.html") as tid:
+        assert jcli("wait", tid, "--text", "Loading the report", "--timeout", "5s")[1] == 0
+        value(jcli, tid, f"frames[0].postMessage({busy_ms}, '*'), 1")
+        got, rc = jcli("wait", tid, "--text", "Loading the report", "--gone", "--timeout", timeout)
+        assert rc == 1 and got["error"]["kind"] == "timeout", got
+
+
+def test_reading_names_a_frame_that_does_not_answer(jcli, page):
+    with page("/frame_scaled.html?host=localhost&scale=1&src=frame_busy.html") as tid:
+        value(jcli, tid, "frames[0].postMessage(15000, '*'), 1")
+        got, rc = jcli("text", tid)
+        assert rc == 0 and "Scaled host" in got["text"], got
+        assert got["frames"][0]["error"] and "frame_busy.html (does not answer)" in got["text"], got
+        got, rc = jcli("read", tid)
+        assert rc == 0 and "does not answer" in got["hint"], got
+        got, rc = jcli("snapshot", tid, "--no-save")
+        assert rc == 0 and [w["kind"] for w in got["warnings"]] == ["frame"], got
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_drag_that_starts_in_a_frame(jcli, page, host):
+    cross = host == "localhost"
+    with page(f"/frame_scaled.html?host={host}&scale=1&src=frame_drag.html") as tid:
+        def out():
+            if cross:
+                ft = iframe_target(jcli, tid, "frame_drag.html")
+                return value(jcli, ft, "document.querySelector('#out').textContent")
+            return value(jcli, tid, "document.querySelector('#f').contentDocument.querySelector('#out').textContent")
+        got, rc = jcli("drag", tid, "--selector", "#knob", "--by", "60,0")
+        assert rc == 0 and got["native"] is False and out() == "moved:60", (got, out())
+        got, rc = jcli("drag", tid, "--selector", "#src", "--to-selector", "#dst")
+        assert rc == 0 and got["native"] is True and out() == "dropped:from-frame", (got, out())
+        got, rc = jcli("drag", tid, "--selector", "#src", "--to-selector", "#mdst")
+        assert rc == 0 and got["native"] is True, got
+        assert value(jcli, tid, "document.querySelector('#mdst').textContent") == "dropped:from-frame"

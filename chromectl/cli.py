@@ -294,6 +294,8 @@ def _await_load(host, port, t, want, timeout=10):
             try:
                 r = c.call("Runtime.evaluate", {"expression": NAV_STATE_JS, "returnByValue": True})
                 href, ready, status = r["result"]["value"]
+                if not href.startswith("about:"):
+                    state["status"] = status       # known before the page has finished loading
                 if ready == "complete" and (blank or not href.startswith("about:")):
                     failed = href.startswith("chrome-error:") and not status
                     state = {"loaded": not failed, "status": status, "failed": failed}
@@ -1558,9 +1560,10 @@ def cmd_goto(a):
                 if m.get("method") == want:
                     loaded = True
                     break
-            if loaded:
-                with contextlib.suppress(Exception):     # a page already navigating away
-                    status = pg.eval(NAV_STATE_JS)[2]
+            c.deadline = time.time() + 1.0 if not loaded else deadline
+            with contextlib.suppress(Exception):         # a page already navigating away
+                status = pg.eval(NAV_STATE_JS)[2]
+            c.deadline = deadline
         out = {"ok": True, "url": a.url, "from": t.get("url", ""), "loaded": loaded,
                "status": status, "sameDocument": same_doc}
         if why:
@@ -2278,6 +2281,7 @@ def cmd_read(a):
     pg, t = _dom_page(a)
     try:
         parts = reading.read_parts(pg, getattr(a, "frame", None))
+        silent = pg.silent_frames(getattr(a, "frame", None))
         sized = [(f, p, *frame_size(f)) for f, p in parts]
     finally:
         _dom_close(pg)
@@ -2320,6 +2324,9 @@ def cmd_read(a):
             appended.append(f"## Frame: {furl}\n\n{fmd}")
         if appended:
             md = md.rstrip() + "\n\n" + "\n\n".join(appended)
+    if silent:
+        hint = " ".join(filter(None, [hint, "not included, the frame does not answer: "
+                                      + ", ".join(silent[:5])]))
     payload = {"url": url, "title": title, "markdown": md, "chars": len(md), "source": source}
     if hint:
         payload["hint"] = hint
@@ -2383,8 +2390,8 @@ def cmd_wait(a):
                 note = ("; started by an earlier command, so its end may have been missed: "
                         + ", ".join(left[:5])) if left else ""
                 raise UserError(str(e) + note, "timeout", **getattr(e, "extra", {}))
-            why = str(e).split(": ", 1)[1:] if a.frame else []
-            raise UserError(": ".join([f"timeout waiting for {what}", *why]), "timeout")
+            base = f"timeout waiting for {what}"         # what the engine adds names a frame
+            raise UserError(str(e) if str(e).startswith(base + ": ") else base, "timeout")
         url = pg.url()
     finally:
         pg.c.deadline = None

@@ -1,0 +1,10 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>busy frame</title></head>
+<body>
+  <p>Loading the report</p>
+  <script>
+    addEventListener('message', e => { const end = Date.now() + e.data; while (Date.now() < end); });
+  </script>
+</body>
+</html>

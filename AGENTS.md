@@ -128,7 +128,8 @@ widgets and delegated handlers rather than native tags. The reliable loop:
 Frames need no special handling, also when they come from another site (payment fields, embedded editors, help systems):
 
 - **Locators and waits** search the page first, then its frames in document order. `hit.frame` is the URL of the
-  frame that had the element. `wait --gone` succeeds only when no frame shows it any more.
+  frame that had the element. `wait --gone` succeeds only when no frame shows it any more; with `--frame`, that frame
+  must have been there when the wait began.
 - **`snapshot`** lists the elements of frames after those of the page, with `frame` (URL) and `frameId`; `--ref N` works on them.
 - **`--frame STR`** restricts a command to frames whose URL, name or id contains STR:
   `click example --text Pay --frame checkout`, `text example --frame help`, `scroll example --to bottom --frame terms`.
@@ -136,8 +137,10 @@ Frames need no special handling, also when they come from another site (payment 
 - **`text`** adds each frame under a line `--- frame: URL ---` (and `frames: [{url, chars}]` in JSON); `links` and `extract`
   add theirs after the page's; `read` appends larger frames, or shows the frame alone (`source: "frame"`) when the page itself is
   only a shell around it.
-- Hidden and tiny frames (tracking) are left out. `eval` runs in the page; for a frame from another site, pass its `frameId`
-  as the target: `eval FRAMEID "document.title"`.
+- Hidden and tiny frames (tracking) are left out. A frame whose process does not answer is named: by `text` (`error`),
+  `read` (`hint`), `snapshot` (`warnings`) and a failing `wait --gone`.
+- `eval`, `html`, `seo` and `a11y` look at the page only. For a frame from another site, pass its `frameId` as the target:
+  `eval FRAMEID "document.title"`.
 
 ## Scrolling, dragging and other mouse actions
 
@@ -272,7 +275,7 @@ mode and its result is captured:
   (a click in one process, the wait in the next). A page that polls never gets idle: `goto --wait networkidle` then says
   `networkIdle: false` and names the requests in `inflight`; `wait` fails with `timeout` and names them too.
   Wait for a text or selector on such a page.
-- **`open` / `goto`** report `status` (the HTTP status) and `loaded`. A 404 or a 500 is a
+- **`open` / `goto`** report `status` (the HTTP status, also while the page is still loading) and `loaded`. A 404 or a 500 is a
   page that loaded: `ok: true` with that `status`. DNS, TLS and connection failures are
   `ok: false`, kind `navigation-failed`, and `open` then leaves no tab behind.
 - **`fill-form`** reports each field. One failed field makes the whole call `ok: false` with

@@ -171,7 +171,8 @@ def _safe(fn, frame, default):
 def text_frames(pg, frame_sub=None):
     """Text of the main frame, then each visible frame under a marker; and their metadata."""
     frames = _frames(pg, frame_sub)
-    if len(frames) == 1:
+    silent = pg.silent_frames(frame_sub)
+    if len(frames) == 1 and not silent:
         return combine_text([collect_text(frames[0])]), None
     main_part = collect_text(frames[0]) or {}
     main_text = main_part.get("text") or ""
@@ -187,6 +188,9 @@ def text_frames(pg, frame_sub=None):
         infos.append({"url": url, "chars": len(t)})
         if t:
             sections.append(f"--- frame: {url} ---\n{t}")
+    for url in silent:
+        infos.append({"url": url, "chars": 0, "error": "the frame does not answer"})
+        sections.append(f"--- frame: {url} (does not answer) ---")
     return "\n".join(sections), infos
 
 
