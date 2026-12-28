@@ -199,7 +199,7 @@ them. `expand` also fails on items below the fold (V), flat `aria-level` trees, 
 Size: S = a few lines, M = one focused change, L = a design change. Items with a page in `2026-12-27-gap-repros/` are done
 when that repro passes as a test. A4, A9, B6 and E7 have no local page yet and need one, or a check on the live site.
 
-**Status, 2026-12-29:** All phases are done. Every finding except H4 (an old installed copy, not code) has at least one test,
+**Status, 2026-12-29:** All phases are done. Every finding has at least one test, except H3 (how the suite itself behaves) and H4 (an old installed copy),
 most of them named after it (`test_a1_…`); D5 is in `test_network.py`, G in `test_actions.py`, H1 in `test_unit.py`, I in
 `test_traffic.py` and `test_daemon.py`. No expected failure is left. Decisions, CDP facts and contracts of phases 2 to 5 are in `2026-12-28-gap-phase-2-5-contracts.md`.
 Checked on live sites as well: verified `fill` in Monaco 0.52; shadow DOM in UI5 and Shoelace; trees in Element Plus; drag in
