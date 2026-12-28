@@ -1,0 +1,62 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>act dblclick rightclick</title>
+<style>
+  .cell { width: 120px; height: 30px; border: 1px solid #888; display: flex; align-items: center;
+          justify-content: center; cursor: pointer; }
+  #ctxarea { width: 200px; height: 80px; background: #eee; margin: 10px 0; }
+  #plain { width: 120px; height: 30px; background: #fdd; margin: 6px 0; }
+  #menu { position: fixed; display: none; background: #fff; border: 1px solid #333; padding: 4px; z-index: 5; }
+  #menu button { display: block; }
+  #modtarget { width: 120px; height: 30px; background: #def; }
+</style></head>
+<body>
+  <div id="cell" class="cell" role="gridcell" tabindex="0">42</div>
+  <div id="evlog"></div>
+  <div id="ctxarea">Right click here</div>
+  <div id="plain">plain context</div>
+  <div id="menu" role="menu">
+    <button id="paste" role="menuitem">Paste</button>
+  </div>
+  <div id="res">idle</div>
+  <div id="ctxres">idle</div>
+  <div id="modtarget">mods</div>
+  <div id="modres"></div>
+  <a id="modlink" href="/index.html">open link</a>
+  <div id="alertcell" style="width:100px;height:24px;background:#eef">alert cell</div>
+  <div id="alertctx" style="width:100px;height:24px;background:#efe">alert ctx</div>
+  <script>
+    const $ = id => document.getElementById(id);
+    window.__events = [];
+    const evlog = $('evlog');
+    for (const kind of ['mousedown', 'mouseup', 'click', 'dblclick']) {
+      $('cell').addEventListener(kind, e => {
+        window.__events.push(kind);
+        evlog.textContent = window.__events.join(',');
+      });
+    }
+    $('cell').addEventListener('dblclick', () => {
+      $('cell').innerHTML = '<input id="cellinput" value="42">';
+      $('cellinput').focus();
+      $('cellinput').select();
+    });
+    $('ctxarea').addEventListener('contextmenu', e => {
+      e.preventDefault();
+      window.__ctxEvents = (window.__ctxEvents || []).concat('contextmenu');
+      const m = $('menu');
+      m.style.display = 'block';
+      m.style.left = e.clientX + 'px';
+      m.style.top = e.clientY + 'px';
+    });
+    $('paste').addEventListener('click', () => { $('res').textContent = 'pasted'; });
+    $('modtarget').addEventListener('click', e => {
+      $('modres').textContent = [e.shiftKey, e.metaKey, e.ctrlKey, e.altKey].join(',');
+    });
+    $('alertcell').addEventListener('dblclick', () => { alert('dbl'); });
+    $('alertctx').addEventListener('contextmenu', e => { e.preventDefault(); alert('ctx'); });
+    window.__down = false;
+    document.addEventListener('mousedown', () => { window.__down = true; });
+    document.addEventListener('mouseup', () => { window.__down = false; });
+  </script>
+</body>
+</html>

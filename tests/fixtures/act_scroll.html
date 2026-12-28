@@ -1,0 +1,85 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>act scroll</title>
+<style>
+  body { margin: 8px; }
+  #inner { height: 180px; width: 240px; overflow: auto; border: 1px solid #888; }
+  #inner .row { height: 40px; line-height: 40px; }
+  #vlist { height: 300px; width: 300px; overflow-y: auto; border: 1px solid #888; }
+  .vspacer { position: relative; width: 100%; }
+  .vrow { height: 30px; line-height: 30px; position: absolute; left: 0; }
+  #feed { height: 200px; width: 260px; overflow-y: auto; border: 1px solid #888; }
+  #feed .frow { height: 25px; line-height: 25px; }
+  #hscroll { width: 300px; height: 80px; overflow-x: auto; border: 1px solid #888; white-space: nowrap; }
+  #hinner { width: 2400px; height: 60px; line-height: 60px; }
+  #bottom { height: 2200px; position: relative; }
+  #pmark { position: absolute; bottom: 20px; }
+</style></head>
+<body>
+  <h4>inner</h4>
+  <div id="inner"></div>
+  <h4>virtual</h4>
+  <div id="vlist" role="listbox" aria-label="virtual"><div id="vspacer" class="vspacer"></div></div>
+  <h4>feed</h4>
+  <div id="feed"></div>
+  <h4>horizontal</h4>
+  <div id="hscroll"><div id="hinner"></div></div>
+  <div id="bottom"><div id="pmark">Page Bottom Marker</div></div>
+  <script>
+    const $ = id => document.getElementById(id);
+    const inner = $('inner');
+    for (let i = 0; i < 60; i++) {
+      const d = document.createElement('div');
+      d.className = 'row';
+      d.textContent = i === 50 ? 'Inner Target' : 'Inner ' + i;
+      inner.appendChild(d);
+    }
+
+    const vlist = $('vlist'), vspacer = $('vspacer'), ROW = 30, TOTAL = 10000, SHOW = 20;
+    vspacer.style.height = (ROW * TOTAL) + 'px';
+    window.__rendered = [];
+    function renderV() {
+      const start = Math.max(0, Math.floor(vlist.scrollTop / ROW) - 2);
+      const end = Math.min(TOTAL, start + SHOW);
+      vspacer.innerHTML = '';
+      window.__rendered = [];
+      for (let i = start; i < end; i++) {
+        const r = document.createElement('div');
+        r.className = 'vrow';
+        r.style.top = (i * ROW) + 'px';
+        r.textContent = 'Row ' + i;
+        vspacer.appendChild(r);
+        window.__rendered.push(i);
+      }
+    }
+    vlist.addEventListener('scroll', renderV);
+    renderV();
+
+    const feed = $('feed');
+    let fcount = 0;
+    function addFeed(n) {
+      for (let k = 0; k < n && fcount < 100; k++, fcount++) {
+        const d = document.createElement('div');
+        d.className = 'frow';
+        d.textContent = 'Feed Item ' + fcount;
+        feed.appendChild(d);
+      }
+    }
+    addFeed(20);
+    feed.addEventListener('scroll', () => {
+      if (feed.scrollTop + feed.clientHeight >= feed.scrollHeight - 10) addFeed(20);
+    });
+
+    const hinner = $('hinner');
+    for (let i = 0; i < 40; i++) {
+      const s = document.createElement('span');
+      s.textContent = 'Cell ' + i + ' ';
+      hinner.appendChild(s);
+    }
+    const hend = document.createElement('span');
+    hend.id = 'hend';
+    hend.textContent = ' H End Marker';
+    hinner.appendChild(hend);
+  </script>
+</body>
+</html>

@@ -1,0 +1,146 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>act expand structural</title>
+<style> li { padding: 3px; } </style></head>
+<body>
+  <h3>aria-owns</h3>
+  <ul role="tree" id="owns-tree" style="list-style:none;padding-left:8px">
+    <li role="treeitem" id="owns-parent" aria-expanded="false" aria-owns="owned-a owned-b"
+        tabindex="0" aria-label="Owned Parent">Owned Parent</li>
+  </ul>
+  <ul id="owned-pool" role="group" hidden style="list-style:none">
+    <li role="treeitem" id="owned-a" aria-label="Owned Child">Owned Child</li>
+    <li role="treeitem" id="owned-b" aria-label="Other Owned">Other Owned</li>
+  </ul>
+
+  <h3>arrow only</h3>
+  <ul role="tree" id="arrow-tree" style="list-style:none;padding-left:8px">
+    <li role="treeitem" id="arrow-parent" aria-expanded="false" aria-label="ArrowOnly" tabindex="0">
+      <button class="arrow" aria-label="Expand ArrowOnly">&#9656;</button><span class="label">ArrowOnly</span>
+      <ul role="group" hidden><li role="treeitem" class="leaf" aria-label="Arrow Child">Arrow Child</li></ul>
+    </li>
+  </ul>
+
+  <h3>keyboard only</h3>
+  <ul role="tree" id="key-tree" style="list-style:none;padding-left:8px">
+    <li role="treeitem" id="key-parent" aria-expanded="false" aria-label="KeyOnly" tabindex="0">
+      KeyOnly
+      <ul role="group" hidden><li role="treeitem" class="leaf" aria-label="Key Child">Key Child</li></ul>
+    </li>
+  </ul>
+
+  <h3>dead</h3>
+  <ul role="tree" id="dead-tree" style="list-style:none;padding-left:8px">
+    <li role="treeitem" id="dead-parent" aria-expanded="false" aria-label="DeadParent" tabindex="0">
+      DeadParent
+      <ul role="group" hidden><li role="treeitem" class="leaf" aria-label="Dead Child">Dead Child</li></ul>
+    </li>
+  </ul>
+
+  <h3>lazy</h3>
+  <ul role="tree" id="lazy-tree" style="list-style:none;padding-left:8px">
+    <li role="treeitem" id="lazy-parent" aria-expanded="false" aria-label="LazyParent" tabindex="0">LazyParent</li>
+  </ul>
+
+  <h3>exact</h3>
+  <ul role="tree" id="exact-tree" style="list-style:none;padding-left:8px">
+    <li role="treeitem" id="veg-long" aria-label="Vegetables" tabindex="0">Vegetables</li>
+    <li role="treeitem" id="veg-short" aria-label="Veg" tabindex="0">Veg</li>
+  </ul>
+
+  <h3>once</h3>
+  <ul role="tree" id="count-tree" style="list-style:none;padding-left:8px">
+    <li role="treeitem" id="count-parent" aria-expanded="false" aria-label="CountParent" tabindex="0">
+      CountParent
+      <ul role="group" hidden><li role="treeitem" id="count-child" aria-label="CountChild">CountChild</li></ul>
+    </li>
+  </ul>
+  <pre id="log"></pre>
+  <script>
+    const $ = id => document.getElementById(id);
+    const L = x => { $('log').textContent += x + ';'; };
+
+    // aria-owns: children are outside the item's DOM subtree
+    $('owns-parent').addEventListener('click', () => {
+      const li = $('owns-parent');
+      const open = li.getAttribute('aria-expanded') !== 'true';
+      li.setAttribute('aria-expanded', open ? 'true' : 'false');
+      $('owned-pool').hidden = !open;
+      L('owns:' + open);
+    });
+    $('owned-a').addEventListener('click', () => { document.title = 'owned child'; L('owned-a'); });
+
+    // arrow only: clicking the row does nothing, the arrow toggles
+    $('arrow-parent').addEventListener('click', e => {
+      if (e.target.closest('button.arrow')) return;
+      L('arrow-row');
+    });
+    document.querySelector('#arrow-parent button.arrow').addEventListener('click', e => {
+      e.stopPropagation();
+      const li = $('arrow-parent');
+      const open = li.getAttribute('aria-expanded') !== 'true';
+      li.setAttribute('aria-expanded', open ? 'true' : 'false');
+      li.querySelector('ul').hidden = !open;
+      L('arrow-toggle:' + open);
+    });
+    document.querySelector('#arrow-tree .leaf').addEventListener('click', () => {
+      document.title = 'arrow child'; L('arrow-leaf');
+    });
+
+    // keyboard only: ArrowRight on the focused item opens it
+    let keyOpen = false;
+    $('key-parent').addEventListener('click', e => { e.preventDefault(); L('key-row'); });
+    $('key-parent').addEventListener('keydown', e => {
+      if (e.key === 'ArrowRight' && !keyOpen) {
+        keyOpen = true;
+        e.currentTarget.setAttribute('aria-expanded', 'true');
+        e.currentTarget.querySelector('ul').hidden = false;
+        L('key-open');
+      }
+    });
+    document.querySelector('#key-tree .leaf').addEventListener('click', () => {
+      document.title = 'key child'; L('key-leaf');
+    });
+
+    // lazy: expands and creates its child after a delay
+    $('lazy-parent').addEventListener('click', () => {
+      const li = $('lazy-parent');
+      if (li.getAttribute('aria-expanded') === 'true') return;
+      L('lazy-click');
+      setTimeout(() => {
+        if (li.getAttribute('aria-expanded') === 'true') return;
+        li.setAttribute('aria-expanded', 'true');
+        const g = document.createElement('ul');
+        g.setAttribute('role', 'group');
+        const c = document.createElement('li');
+        c.setAttribute('role', 'treeitem');
+        c.setAttribute('aria-label', 'Lazy Child');
+        c.textContent = 'Lazy Child';
+        c.addEventListener('click', () => { document.title = 'lazy child'; L('lazy-leaf'); });
+        g.appendChild(c);
+        li.appendChild(g);
+        L('lazy-loaded');
+      }, 250);
+    });
+
+    // exact name beats substring
+    $('veg-long').addEventListener('click', () => { document.title = 'long'; L('veg-long'); });
+    $('veg-short').addEventListener('click', () => { document.title = 'short'; L('veg-short'); });
+
+    // last segment is clicked once on its own row
+    window.__count = 0;
+    $('count-parent').addEventListener('click', () => {
+      const li = $('count-parent');
+      const open = li.getAttribute('aria-expanded') !== 'true';
+      li.setAttribute('aria-expanded', open ? 'true' : 'false');
+      li.querySelector('ul').hidden = !open;
+      L('count-parent:' + open);
+    });
+    $('count-child').addEventListener('click', () => {
+      window.__count += 1;
+      document.title = 'count ' + window.__count;
+      L('count-child');
+    });
+  </script>
+</body>
+</html>

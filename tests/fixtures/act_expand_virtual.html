@@ -1,0 +1,39 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>act expand virtual</title>
+<style>
+  #vtree { position: relative; height: 300px; width: 240px; overflow-y: auto; border: 1px solid #888; }
+  .vspacer { position: relative; width: 100%; }
+  .vitem { position: absolute; left: 0; height: 30px; line-height: 30px; width: 230px; }
+</style></head>
+<body>
+  <div id="vtree" role="tree" aria-label="Virtual Tree"><div id="vspacer" class="vspacer"></div></div>
+  <div id="res">idle</div>
+  <script>
+    const tree = document.getElementById('vtree');
+    const spacer = document.getElementById('vspacer');
+    const ROW = 30, TOTAL = 200, SHOW = 10;
+    spacer.style.height = (ROW * TOTAL) + 'px';
+    function render() {
+      const start = Math.max(0, Math.floor(tree.scrollTop / ROW) - 1);
+      const end = Math.min(TOTAL, start + SHOW);
+      spacer.innerHTML = '';
+      for (let i = start; i < end; i++) {
+        const d = document.createElement('div');
+        d.className = 'vitem';
+        d.setAttribute('role', 'treeitem');
+        d.setAttribute('aria-level', '1');
+        d.style.top = (i * ROW) + 'px';
+        d.textContent = 'VRow ' + i;
+        d.addEventListener('click', () => {
+          document.title = 'clicked ' + i;
+          document.getElementById('res').textContent = 'clicked ' + i;
+        });
+        spacer.appendChild(d);
+      }
+    }
+    tree.addEventListener('scroll', render);
+    render();
+  </script>
+</body>
+</html>
