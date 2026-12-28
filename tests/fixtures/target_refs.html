@@ -1,0 +1,28 @@
+<!doctype html>
+<title>refs</title>
+<div id="res">idle</div>
+<button id="follow" type="button">Follow</button>
+<button id="check" type="button" role="checkbox" aria-checked="false">Agree</button>
+<div role="tree" aria-label="Refs">
+  <div id="tree" role="treeitem" aria-expanded="false" tabindex="0">Tree</div>
+</div>
+<input id="inp" aria-label="Name" value="one">
+<button id="dup1" class="dup" type="button">Same</button>
+<button id="dup2" class="dup" type="button">Same</button>
+<script>
+  const $ = id => document.getElementById(id);
+  $('follow').addEventListener('click', () => {
+    $('follow').textContent = 'Unfollow';
+    $('res').textContent = 'followed';
+  });
+  $('check').addEventListener('click', () => {
+    const v = $('check').getAttribute('aria-checked') === 'true';
+    $('check').setAttribute('aria-checked', String(!v));
+    $('res').textContent = 'checked:' + (!v);
+  });
+  $('tree').addEventListener('click', () => {
+    const v = $('tree').getAttribute('aria-expanded') === 'true';
+    $('tree').setAttribute('aria-expanded', String(!v));
+    $('res').textContent = 'tree:' + (!v);
+  });
+</script>

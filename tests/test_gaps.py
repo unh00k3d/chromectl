@@ -203,7 +203,6 @@ def test_a7_a_navigation_that_becomes_a_download_is_not_an_error(jcli, tab, serv
 
 
 # --- B. the wrong element is used, silently -----------------------------------------
-@gap("B1", 2)
 def test_b1_a_ref_never_moves_to_another_record(jcli, tab, repros):
     tid = tab(f"{repros}/ref-drift-removed-row.html")
     jcli("snapshot", tid)
@@ -212,7 +211,6 @@ def test_b1_a_ref_never_moves_to_another_record(jcli, tab, repros):
     assert rc == 1 and got["error"]["kind"] == "not-found", got
 
 
-@gap("B2", 2)
 def test_b2_a_ref_notices_that_its_node_was_recycled(jcli, tab, repros):
     tid = tab(f"{repros}/ref-drift-recycled-node.html")
     snap, _ = jcli("snapshot", tid)
@@ -222,7 +220,6 @@ def test_b2_a_ref_notices_that_its_node_was_recycled(jcli, tab, repros):
     assert "opened Dave" not in value(jcli, tid, "document.getElementById('log').textContent")
 
 
-@gap("B3", 2)
 @pytest.mark.parametrize("how", [["--text", "Save", "--exact"], ["--role", "button", "--name", "Save"]],
                          ids=["text-exact", "role-name"])
 def test_b3_an_exact_match_beats_a_substring(jcli, tab, repros, how):
@@ -232,7 +229,6 @@ def test_b3_an_exact_match_beats_a_substring(jcli, tab, repros, how):
     assert value(jcli, tid, "document.title") == "SAVE"
 
 
-@gap("B4", 2)
 def test_b4_scrolling_does_not_change_which_match_is_clicked(jcli, tab, repros):
     tid = tab(f"{repros}/role-choice-by-scroll.html")
     jcli("click", tid, "--role", "button", "--name", "Edit")
@@ -242,14 +238,12 @@ def test_b4_scrolling_does_not_change_which_match_is_clicked(jcli, tab, repros):
     assert (top, value(jcli, tid, "document.title")) == ("FIRST", "FIRST")
 
 
-@gap("B5", 2)
 def test_b5_a_tree_click_hits_the_items_own_row(jcli, tab, repros):
     tid = tab(f"{repros}/tree-parent-click.html")
     jcli("click", tid, "--role", "treeitem", "--name", "Parent")
     assert value(jcli, tid, "LOG") == ["p"]
 
 
-@gap("B6", 2)
 def test_b6_a_snapshot_selector_finds_its_own_element(jcli, page):
     with page("/selectors.html") as tid:
         snap, _ = jcli("snapshot", tid)
@@ -339,7 +333,6 @@ def test_c5_a_click_reports_the_tab_it_opened(jcli, cli, tab, repros):
     assert new and any(popup in json.dumps(got) for popup in new), got
 
 
-@gap("C6", 2)
 def test_c6_a_shadow_button_with_a_slotted_label_is_clickable(jcli, tab, repros):
     tid = tab(f"{repros}/slotted-button.html")
     got, rc = jcli("click", tid, "--role", "button", "--name", "Save", "--timeout", "2000")
@@ -347,7 +340,6 @@ def test_c6_a_shadow_button_with_a_slotted_label_is_clickable(jcli, tab, repros)
     assert value(jcli, tid, "LOG") == ["clicked"]
 
 
-@gap("C7", 2)
 def test_c7_a_checkbox_covered_by_its_own_label_is_clickable(jcli, tab, repros):
     tid = tab(f"{repros}/form-fields-alert-popup.html")
     got, rc = jcli("click", tid, "--role", "checkbox", "--name", "Two", "--timeout", "1500")

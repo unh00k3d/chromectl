@@ -1,0 +1,35 @@
+<!doctype html>
+<title>tree-plain</title>
+<body style="margin:0;font:14px sans-serif">
+<div role="tree" aria-label="Plain">
+  <div id="p" role="treeitem" aria-expanded="true" aria-label="Parent" tabindex="0"
+       style="padding:4px">
+    <input id="pcheck" type="checkbox">
+    <span id="plabel">Parent</span>
+    <div style="padding-left:20px">
+      <div id="c1" role="treeitem" aria-expanded="true" aria-label="Child One" tabindex="0"
+           style="padding:4px">
+        <span>Child One</span>
+        <div style="padding-left:20px">
+          <div id="g1" role="treeitem" aria-label="Grandchild" tabindex="0" style="padding:4px">
+            <span>Grandchild</span>
+          </div>
+        </div>
+      </div>
+      <div id="c2" role="treeitem" aria-label="Child Two" tabindex="0" style="padding:4px">
+        <span>Child Two</span>
+      </div>
+    </div>
+  </div>
+</div>
+<pre id="log"></pre>
+<script>
+  window.LOG = [];
+  document.querySelectorAll('[role=treeitem]').forEach(el => {
+    el.addEventListener('click', e => {
+      e.stopPropagation();
+      LOG.push(el.id + (e.target === document.getElementById('pcheck') ? ':cb' : ''));
+      document.getElementById('log').textContent = LOG.join(',');
+    });
+  });
+</script>

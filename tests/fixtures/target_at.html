@@ -1,0 +1,28 @@
+<!doctype html>
+<title>at</title>
+<style>
+  html, body { margin: 0; padding: 0; }
+  #a { position: absolute; left: 10px; top: 10px; width: 120px; height: 50px;
+       margin: 0; padding: 0; border: 0; background: #f00; }
+  #b { position: absolute; left: 200px; top: 120px; width: 100px; height: 40px;
+       background: #0f0; }
+  #hov { position: absolute; left: 20px; top: 200px; width: 100px; height: 40px;
+         background: #00f; }
+  #shadow-host { position: absolute; left: 20px; top: 300px; width: 160px; height: 50px; }
+</style>
+<button id="a" type="button">Alpha</button>
+<div id="b" role="button" tabindex="0">Beta</div>
+<div id="hov">Hover me</div>
+<div id="shadow-host"></div>
+<div id="res">idle</div>
+<div id="hovres">idle</div>
+<script>
+  const $ = id => document.getElementById(id);
+  $('a').addEventListener('click', () => { $('res').textContent = 'alpha'; });
+  $('b').addEventListener('click', () => { $('res').textContent = 'beta'; });
+  $('hov').addEventListener('mouseenter', () => { $('hovres').textContent = 'hovered'; });
+  const sh = $('shadow-host').attachShadow({mode: 'open'});
+  sh.innerHTML = '<button id="inner" style="width:100%;height:100%;margin:0;padding:0;' +
+                 'border:0;background:#ff0">Gamma</button>';
+  sh.getElementById('inner').addEventListener('click', () => { $('res').textContent = 'gamma'; });
+</script>
