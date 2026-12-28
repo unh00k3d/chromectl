@@ -18,7 +18,6 @@
   <button id="save" type="button">Save Changes</button>
   <div class="wrap"><div><span id="deep">Deep Label</span></div></div>
   <select id="sel"><option value="a">Alpha</option><option value="b">Beta</option></select>
-  <div id="bye">going away</div>
   <form id="f" onsubmit="event.preventDefault();document.getElementById('res').textContent='submitted:'+document.getElementById('q').value;">
     <input id="q" name="q" type="text">
   </form>
@@ -27,6 +26,8 @@
   <div id="ist">İSTANBUL ŞUBESİ</div>
   <iframe id="frm" srcdoc="<button id=fb>Frame Btn</button>" style="width:200px;height:60px"></iframe>
   <div id="tall">tall</div>
+  <!-- last in the flow: removing it must not shift an element a test is about to click -->
+  <div id="bye">going away</div>
   <button id="under" type="button">Under</button>
   <div id="cover"></div>
   <script>

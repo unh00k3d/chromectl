@@ -6,4 +6,4 @@ class H(http.server.BaseHTTPRequestHandler):
     def do_GET(s):
         if s.path=="/": time.sleep(D)
         b=b"<!doctype html><title>app</title>app"; s.send_response(200); s.send_header("Content-Type","text/html"); s.send_header("Content-Length",str(len(b))); s.end_headers(); s.wfile.write(b)
-http.server.ThreadingHTTPServer(("127.0.0.1",8860),H).serve_forever()
+http.server.ThreadingHTTPServer(("127.0.0.1",int(sys.argv[2]) if len(sys.argv)>2 else 8860),H).serve_forever()

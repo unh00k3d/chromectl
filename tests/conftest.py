@@ -144,7 +144,10 @@ def cli(chrome, state_env):
     """Run the CLI against the session's Chrome. Returns a CompletedProcess."""
     def run(*args, timeout=90, check=False):
         cmd = [sys.executable, "-m", "chromectl", "--port", str(chrome)] + [str(x) for x in args]
-        p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=state_env)
+        try:
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout, env=state_env)
+        except subprocess.TimeoutExpired:
+            raise AssertionError(f"{args} was still running after {timeout}s") from None
         if check and p.returncode != 0:
             raise AssertionError(f"{' '.join(args)} failed ({p.returncode}):\n"
                                  f"{p.stdout}\n{p.stderr}")
@@ -198,3 +201,83 @@ def page(cli, jcli, server):
     yield _open
     for tid in opened:
         cli("close", tid)
+
+
+# --- the 2026-12-27 gap-analysis repro pages (tests/test_gaps.py) -----------------
+class ReproHandler(QuietHandler):
+    """The repro folder, with the port its frame page hardcodes swapped for ours."""
+
+    def end_headers(self):
+        self.send_header("Access-Control-Allow-Origin", "*")
+        super().end_headers()
+
+    def do_GET(self):
+        path = self.translate_path(self.path)
+        if not path.endswith(".html") or not os.path.isfile(path):
+            return super().do_GET()
+        with open(path, "rb") as f:
+            body = f.read().replace(b"localhost:8890", b"localhost:%d" % self.server.server_port)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+@pytest.fixture(scope="session")
+def repros():
+    with serving(REPROS, ReproHandler) as base:
+        yield base
+
+
+@pytest.fixture
+def tab(cli, jcli):
+    """Open any URL and return its target id; every opened tab is closed after."""
+    opened = []
+
+    def _open(url):
+        got, rc = jcli("open", url)
+        assert rc == 0, got
+        opened.append(got["id"])
+        return got["id"]
+
+    yield _open
+    for tid in opened:
+        cli("close", tid)
+
+
+@contextlib.contextmanager
+def script_server(*argv, port, wait=10):
+    """Run one of the repro servers in its own process until the block ends."""
+    proc = subprocess.Popen([sys.executable, "-I", *map(str, argv)],
+                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    try:
+        deadline = time.time() + wait
+        while True:
+            try:
+                socket.create_connection(("127.0.0.1", port), 0.3).close()
+                break
+            except OSError:
+                assert proc.poll() is None and time.time() < deadline, f"{argv[0]} did not start"
+                time.sleep(0.05)
+        yield
+    finally:
+        proc.terminate()
+        proc.wait(timeout=10)
+
+
+class Traffic:
+    def __init__(self, base, log):
+        self.base, self._log = base, log
+
+    def seen(self):
+        """Every request the server received, as "METHOD /path": the ground truth."""
+        return self._log.read_text().splitlines() if self._log.exists() else []
+
+
+@pytest.fixture
+def traffic(tmp_path):
+    """The repro server that logs what reaches it (burst, redirect, slow, echo)."""
+    port, log = free_port(), tmp_path / "requests.log"
+    with script_server(os.path.join(REPROS, "server_burst_redirect_slow.py"), log, port, port=port):
+        yield Traffic(f"http://127.0.0.1:{port}", log)

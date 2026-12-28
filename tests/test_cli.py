@@ -410,7 +410,13 @@ def test_hook_daemon_covers_a_tab_opened_after_registration(chrome, state_env, s
         assert rc == 0, w
         # the tab was created at a URL, so the daemon reloads it once to apply the
         # hook; the corrected screen size proves the bundle ran on this tab.
-        sw, rc = jcx("--daemon", "eval", tid, "screen.width>=1920")
+        # The reload is the daemon's own, so give it a moment: reading once is a race.
+        deadline = time.time() + 8
+        while True:
+            sw, rc = jcx("--daemon", "eval", tid, "screen.width>=1920")
+            if sw is True or time.time() > deadline:
+                break
+            time.sleep(0.2)
         assert rc == 0 and sw is True, sw
         lst, rc = jcx("--daemon", "hook", "list")
         assert any(h["id"] == "stealth" for h in lst["hooks"]), lst

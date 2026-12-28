@@ -13,4 +13,4 @@ class H(http.server.BaseHTTPRequestHandler):
         n=int(s.headers.get("Content-Length",0)); b=s.rfile.read(n)
         if s.path=="/echo": return s._b(b"len=%d body=%s"%(n,b),"text/plain")
         s.send_response(303); s.send_header("Location","/after"); s.send_header("Content-Length","0"); s.end_headers()
-http.server.ThreadingHTTPServer(("127.0.0.1",8892),H).serve_forever()
+http.server.ThreadingHTTPServer(("127.0.0.1",int(sys.argv[2]) if len(sys.argv)>2 else 8892),H).serve_forever()
