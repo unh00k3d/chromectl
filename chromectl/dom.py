@@ -9,6 +9,7 @@ what widgets listening for mousedown/focus need (a bare ``el.click()`` from
 ``eval`` skips those).
 """
 import queue
+import sys
 import time
 import unicodedata
 
@@ -17,13 +18,15 @@ POLL = 0.1
 
 
 class DomError(Exception):
-    """An element could not be found or acted on. ``kind`` maps to the CLI error kind."""
+    """An element could not be found or acted on. ``kind`` maps to the CLI error kind.
+    ``extra`` is carried into the JSON next to ``error`` (e.g. ``expected``/``actual``)."""
     kind = "timeout"
 
-    def __init__(self, msg, kind=None):
+    def __init__(self, msg, kind=None, **extra):
         super().__init__(msg)
         if kind:
             self.kind = kind
+        self.extra = extra
 
 
 class NotFound(DomError):
@@ -146,14 +149,104 @@ JS_SELECT_OPTION = r"""function(want) {
   const w = String(want).trim();
   const opt = [...this.options].find(o => o.value === w) || [...this.options].find(o => o.label.trim() === w)
               || [...this.options].find(o => o.textContent.trim() === w);
-  if (!opt) return false;
+  if (!opt) return null;
   this.value = opt.value;
   this.dispatchEvent(new Event('input', {bubbles: true}));
   this.dispatchEvent(new Event('change', {bubbles: true}));
-  return true;
+  return opt.value;
 }"""
 
 JS_CHANGE = "function() { this.dispatchEvent(new Event('change', {bubbles: true})); }"
+
+JS_SET_NATIVE = r"""function(value) {
+  const desc = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  if (desc && desc.set) desc.set.call(this, value); else this.value = value;
+  this.dispatchEvent(new Event('input', {bubbles: true}));
+  this.dispatchEvent(new Event('change', {bubbles: true}));
+}"""
+
+JS_READ_VALUE = r"""function() {
+  if (!this.isConnected) return {ok: false, reason: 'detached'};
+  const tag = (this.tagName || '').toLowerCase();
+  let kind = 'value', value;
+  if (tag === 'select' || tag === 'input' || tag === 'textarea') {
+    value = this.value;
+  } else if (this.isContentEditable) {
+    kind = 'contenteditable';
+    value = (this.innerText !== undefined ? this.innerText : this.textContent) || '';
+  } else {
+    return {ok: false, reason: 'not editable'};
+  }
+  const type = (this.type || '').toLowerCase();
+  const cs = getComputedStyle(this);
+  const r = this.getBoundingClientRect();
+  const hidden_editor = tag === 'textarea' &&
+      (parseFloat(cs.opacity) === 0 || r.width <= 2 || r.height <= 2
+       || this.getAttribute('aria-hidden') === 'true');
+  return {ok: true, value, kind, tag, password: tag === 'input' && type === 'password',
+          hidden_editor};
+}"""
+
+JS_INPUT_HELPERS = r"""
+  function cxDeepActive(doc) {
+    let a = doc.activeElement;
+    while (a && a.shadowRoot && a.shadowRoot.activeElement) a = a.shadowRoot.activeElement;
+    return a;
+  }
+  function cxDesc(el) {
+    if (!el) return 'nothing';
+    const tag = (el.tagName || '').toLowerCase();
+    return el.id ? tag + '#' + el.id : tag;
+  }
+  function cxEditable(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const tag = (el.tagName || '').toLowerCase();
+    if (tag === 'textarea') return !el.disabled && !el.readOnly;
+    if (tag === 'input') {
+      const t = (el.type || 'text').toLowerCase();
+      const plain = ['checkbox', 'radio', 'button', 'submit', 'reset', 'file',
+                     'image', 'range', 'color', 'hidden'];
+      return !el.disabled && !el.readOnly && !plain.includes(t);
+    }
+    return !!el.isContentEditable;
+  }
+  function cxInChain(node, target) {
+    for (let n = node; n; n = n.parentNode || n.host) if (n === target) return true;
+    return false;
+  }
+"""
+
+JS_ACTIVE_INFO = "function() {" + JS_INPUT_HELPERS + r"""
+  const a = cxDeepActive(document);
+  return {desc: cxDesc(a), editable: cxEditable(a)};
+}"""
+
+JS_FOCUS_SELECTOR = "function(sel) {" + JS_INPUT_HELPERS + r"""
+  function deepAll(root, s) {
+    const out = [...root.querySelectorAll(s)];
+    for (const el of root.querySelectorAll('*'))
+      if (el.shadowRoot) out.push(...deepAll(el.shadowRoot, s));
+    return out;
+  }
+  function visible(el) {
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none';
+  }
+  const all = deepAll(document, sel);
+  const el = all.find(visible) || all[0] || null;
+  if (!el) return {notFound: true};
+  try { el.focus(); } catch (e) {}
+  const active = cxDeepActive(document);
+  return {notFound: false, target: cxDesc(el), took: cxInChain(active, el),
+          active: cxDesc(active), editable: cxEditable(active)};
+}"""
+
+JS_FOCUS_STATE = "function() {" + JS_INPUT_HELPERS + r"""
+  const a = cxDeepActive(this.ownerDocument || document);
+  return {took: cxInChain(a, this), active: cxDesc(a), editable: cxEditable(a)};
+}"""
 
 
 # --------------------------------------------------------------------------
@@ -488,38 +581,299 @@ def hover(pg, loc, timeout_ms):
     _mouse(pg, "mouseMoved", x, y)
 
 
+SPECIAL_INPUT_TYPES = ("date", "time", "datetime-local", "month", "week", "range", "color")
+NON_TEXT_INPUT_TYPES = ("checkbox", "radio", "file", "button", "submit", "reset", "image", "hidden")
+VERIFY_POLL = 0.3
+
+
+def active_info(pg):
+    """What has focus now, through open shadow roots: {desc, editable}."""
+    return pg.eval("(" + JS_ACTIVE_INFO + ")()") or {"desc": "nothing", "editable": False}
+
+
+def focus_selector(pg, selector):
+    """Focus the (visible) element a CSS selector names, also across open shadow roots.
+    Returns {notFound, target, took, active, editable}; raises NotFound when absent."""
+    import json as _j
+    info = pg.eval("(" + JS_FOCUS_SELECTOR + ")(" + _j.dumps(selector) + ")")
+    if not info or info.get("notFound"):
+        raise NotFound(f"selector not found: {selector}")
+    return info
+
+
+def _focus_state(pg, bid):
+    try:
+        return pg.call_on(bid, JS_FOCUS_STATE) or {}
+    except Exception:
+        return None
+
+
+def _focus_failed(loc, fs, expected, actual=""):
+    where = (fs or {}).get("active") or "another element"
+    return DomError(f"fill target {loc.desc} did not take the focus: {where} has it",
+                    "mismatch", expected=expected, actual=actual)
+
+
+def _norm_editable_text(s):
+    s = (s or "").replace("\r\n", "\n").replace("\r", "\n")
+    for ch in ("\u200b", "\u200c", "\u200d", "\ufeff"):
+        s = s.replace(ch, "")
+    return " ".join(s.replace("\u00a0", " ").split())
+
+
+def _norm_textarea(s):
+    return (s or "").replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _compare_values(expected, actual, info):
+    if info.get("kind") == "contenteditable":
+        return _norm_editable_text(expected), _norm_editable_text(actual)
+    if info.get("tag") == "textarea":
+        return _norm_textarea(expected), _norm_textarea(actual)
+    return expected, actual
+
+
+def _check_focus_after(pg, loc, expected):
+    """The target may have been replaced during the fill: re-find it and require that it
+    (or something inside it) still has focus. Returns the current backend id, or None
+    when the target can no longer be found/read."""
+    bid = loc.find()
+    if bid is None:
+        return None
+    fs = _focus_state(pg, bid)
+    if fs is None:
+        return None
+    if not fs.get("took"):
+        actual = ""
+        try:
+            info = pg.call_on(bid, JS_READ_VALUE)
+            if info and info.get("ok"):
+                actual = info.get("value") or ""
+        except Exception:
+            pass
+        raise DomError(f"focus moved during fill of {loc.desc}: "
+                       f"{fs.get('active') or 'another element'} has it",
+                       "mismatch", expected=expected, actual=actual)
+    return bid
+
+
+def _read_back(pg, loc, expected, timeout_ms):
+    """Read the field back after input events settle (a framework may re-render it),
+    re-finding it through the locator when the page replaced the node. Raises mismatch
+    with expected/actual; returns {verified: false} when nothing can be read."""
+    deadline = time.time() + VERIFY_POLL
+    last = None
+    while True:
+        bid = loc.find()
+        info = None
+        if bid is not None:
+            try:
+                info = pg.call_on(bid, JS_READ_VALUE)
+            except Exception:
+                info = None
+        if info and info.get("ok"):
+            actual = info.get("value") or ""
+            exp_cmp, act_cmp = _compare_values(expected, actual, info)
+            last = (exp_cmp, act_cmp, info)
+            if act_cmp == exp_cmp:
+                return {"verified": True, "actual": act_cmp,
+                        "password": bool(info.get("password"))}
+        if time.time() >= deadline:
+            break
+        time.sleep(0.03)
+    if last is None:
+        return {"verified": False}
+    exp_cmp, act_cmp, info = last
+    if info.get("hidden_editor"):
+        return {"verified": False, "actual": act_cmp}
+    if info.get("password"):
+        msg = (f"fill mismatch on {loc.desc}: expected {len(exp_cmp)} characters, "
+               f"got {len(act_cmp)} characters")
+    else:
+        msg = f"fill mismatch on {loc.desc}: expected {exp_cmp!r}, got {act_cmp!r}"
+    raise DomError(msg, "mismatch", expected=exp_cmp, actual=act_cmp)
+
+
 def fill(pg, loc, value, timeout_ms):
-    bid, _, st = _actionable(pg, loc, time.time() + timeout_ms / 1000, hit_test=False, editable=True)
-    if st["tag"] == "select":
-        if not pg.call_on(bid, JS_SELECT_OPTION, value):
-            raise DomError(f"no option {value!r} in {loc.desc}", "not-found")
-        return
-    if st["tag"] == "input" and st["type"] in ("checkbox", "radio", "file", "button", "submit",
-                                               "reset", "image", "range", "color"):
-        raise DomError(f"cannot fill an <input type={st['type']}> ({loc.desc})", "bad-args")
+    deadline = time.time() + timeout_ms / 1000
+    bid, _, st = _actionable(pg, loc, deadline, hit_test=False, editable=True)
+    tag, typ = st["tag"], st["type"]
+    if tag == "input" and typ in NON_TEXT_INPUT_TYPES:
+        raise DomError(f"cannot fill an <input type={typ}> ({loc.desc})", "bad-args")
     try:
         pg.c.call("DOM.focus", {"backendNodeId": bid})
     except Exception:
         pass
+    fs = _focus_state(pg, bid)
+    if not fs or not fs.get("took"):
+        raise _focus_failed(loc, fs, value)
+    if tag == "select":
+        chosen = pg.call_on(bid, JS_SELECT_OPTION, value)
+        if chosen is None:
+            raise DomError(f"no option {value!r} in {loc.desc}", "not-found")
+        if _check_focus_after(pg, loc, chosen) is None:
+            return {"verified": False}
+        return _read_back(pg, loc, chosen, timeout_ms)
+    if tag == "input" and typ in SPECIAL_INPUT_TYPES:
+        pg.call_on(bid, JS_SET_NATIVE, value)
+        if _check_focus_after(pg, loc, value) is None:
+            return {"verified": False}
+        return _read_back(pg, loc, value, timeout_ms)
     pg.call_on(bid, JS_SELECT_ALL)
+    # Editors such as Monaco keep the document outside their hidden textarea: a DOM
+    # selection only reaches the window in it, so also send the real select-all chord.
+    key(pg, "Mod+A")
     if value:
         pg.c.call("Input.insertText", {"text": value})
     else:
         key(pg, "Delete")
-    pg.call_on(bid, JS_CHANGE)
+    try:
+        pg.call_on(bid, JS_CHANGE)
+    except Exception:
+        pass
+    if _check_focus_after(pg, loc, value) is None:
+        return {"verified": False}
+    return _read_back(pg, loc, value, timeout_ms)
 
 
-KEYS = {"Enter": (13, "\r"), "Delete": (46, ""), "Tab": (9, "\t"), "Escape": (27, "")}
+VALID_KEYS = ("single characters, F1-F12, Enter, Tab, Escape, Backspace, Delete, Insert, "
+              "Space, ArrowUp, ArrowDown, ArrowLeft, ArrowRight, Home, End, PageUp, PageDown; "
+              "modifiers: Mod, Ctrl, Shift, Alt, Meta")
+
+NAMED_KEYS = {
+    "Enter": ("Enter", "Enter", 13, "\r"), "Tab": ("Tab", "Tab", 9, "\t"),
+    "Escape": ("Escape", "Escape", 27, ""), "Backspace": ("Backspace", "Backspace", 8, ""),
+    "Delete": ("Delete", "Delete", 46, ""), "Insert": ("Insert", "Insert", 45, ""),
+    "Space": (" ", "Space", 32, " "),
+    "ArrowUp": ("ArrowUp", "ArrowUp", 38, ""), "ArrowDown": ("ArrowDown", "ArrowDown", 40, ""),
+    "ArrowLeft": ("ArrowLeft", "ArrowLeft", 37, ""), "ArrowRight": ("ArrowRight", "ArrowRight", 39, ""),
+    "Home": ("Home", "Home", 36, ""), "End": ("End", "End", 35, ""),
+    "PageUp": ("PageUp", "PageUp", 33, ""), "PageDown": ("PageDown", "PageDown", 34, ""),
+}
+for _i in range(1, 13):
+    NAMED_KEYS[f"F{_i}"] = (f"F{_i}", f"F{_i}", 111 + _i, "")
+
+PUNCT_KEYS = {
+    "-": ("Minus", 189, False), "=": ("Equal", 187, False),
+    "[": ("BracketLeft", 219, False), "]": ("BracketRight", 221, False),
+    "\\": ("Backslash", 220, False), ";": ("Semicolon", 186, False),
+    "'": ("Quote", 222, False), ",": ("Comma", 188, False),
+    ".": ("Period", 190, False), "/": ("Slash", 191, False),
+    "`": ("Backquote", 192, False), " ": ("Space", 32, False),
+    "!": ("Digit1", 49, True), "@": ("Digit2", 50, True), "#": ("Digit3", 51, True),
+    "$": ("Digit4", 52, True), "%": ("Digit5", 53, True), "^": ("Digit6", 54, True),
+    "&": ("Digit7", 55, True), "*": ("Digit8", 56, True), "(": ("Digit9", 57, True),
+    ")": ("Digit0", 48, True), "_": ("Minus", 189, True), "+": ("Equal", 187, True),
+    "{": ("BracketLeft", 219, True), "}": ("BracketRight", 221, True),
+    "|": ("Backslash", 220, True), ":": ("Semicolon", 186, True),
+    '"': ("Quote", 222, True), "<": ("Comma", 188, True), ">": ("Period", 190, True),
+    "?": ("Slash", 191, True), "~": ("Backquote", 192, True),
+}
+MOD_BITS = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
+_EVENT_MODS = {"Alt", "Control", "Meta"}
+SHIFTED_DIGITS = {"1": "!", "2": "@", "3": "#", "4": "$", "5": "%",
+                  "6": "^", "7": "&", "8": "*", "9": "(", "0": ")"}
 
 
-def key(pg, name):
-    vk, text = KEYS[name]
-    down = {"type": "keyDown", "key": name, "code": name, "windowsVirtualKeyCode": vk}
+def _parse_key(spec):
+    if not isinstance(spec, str) or not spec:
+        raise DomError(f"unknown key {spec!r} (valid: {VALID_KEYS})", "bad-args")
+    if spec == "+":
+        mods, name = [], "+"
+    elif spec.endswith("++"):
+        mods = spec[:-2].split("+") if len(spec) > 2 else []
+        name = "+"
+    else:
+        parts = spec.split("+")
+        mods, name = parts[:-1], parts[-1]
+    resolved = []
+    for m in mods:
+        if m == "Mod":
+            m = "Meta" if sys.platform == "darwin" else "Control"
+        elif m in ("Ctrl", "Control"):
+            m = "Control"
+        elif m in ("Cmd", "Command"):
+            m = "Meta"
+        elif m not in MOD_BITS:
+            raise DomError(f"unknown key {spec!r}: {m!r} is not a modifier "
+                           f"(valid: {VALID_KEYS})", "bad-args")
+        if m not in resolved:
+            resolved.append(m)
+    if not name:
+        raise DomError(f"unknown key {spec!r} (valid: {VALID_KEYS})", "bad-args")
+    return resolved, name
+
+
+def _mac_commands(modset, name):
+    """Editing commands macOS needs on the key event (a synthetic Cmd+A selects nothing)."""
+    if sys.platform != "darwin" or "Meta" not in modset:
+        return None
+    if modset & (_EVENT_MODS - {"Meta"}):
+        return None
+    low = name.lower()
+    shift = "Shift" in modset
+    if low == "a" and not shift:
+        return ["selectAll"]
+    if low == "c" and not shift:
+        return ["copy"]
+    if low == "x" and not shift:
+        return ["cut"]
+    if low == "v" and not shift:
+        return ["paste"]
+    if low == "z":
+        return ["redo"] if shift else ["undo"]
+    return None
+
+
+def key(pg, spec):
+    """Press one key or chord (`Shift+Tab`, `Mod+K`, `Ctrl+Shift+P`, `F2`, `+`, ...).
+    Raises DomError(`bad-args`) for an unknown name, listing the valid ones."""
+    mods, name = _parse_key(spec)
+    modset = set(mods)
+    derived_shift = False
+    if name in NAMED_KEYS:
+        key_name, code, vk, natural = NAMED_KEYS[name]
+    elif len(name) == 1:
+        ch = name
+        key_name = ch
+        if "a" <= ch <= "z" or "A" <= ch <= "Z":
+            code, vk = "Key" + ch.upper(), ord(ch.upper())
+            if ch.isupper():
+                if not mods:
+                    derived_shift = True
+                elif "Shift" not in modset:
+                    key_name = ch.lower()
+            elif "Shift" in modset:
+                key_name = ch.upper()
+            natural = key_name
+        elif "0" <= ch <= "9":
+            code, vk, natural = "Digit" + ch, ord(ch), ch
+            if "Shift" in modset:
+                key_name = natural = SHIFTED_DIGITS[ch]
+        elif ch in PUNCT_KEYS:
+            code, vk, need_shift = PUNCT_KEYS[ch]
+            if need_shift and not mods:
+                derived_shift = True
+            natural = ch
+        else:
+            code, vk, natural = "", 0, ch
+    else:
+        raise DomError(f"unknown key {spec!r} (valid: {VALID_KEYS})", "bad-args")
+    bits = sum(MOD_BITS[m] for m in modset) | (MOD_BITS["Shift"] if derived_shift else 0)
+    text = "" if (modset & _EVENT_MODS) else natural
+    if name in NAMED_KEYS and "Shift" in modset:
+        text = ""
+    commands = _mac_commands(modset, name)
+    down = {"type": "keyDown" if text else "rawKeyDown", "key": key_name, "code": code,
+            "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": bits}
     if text:
         down["text"] = text
+    if commands:
+        down["commands"] = commands
     pg.c.call("Input.dispatchKeyEvent", down)
-    pg.c.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": name, "code": name,
-                                         "windowsVirtualKeyCode": vk})
+    up = {"type": "keyUp", "key": key_name, "code": code,
+          "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": bits}
+    pg.c.call("Input.dispatchKeyEvent", up)
 
 
 def press_enter(pg, loc, timeout_ms=5000):

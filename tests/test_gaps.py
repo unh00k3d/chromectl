@@ -45,28 +45,24 @@ def value(jcli, tid, expr):
 
 
 # --- A. success is reported without checking the effect -----------------------------
-@gap("A1", 2)
 def test_a1_fill_sets_a_date_or_fails(jcli, tab, repros):
     tid = tab(f"{repros}/form-fields-alert-popup.html")
     got, _ = jcli("fill", tid, "2026-12-27", "--selector", "#d")
     assert not got["ok"] or value(jcli, tid, "document.getElementById('d').value") == "2026-12-27", got
 
 
-@gap("A1", 2)
 def test_a1_fill_reports_what_the_field_really_holds(jcli, tab, repros):
     tid = tab(f"{repros}/form-fields-alert-popup.html")
     got, rc = jcli("fill", tid, "12345", "--selector", "#m")
     assert rc == 1 and got["error"]["kind"] == "mismatch" and got["actual"] == "123", got
 
 
-@gap("A2", 2)
 def test_a2_fill_never_writes_into_a_field_that_stole_the_focus(jcli, tab, repros):
     tid = tab(f"{repros}/fill-focus-trap.html")
     jcli("fill", tid, "Ada", "--selector", "#name")
     assert value(jcli, tid, "document.getElementById('email').value") == ""
 
 
-@gap("A3", 2)
 def test_a3_type_fails_when_the_selector_cannot_take_focus(jcli, tab, repros):
     tid = tab(f"{repros}/type-unfocusable.html")
     jcli("fill", tid, "4111", "--selector", "#card")
