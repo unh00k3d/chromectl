@@ -79,7 +79,7 @@ def esc(text):
     Rich reads `[pdf]` as a style tag and drops it, and `[/b]` is a crash. Every string
     we did not write ourselves goes through here before it is interpolated."""
     from rich.markup import escape
-    return escape(str(text))
+    return "" if text is None else escape(str(text))
 
 
 def out_json(obj):
@@ -560,13 +560,13 @@ def cmd_list(a):
     if getattr(a, "json", False):
         out_json(targets)
         return
-    tbl = Table(title=f"targets on {a.host}:{a.port}", header_style="bold cyan")
+    tbl = Table(title=f"targets on {esc(a.host)}:{a.port}", header_style="bold cyan")
     tbl.add_column("type"); tbl.add_column("id", style="dim")
     tbl.add_column("title", max_width=40); tbl.add_column("url", max_width=60)
     for t in targets:
         style = "green" if t["type"] == "page" else ""
-        tbl.add_row(t["type"], t["id"][:16] + "…", t.get("title", "")[:40],
-                    t.get("url", "")[:60], style=style)
+        tbl.add_row(esc(t["type"]), t["id"][:16] + "…", esc(t.get("title", "")[:40]),
+                    esc(t.get("url", "")[:60]), style=style)
     console.print(tbl)
     console.print(f"[dim]{len(targets)} targets. Use an id-prefix or a url/title substring to select one.[/dim]")
 
@@ -854,7 +854,7 @@ def _kill_relay(inst):
     except ProcessLookupError:
         pass
     except Exception as e:
-        err.print(f"relay pid {pid}: {e}")
+        err.print(f"relay pid {pid}: {esc(e)}")
 
 
 def _launch_flags(a, port, profile):
@@ -1024,17 +1024,17 @@ def cmd_start(a):
             def render():
                 what = "app up" if kind == "app" else "Chrome up"
                 where = f"profile {profile}" if profile else "its own profile"
-                console.print(f"[green]{what}[/green] [bold]{name}[/bold] on {a.host}:{port}  "
-                              f"[dim]({browser or '?'}, pid {proc.pid}, {where})[/dim]")
+                console.print(f"[green]{esc(what)}[/green] [bold]{esc(name)}[/bold] on {esc(a.host)}:{port}  "
+                              f"[dim]({esc(browser) or '?'}, pid {proc.pid}, {esc(where)})[/dim]")
                 if kind == "app":
                     console.print("[yellow]note:[/yellow] this is the application's real, "
                                   "signed-in session — anyone who reaches the debug port is you. "
                                   "Keep it on localhost.")
-                console.print(f"[dim]target it with:  chromectl -i {name} <cmd>   (or --port {port})[/dim]")
+                console.print(f"[dim]target it with:  chromectl -i {esc(name)} <cmd>   (or --port {port})[/dim]")
                 if getattr(a, "stealth", False):
                     console.print(f"[dim]stealth flags on; add the JS layer with:  "
                                   f"chromectl --daemon hook stealth   (resident, all tabs)  or, "
-                                  f"in a run:  chromectl -i {name} run "
+                                  f"in a run:  chromectl -i {esc(name)} run "
                                   f"--step 'open about:blank' --step 'hook stealth' --step 'goto URL'[/dim]")
 
             return emit(a, {"ok": True, "name": name, "host": a.host, "port": port,
@@ -1092,13 +1092,13 @@ def cmd_instances(a):
         status = "[green]up[/green]" if i["up"] else "[red]down[/red]"
         if not _inst_managed(i):
             status += " [dim](adopted)[/dim]"
-        row = [i.get("name", "?"), status]
+        row = [esc(i.get("name", "?")), status]
         if show_kind:
             row.append(_inst_kind(i))
-        row += [f"{i.get('host')}:{i.get('port')}", str(i.get("pid") or "-"),
-                (i.get("profile") or "-")[-32:]]
+        row += [esc(f"{i.get('host')}:{i.get('port')}"), str(i.get("pid") or "-"),
+                esc((i.get("profile") or "-")[-32:])]
         if show_proxy:
-            row.append(i.get("proxy", "-"))
+            row.append(esc(i.get("proxy", "-")))
         row.append(i.get("created", ""))
         tbl.add_row(*row)
     console.print(tbl)
@@ -1170,13 +1170,13 @@ def cmd_adopt(a):
     n = len(_attachable(list_targets(a.host, port)))
 
     def render():
-        console.print(f"[green]adopted[/green] [bold]{name}[/bold] on {a.host}:{port}  "
-                      f"[dim]({inst['browser'] or '?'}, {kind}, {n} attachable target"
+        console.print(f"[green]adopted[/green] [bold]{esc(name)}[/bold] on {esc(a.host)}:{port}  "
+                      f"[dim]({esc(inst['browser']) or '?'}, {esc(kind)}, {n} attachable target"
                       f"{'' if n == 1 else 's'})[/dim]")
         if not inst["managed"]:
-            console.print(f"[dim]not started by chromectl — `stop {name}` will refuse "
+            console.print(f"[dim]not started by chromectl — `stop {esc(name)}` will refuse "
                           f"to kill it[/dim]")
-        console.print(f"[dim]drive it with:  chromectl -i {name} <cmd>   (or --port {port})[/dim]")
+        console.print(f"[dim]drive it with:  chromectl -i {esc(name)} <cmd>   (or --port {port})[/dim]")
 
     return emit(a, {**inst, "ok": True, "targets": n}, render)
 
@@ -1208,7 +1208,7 @@ def cmd_stop(a):
             if a.forget or a.all:
                 forgotten.add((host, port))
                 results.append({"name": name, "port": port, "action": "forgot"})
-                say(f"[yellow]forgot[/yellow] {name} [dim](port {port}) — "
+                say(f"[yellow]forgot[/yellow] {esc(name)} [dim](port {port}) — "
                     f"not started by chromectl; left running[/dim]")
                 continue
             raise UserError(
@@ -1219,7 +1219,7 @@ def cmd_stop(a):
         if a.forget:                           # drop the entry, leave the process alone
             forgotten.add((host, port))
             results.append({"name": name, "port": port, "action": "forgot"})
-            say(f"[yellow]forgot[/yellow] {name} [dim](port {port}) — left running[/dim]")
+            say(f"[yellow]forgot[/yellow] {esc(name)} [dim](port {port}) — left running[/dim]")
             continue
         ok = False
         if pid:
@@ -1229,20 +1229,20 @@ def cmd_stop(a):
             except ProcessLookupError:
                 ok = True                      # already gone
             except Exception as e:
-                err.print(f"{name}: {e}")
+                err.print(f"{esc(name)}: {esc(e)}")
         if not ok or pid is None:
             # A managed app can outlive the pid we recorded: an Electron single-instance
             # lock hands our launch to the first process, which then exits. The port is
             # still ours, and we started it with exactly this flag, so matching on it is safe.
             os.system(f'pkill -f "remote-debugging-port={port}" 2>/dev/null')
         _kill_relay(t)
-        msg = f"[green]stopped[/green] {name} [dim](port {port})[/dim]"
+        msg = f"[green]stopped[/green] {esc(name)} [dim](port {port})[/dim]"
         if a.purge and t.get("profile"):
             import shutil
             import time as _t
             _t.sleep(0.3)                      # let Chrome release the profile
             shutil.rmtree(t["profile"], ignore_errors=True)
-            msg += f"  [yellow]purged[/yellow] {t['profile']}"
+            msg += f"  [yellow]purged[/yellow] {esc(t['profile'])}"
         if t.get("log"):
             with contextlib.suppress(OSError):
                 os.unlink(t["log"])
@@ -1289,7 +1289,7 @@ def cmd_close(a):
     if not ok:
         raise UserError(f"could not close {t.get('url','')}: {why}", "close-failed")
     return emit(a, {"ok": True, "id": t["id"], "url": t.get("url", "")},
-                lambda: console.print(f"[green]closed[/green] {t.get('url','')}"))
+                lambda: console.print(f"[green]closed[/green] {esc(t.get('url',''))}"))
 
 
 READY_JS = r"""(() => {
@@ -1453,9 +1453,9 @@ def cmd_eval(a):
 
         def render():
             if isinstance(val, (dict, list)):
-                console.print(JSON(json.dumps(val)))
+                console.print(JSON(json.dumps(val)), soft_wrap=True)
             else:
-                console.print(val)
+                print(val)
 
         return emit(a, val, render)
     finally:
@@ -1472,7 +1472,7 @@ def cmd_html(a):
             with open(a.out, "w") as f:
                 f.write(html)
             return emit(a, {"ok": True, "chars": len(html), "out": a.out},
-                        lambda: console.print(f"[green]wrote[/green] {len(html)} chars → {a.out}"))
+                        lambda: console.print(f"[green]wrote[/green] {len(html)} chars → {esc(a.out)}"))
 
         def render():
             console.print(Syntax(html[:a.max], "html", theme="ansi_dark", word_wrap=True))
@@ -1497,7 +1497,7 @@ def cmd_text(a):
                 out["hint"] = UNRENDERED_HINT
 
         def render():
-            console.print(txt)
+            print(txt)
             if out.get("hint"):
                 err.print(f"[dim]{out['hint']}[/dim]")
 
@@ -1531,11 +1531,11 @@ def cmd_cookies(a):
             changed.append(name)
         cookies = c.call("Network.getCookies").get("cookies", [])
         if changed and not a.json:
-            console.print(f"[green]updated[/green] {', '.join(changed)}")
+            console.print(f"[green]updated[/green] {esc(', '.join(changed))}")
         if a.json:
             out_json(cookies)
             return cookies
-        tbl = Table(title=f"cookies for {t.get('url','')}", header_style="bold cyan")
+        tbl = Table(title=f"cookies for {esc(t.get('url',''))}", header_style="bold cyan")
         for col in ("name", "value", "domain", "path", "flags"):
             tbl.add_column(col, max_width=40 if col == "value" else None)
         for ck in cookies:
@@ -1543,8 +1543,8 @@ def cmd_cookies(a):
                 ("HttpOnly", ck.get("httpOnly")), ("Secure", ck.get("secure")),
                 ("Session", ck.get("session")),
                 (f"SameSite={ck.get('sameSite')}", ck.get("sameSite"))) if on)
-            tbl.add_row(ck["name"], ck["value"][:40], ck.get("domain", ""),
-                        ck.get("path", ""), flags)
+            tbl.add_row(esc(ck["name"]), esc(ck["value"][:40]), esc(ck.get("domain", "")),
+                        esc(ck.get("path", "")), flags)
         console.print(tbl)
         console.print(f"[dim]{len(cookies)} cookies[/dim]")
     finally:
@@ -1572,7 +1572,7 @@ def cmd_screenshot(a):
         with open(out, "wb") as f:
             f.write(base64.b64decode(data))
         return emit(a, {"ok": True, "out": os.path.abspath(out), "full": bool(a.full)},
-                    lambda: console.print(f"[green]saved[/green] → {out}"))
+                    lambda: console.print(f"[green]saved[/green] → {esc(out)}"))
     finally:
         c.close()
 
@@ -1586,7 +1586,7 @@ def cmd_pdf(a):
         with open(out, "wb") as f:
             f.write(base64.b64decode(data))
         return emit(a, {"ok": True, "out": os.path.abspath(out)},
-                    lambda: console.print(f"[green]saved[/green] → {out}"))
+                    lambda: console.print(f"[green]saved[/green] → {esc(out)}"))
     finally:
         c.close()
 
@@ -1691,7 +1691,7 @@ def cmd_emulate(a):
             raise UserError("nothing to emulate — see --help", "bad-args")
         result = {"ok": True, "applied": applied}
         if not getattr(a, "json", False):
-            console.print("[green]applied[/green] " + "; ".join(applied))
+            console.print("[green]applied[/green] " + esc("; ".join(applied)))
         if getattr(a, "shot", None):
             c.call("Page.enable")
             data = c.call("Page.captureScreenshot",
@@ -1700,7 +1700,7 @@ def cmd_emulate(a):
                 f.write(base64.b64decode(data))
             result["shot"] = os.path.abspath(a.shot)
             if not getattr(a, "json", False):
-                console.print(f"[green]screenshot[/green] → {a.shot}")
+                console.print(f"[green]screenshot[/green] → {esc(a.shot)}")
         if getattr(a, "json", False):
             out_json(result)
             if not getattr(a, "hold", False):
@@ -1736,7 +1736,7 @@ def cmd_press(a):
         for key in a.keys:
             _press_key(c, key)
         return emit(a, {"ok": True, "pressed": list(a.keys)},
-                    lambda: console.print(f"[green]pressed[/green] {' '.join(a.keys)}"))
+                    lambda: console.print(f"[green]pressed[/green] {esc(' '.join(a.keys))}"))
     finally:
         c.close()
 
@@ -1771,7 +1771,7 @@ def cmd_upload(a):
             raise UserError(f"selector not found (or not an element): {a.selector}", "not-found")
         c.call("DOM.setFileInputFiles", {"files": files, "objectId": obj})
         return emit(a, {"ok": True, "files": files, "selector": a.selector},
-                    lambda: console.print(f"[green]set[/green] {len(files)} file(s) on {a.selector}"))
+                    lambda: console.print(f"[green]set[/green] {len(files)} file(s) on {esc(a.selector)}"))
     finally:
         c.close()
 
@@ -1798,7 +1798,7 @@ def cmd_dialog(a):
             p = m["params"]
             seen.append({"type": p.get("type"), "message": p.get("message", ""), "action": verb})
             if not quiet:
-                console.print(f"[yellow]dialog[/yellow] {p.get('type')}: {esc(repr(p.get('message', '')))} "
+                console.print(f"[yellow]dialog[/yellow] {esc(p.get('type'))}: {esc(repr(p.get('message', '')))} "
                               f"→ [green]{verb}[/green]")
             c.call("Page.handleJavaScriptDialog", {"accept": a.accept, "promptText": a.text or ""})
     except KeyboardInterrupt:
@@ -1839,7 +1839,7 @@ def cmd_heapsnapshot(a):
         with open(out, "w") as f:
             f.write(data)
         def render():
-            console.print(f"[green]saved[/green] {len(data):,} bytes → {out}")
+            console.print(f"[green]saved[/green] {len(data):,} bytes → {esc(out)}")
             console.print("[dim]load in Chrome DevTools ▸ Memory ▸ Load profile[/dim]")
 
         return emit(a, {"ok": True, "out": os.path.abspath(out), "bytes": len(data)}, render)
@@ -1876,7 +1876,7 @@ def cmd_links(a):
     tbl = Table(header_style="bold cyan", title=f"{len(links)} links")
     tbl.add_column("text", max_width=45); tbl.add_column("href", max_width=70)
     for l in links:
-        tbl.add_row(l["text"] or "—", l["href"])
+        tbl.add_row(esc(l["text"]) or "—", esc(l["href"]))
     console.print(tbl)
 
 
@@ -1936,10 +1936,10 @@ def cmd_read(a):
     if a.out:
         with open(a.out, "w") as f:
             f.write(f"# {title}\n\n{md}\n")
-        console.print(f"[green]wrote[/green] {len(md):,} chars → {a.out}")
+        console.print(f"[green]wrote[/green] {len(md):,} chars → {esc(a.out)}")
         return
     from rich.markdown import Markdown
-    console.print(f"[bold]{title}[/bold]  [dim]{url}[/dim]\n")
+    console.print(f"[bold]{esc(title)}[/bold]  [dim]{esc(url)}[/dim]\n")
     console.print(Markdown(md[:a.max]))
     if len(md) > a.max:
         console.print(f"[dim]… truncated ({len(md):,} chars). Use --out to save all, or --json.[/dim]")
@@ -1973,7 +1973,7 @@ def cmd_wait(a):
     if a.json:
         out_json({"ok": True, "waited": what, "url": url})
     else:
-        console.print(f"[green]ready[/green] {what}  [dim]({url})[/dim]")
+        console.print(f"[green]ready[/green] {esc(what)}  [dim]({esc(url)})[/dim]")
 
 
 def _split_set(spec):
@@ -2403,7 +2403,7 @@ def _locate(pg, a, t):
         now = pg.url()
         if data.get("url") and now and now != data["url"] and not getattr(a, "json", False):
             err.print(f"[yellow]warning:[/yellow] the page changed since the snapshot "
-                      f"({data['url']} → {now})")
+                      f"({esc(data['url'])} → {esc(now)})")
         try:
             return dom.ref_locator(pg, e, f"ref {a.ref} ({e['role']} {e['name']!r})")
         except dom.DomError as ex:
@@ -2469,13 +2469,13 @@ def cmd_snapshot(a):
             json.dump({"url": url, "ts": time.time(), "targetId": t["id"], "elements": els}, f, indent=2)
 
     def render():
-        tbl = Table(title=f"interactive elements · {url[:60]}", header_style="bold cyan")
+        tbl = Table(title=f"interactive elements · {esc(url[:60])}", header_style="bold cyan")
         tbl.add_column("#", justify="right"); tbl.add_column("role")
         tbl.add_column("name", max_width=44); tbl.add_column("state", style="yellow")
         tbl.add_column("selector", max_width=34, style="dim")
         for e in els:
-            tbl.add_row(str(e["ref"]), e["role"], e["name"] or "—", _state_label(e["states"]),
-                        e["selector"])
+            tbl.add_row(str(e["ref"]), esc(e["role"]), esc(e["name"]) or "—", esc(_state_label(e["states"])),
+                        esc(e["selector"]))
         console.print(tbl)
         where = f"refs saved to {out}" if out else "refs not saved (--no-save)"
         if not els:
@@ -2483,10 +2483,10 @@ def cmd_snapshot(a):
             return
         tgt = f"{a.target} " if a.target else ""
         named = next((e for e in els if e["role"] != dom.CLICKABLE and e["name"]), None)
-        alt = (f" or `chromectl click {tgt}--role {named['role']} --name \"{named['name']}\"`"
+        alt = (f" or `chromectl click {tgt}--role {esc(named['role'])} --name \"{esc(named['name'])}\"`"
                if named else "")
-        console.print(f"[dim]{len(els)} elements → {where}. "
-                      f"Act with `chromectl click {tgt}--ref {(named or els[0])['ref']}`{alt}[/dim]")
+        console.print(f"[dim]{len(els)} elements → {esc(where)}. "
+                      f"Act with `chromectl click {esc(tgt)}--ref {(named or els[0])['ref']}`{alt}[/dim]")
 
     payload = {"ok": True, "url": url, "count": len(els), "refs": out, "elements": els}
     if not els:
@@ -2503,8 +2503,8 @@ def cmd_click(a):
         url = pg.url()
 
         def render():
-            console.print(f"[green]clicked[/green] {loc.desc}")
-            console.print(f"[dim]url now: {url}[/dim]")
+            console.print(f"[green]clicked[/green] {esc(loc.desc)}")
+            console.print(f"[dim]url now: {esc(url)}[/dim]")
 
         out = {"ok": True, "clicked": loc.desc, "url": url}
         if refound:
@@ -2525,7 +2525,7 @@ def cmd_fill(a):
         url = pg.url()
         return emit(a, {"ok": True, "filled": loc.desc, "value": value, "enter": bool(a.enter),
                         "url": url},
-                    lambda: console.print(f"[green]filled[/green] {loc.desc} = {value!r}"
+                    lambda: console.print(f"[green]filled[/green] {esc(loc.desc)} = {esc(repr(value))}"
                                           + (" + Enter" if a.enter else "")))
     finally:
         _dom_close(pg)
@@ -2546,8 +2546,8 @@ def cmd_expand(a):
 
         def render():
             for s_ in steps:
-                console.print(f"[green]{s_['action']}[/green] {s_['role']} {s_['name']!r}")
-            console.print(f"[dim]url now: {url}[/dim]")
+                console.print(f"[green]{s_['action']}[/green] {esc(s_['role'])} {esc(repr(s_['name']))}")
+            console.print(f"[dim]url now: {esc(url)}[/dim]")
 
         return emit(a, {"ok": True, "steps": steps, "url": url}, render)
     finally:
@@ -2561,7 +2561,7 @@ def cmd_hover(a):
         _act("hover", lambda: dom.hover(pg, loc, a.timeout), loc)
         url = pg.url()
         return emit(a, {"ok": True, "hovered": loc.desc, "url": url},
-                    lambda: console.print(f"[green]hovered[/green] {loc.desc}"))
+                    lambda: console.print(f"[green]hovered[/green] {esc(loc.desc)}"))
     finally:
         _dom_close(pg)
 
@@ -2757,7 +2757,7 @@ def cmd_repl(a):
     console.print(Panel(
         "Interactive CDP. Type: [cyan]Domain.method[/cyan] [dim]{\"json\": \"params\"}[/dim]\n"
         "Commands: [cyan].targets  .help  .quit[/cyan]   (Ctrl-D to exit)",
-        title=f"repl → {t.get('url', t['id'])}", border_style="cyan"))
+        title=f"repl → {esc(t.get('url', t['id']))}", border_style="cyan"))
     try:
         while True:
             try:
@@ -2771,7 +2771,7 @@ def cmd_repl(a):
                 break
             if line == ".targets":
                 for tt in list_targets(a.host, a.port):
-                    console.print(f"  [dim]{tt['id'][:16]}…[/dim] {tt['type']:12} {tt.get('url','')[:60]}")
+                    console.print(f"  [dim]{tt['id'][:16]}…[/dim] {tt['type']:12} {esc(tt.get('url','')[:60])}")
                 continue
             if line == ".help":
                 console.print("  <Domain.method> [params-json]  e.g.  Runtime.evaluate {\"expression\":\"1+1\",\"returnByValue\":true}")
@@ -2781,7 +2781,7 @@ def cmd_repl(a):
             try:
                 params = json.loads(parts[1]) if len(parts) > 1 else {}
             except json.JSONDecodeError as e:
-                err.print(f"bad JSON: {e}")
+                err.print(f"bad JSON: {esc(e)}")
                 continue
             try:
                 r = c.call(method, params)
@@ -2840,7 +2840,7 @@ def cmd_proto(a):
             raise UserError(f"no command/event {q} (see: chromectl proto {domain})", "not-found")
 
         def render():
-            console.print(f"[bold magenta]{kind}[/bold magenta] [bold]{q}[/bold]")
+            console.print(f"[bold magenta]{esc(kind)}[/bold magenta] [bold]{esc(q)}[/bold]")
             if item.get("description"):
                 console.print(f"  [dim]{esc(item['description'].replace(chr(10), ' ')[:200])}[/dim]")
             show_params(item.get("parameters"), "parameters")
@@ -2852,9 +2852,9 @@ def cmd_proto(a):
     events = [e["name"] for e in d.get("events", [])]
 
     def render():
-        console.print(f"[bold]DOMAIN {q}[/bold]")
-        console.print("  [bold]commands:[/bold] " + ", ".join(commands))
-        console.print("  [bold]events:[/bold]   " + ", ".join(events))
+        console.print(f"[bold]DOMAIN {esc(q)}[/bold]")
+        console.print("  [bold]commands:[/bold] " + esc(", ".join(commands)))
+        console.print("  [bold]events:[/bold]   " + esc(", ".join(events)))
 
     return emit(a, {"domain": domain, "commands": commands, "events": events}, render)
 
@@ -2963,16 +2963,16 @@ def _buffer_subscribe(a, d):
             if ev.get("event") == "subscribed":
                 if not agent:
                     tgt = ev.get("target") or "(no capture running)"
-                    console.print(Panel(f"subscribed · {tgt}  —  {stop} to stop",
+                    console.print(Panel(f"subscribed · {esc(tgt)}  —  {stop} to stop",
                                         border_style="cyan"))
                 continue
             if agent:
                 events.append(ev)
             else:
                 tx = ev.get("tx", {})
-                console.print(f"[green]{tx.get('method','?')}[/green] "
-                              f"[bold]{tx.get('status') or '-'}[/bold] "
-                              f"[dim]{tx.get('type') or ''}[/dim] {tx.get('url','')[:90]}")
+                console.print(f"[green]{esc(tx.get('method','?'))}[/green] "
+                              f"[bold]{esc(tx.get('status')) or '-'}[/bold] "
+                              f"[dim]{esc(tx.get('type')) or ''}[/dim] {esc(tx.get('url','')[:90])}")
     except KeyboardInterrupt:
         pass
     if agent:
@@ -2991,12 +2991,12 @@ def cmd_buffer(a):
     if action == "start":
         info = d.buffer_start(a.host, a.port, a.target, maxlen=a.maxlen)
         return emit(a, {"ok": True, **info},
-                    lambda: console.print(f"[green]capturing[/green] {info['target']} "
+                    lambda: console.print(f"[green]capturing[/green] {esc(info['target'])} "
                                           f"[dim](ring of {info['maxlen']})[/dim]"))
     if action == "stop":
         info = d.buffer_stop()
         return emit(a, {"ok": True, **info},
-                    lambda: console.print(f"[green]stopped[/green] {info.get('target') or ''}"
+                    lambda: console.print(f"[green]stopped[/green] {esc(info.get('target')) or ''}"
                                           if info.get("stopped") else
                                           "[yellow]no capture running[/yellow]"))
     info = d.buffer_list(a.max or 50)         # list (0 → default 50 rows)
@@ -3006,13 +3006,13 @@ def cmd_buffer(a):
             console.print("[yellow]no capture running[/yellow] "
                           "(chromectl --daemon buffer start TARGET)")
             return
-        console.print(Rule(f"[bold]{info['count']}[/bold] buffered · {info['target'] or ''}"))
+        console.print(Rule(f"[bold]{info['count']}[/bold] buffered · {esc(info['target']) or ''}"))
         tbl = Table(header_style="bold cyan")
         for col in ("#", "method", "status", "type", "url"):
             tbl.add_column(col)
         for x in info["transactions"]:
-            tbl.add_row(str(x["i"]), x["method"] or "?", str(x["status"] or "-"),
-                        x["type"] or "", (x["url"] or "")[:80])
+            tbl.add_row(str(x["i"]), esc(x["method"]) or "?", str(x["status"] or "-"),
+                        esc(x["type"]) or "", esc((x["url"] or "")[:80]))
         console.print(tbl)
     return emit(a, {"ok": True, **info}, render)
 
@@ -3083,7 +3083,7 @@ def cmd_hook(a):
 
         def render():
             console.print(f"[green]hook added[/green] "
-                          f"{'(stealth) ' if action == 'stealth' else ''}[dim]{ident}[/dim]")
+                          f"{'(stealth) ' if action == 'stealth' else ''}[dim]{esc(ident)}[/dim]")
             if ephemeral:
                 console.print("[yellow]note:[/yellow] this hook lives only for this "
                               "connection — register it inside `run`, or with `--daemon`, "
@@ -3104,15 +3104,15 @@ def _hook_daemon(a, d, action):
         hid = "stealth" if action == "stealth" else getattr(a, "id", None)
         info = d.hook_add(a.host, a.port, source, hook_id=hid)
         return emit(a, {"ok": True, **info}, lambda: console.print(
-            f"[green]hook registered[/green] [bold]{info['id']}[/bold] "
+            f"[green]hook registered[/green] [bold]{esc(info['id'])}[/bold] "
             f"[dim](applied to {info['sessions']} live target(s); auto-applies to new ones)[/dim]"))
     if action == "remove":
         if not getattr(a, "id", None):
             raise UserError("hook remove needs an ID (see: chromectl --daemon hook list)", "bad-args")
         info = d.hook_remove(a.id)
         return emit(a, {"ok": info["removed"], **info}, lambda: console.print(
-            f"[green]removed[/green] {a.id}" if info["removed"]
-            else f"[yellow]no such hook[/yellow] {a.id}"))
+            f"[green]removed[/green] {esc(a.id)}" if info["removed"]
+            else f"[yellow]no such hook[/yellow] {esc(a.id)}"))
     if action == "clear":
         info = d.hook_clear()
         return emit(a, {"ok": True, **info},
@@ -3129,8 +3129,8 @@ def _hook_daemon(a, d, action):
             tbl.add_column(col)
         for h in info["hooks"]:
             src = h["source"].replace("\n", " ")
-            tbl.add_row(h["id"], str(h["sessions"]),
-                        (src[:70] + "…") if len(src) > 70 else src)
+            tbl.add_row(esc(h["id"]), str(h["sessions"]),
+                        (esc(src[:70]) + "…") if len(src) > 70 else esc(src))
         console.print(tbl)
     return emit(a, {"ok": True, **info}, render)
 
@@ -3258,28 +3258,28 @@ def cmd_capture(a):
         by_status[s] = by_status.get(s, 0) + 1
     agent = getattr(a, "json", False)
     if not agent:
-        console.print(Rule(f"[bold]{len(rows)} transactions[/bold] for {page_url}"))
-        console.print("  by type:   " + "  ".join(f"{k}={v}" for k, v in by_type.items()))
-        console.print("  by status: " + "  ".join(f"{k}={v}" for k, v in by_status.items()))
+        console.print(Rule(f"[bold]{len(rows)} transactions[/bold] for {esc(page_url)}"))
+        console.print("  by type:   " + esc("  ".join(f"{k}={v}" for k, v in by_type.items())))
+        console.print("  by status: " + esc("  ".join(f"{k}={v}" for k, v in by_status.items())))
         # render to console
         for r in rows[:a.print]:
             req = r.get("req", {})
-            console.print(Rule(f"[green]{req.get('method','?')}[/green] {req.get('url','')[:80]}",
+            console.print(Rule(f"[green]{esc(req.get('method','?'))}[/green] {esc(req.get('url','')[:80])}",
                                style="dim"))
-            console.print(_record_to_raw(r, a.bodycap))
+            print(_record_to_raw(r, a.bodycap))
 
     # save raw
     if a.out:
         with open(a.out, "w") as f:
             f.write("\n\n".join(_record_to_raw(r, 10 ** 9) for r in rows))
         if not agent:
-            console.print(f"[green]raw dump[/green] ({len(rows)}) → {a.out}")
+            console.print(f"[green]raw dump[/green] ({len(rows)}) → {esc(a.out)}")
     # save HAR
     if a.har:
         with open(a.har, "w") as f:
             json.dump(_build_har(rows, page_url), f, indent=2)
         if not agent:
-            console.print(f"[green]HAR[/green] → {a.har}  "
+            console.print(f"[green]HAR[/green] → {esc(a.har)}  "
                           f"(import into DevTools ▸ Network, or Burp)")
     if agent:
         # bodies are dropped here on purpose: --out/--har carry them, and a full
@@ -3635,15 +3635,15 @@ def cmd_replay(a):
             f.write(res["body"] if isinstance(res["body"], bytes) else res["body"].encode())
 
     def render():
-        console.print(Rule(f"[green]{primary['method']}[/green] {primary['url'][:80]} "
+        console.print(Rule(f"[green]{esc(primary['method'])}[/green] {esc(primary['url'][:80])} "
                            f"[dim]({a.engine})[/dim]"))
         if a.as_:
-            console.print(f"  [cyan]as[/cyan] {a.as_}")
+            console.print(f"  [cyan]as[/cyan] {esc(a.as_)}")
         if res.get("_dropped"):
             console.print(f"  [yellow]dropped (forbidden in fetch):[/yellow] "
-                          f"{', '.join(res['_dropped'])}")
+                          f"{esc(', '.join(res['_dropped']))}")
         if res.get("_note"):
-            console.print(f"  [yellow]{res['_note']}[/yellow]")
+            console.print(f"  [yellow]{esc(res['_note'])}[/yellow]")
         console.print(f"  → [bold]{res['status']}[/bold]  {len(res['body'])} bytes")
         if diff:
             s = diff["status"]
@@ -3651,20 +3651,20 @@ def cmd_replay(a):
                                f"baseline {s[0]} vs replay {s[1]}", style="dim"))
             h = diff["headers"]
             if h["added"]:
-                console.print(f"  [green]+headers[/green] {', '.join(h['added'])}")
+                console.print(f"  [green]+headers[/green] {esc(', '.join(h['added']))}")
             if h["removed"]:
-                console.print(f"  [red]-headers[/red] {', '.join(h['removed'])}")
+                console.print(f"  [red]-headers[/red] {esc(', '.join(h['removed']))}")
             if h["changed"]:
-                console.print(f"  [yellow]~headers[/yellow] {', '.join(h['changed'])}")
+                console.print(f"  [yellow]~headers[/yellow] {esc(', '.join(h['changed']))}")
             b = diff["body"]
             console.print(f"  body: {b['baseline_bytes']} → {b['replay_bytes']} bytes"
                           + ("  [dim](identical)[/dim]" if b["identical"] else ""))
             if b["unified"] and not b["identical"]:
                 console.print(Syntax(b["unified"], "diff", theme="ansi_dark"))
         else:
-            console.print(_fmt_headers(res["headers"]))
-            console.print("--- body ---")
-            console.print(body_text[:a.bodycap] + (
+            print(_fmt_headers(res["headers"]))
+            print("--- body ---")
+            print(body_text[:a.bodycap] + (
                 f"\n… [truncated, {len(body_text)} chars]" if len(body_text) > a.bodycap else ""))
 
     return emit(a, payload, render)
@@ -3739,23 +3739,23 @@ def cmd_seo(a):
     def status(ok, warn=False):
         return "[green]✓[/green]" if ok else ("[yellow]⚠[/yellow]" if warn else "[red]✗[/red]")
 
-    console.print(Rule(f"[bold]SEO audit[/bold] · {r['url']}"))
+    console.print(Rule(f"[bold]SEO audit[/bold] · {esc(r['url'])}"))
     tbl = Table(header_style="bold cyan", show_lines=False)
     tbl.add_column(""); tbl.add_column("check"); tbl.add_column("value", max_width=70)
     title_ok = 30 <= r["titleLen"] <= 60
     tbl.add_row(status(r["titleLen"] > 0, warn=not title_ok),
-                "title", f"{r['title']!r} ({r['titleLen']} chars)")
+                "title", f"{esc(repr(r['title']))} ({r['titleLen']} chars)")
     desc_ok = 70 <= r["descLen"] <= 160
     tbl.add_row(status(r["descLen"] > 0, warn=not desc_ok),
-                "meta description", (f"{r['desc'][:80]!r} ({r['descLen']} chars)" if r["desc"] else "[red]missing[/red]"))
-    tbl.add_row(status(bool(r["canonical"])), "canonical", r["canonical"] or "[red]missing[/red]")
+                "meta description", (f"{esc(repr(r['desc'][:80]))} ({r['descLen']} chars)" if r["desc"] else "[red]missing[/red]"))
+    tbl.add_row(status(bool(r["canonical"])), "canonical", esc(r["canonical"]) or "[red]missing[/red]")
     noindex = (r["robots"] or "").lower().find("noindex") >= 0
     tbl.add_row(status(not noindex, warn=noindex), "robots meta",
-                (f"[red]{r['robots']}[/red]" if noindex else (r["robots"] or "(none = indexable)")))
-    tbl.add_row(status(bool(r["viewport"])), "viewport", r["viewport"] or "[red]missing[/red]")
-    tbl.add_row(status(bool(r["lang"])), "html lang", r["lang"] or "[yellow]not set[/yellow]")
+                (f"[red]{esc(r['robots'])}[/red]" if noindex else (esc(r["robots"]) or "(none = indexable)")))
+    tbl.add_row(status(bool(r["viewport"])), "viewport", esc(r["viewport"]) or "[red]missing[/red]")
+    tbl.add_row(status(bool(r["lang"])), "html lang", esc(r["lang"]) or "[yellow]not set[/yellow]")
     tbl.add_row(status(r["headings"]["h1"] == 1, warn=r["headings"]["h1"] != 1),
-                "H1", f"{r['headings']['h1']}× " + (f"→ {r['h1'][0][:60]!r}" if r["h1"] else "") +
+                "H1", f"{r['headings']['h1']}× " + (f"→ {esc(repr(r['h1'][0][:60]))}" if r["h1"] else "") +
                 f"   (h2={r['headings']['h2']}, h3={r['headings']['h3']})")
     alt_ok = r["imgsNoAlt"] == 0
     tbl.add_row(status(alt_ok, warn=not alt_ok), "image alt",
@@ -3768,14 +3768,14 @@ def cmd_seo(a):
     og_ok = bool(r["og"]["title"] and r["og"]["description"] and r["og"]["image"])
     tbl.add_row(status(og_ok, warn=not og_ok), "Open Graph",
                 "title/desc/image " + ("all present" if og_ok else "incomplete") +
-                (f"  img={r['og']['image'][:40]}" if r["og"]["image"] else ""))
+                (f"  img={esc(r['og']['image'][:40])}" if r["og"]["image"] else ""))
     tw_ok = bool(r["twitter"]["card"])
-    tbl.add_row(status(tw_ok, warn=not tw_ok), "Twitter card", r["twitter"]["card"] or "[yellow]none[/yellow]")
+    tbl.add_row(status(tw_ok, warn=not tw_ok), "Twitter card", esc(r["twitter"]["card"]) or "[yellow]none[/yellow]")
     sd_ok = bool(r["jsonld"])
     tbl.add_row(status(sd_ok, warn=not sd_ok), "structured data (JSON-LD)",
-                (", ".join(map(str, r["jsonld"])) if r["jsonld"] else "[yellow]none[/yellow]"))
+                (esc(", ".join(map(str, r["jsonld"]))) if r["jsonld"] else "[yellow]none[/yellow]"))
     if r["hreflang"]:
-        tbl.add_row("[green]✓[/green]", "hreflang", ", ".join(h["lang"] for h in r["hreflang"]))
+        tbl.add_row("[green]✓[/green]", "hreflang", esc(", ".join(h["lang"] for h in r["hreflang"])))
     console.print(tbl)
 
 
@@ -3793,7 +3793,7 @@ def cmd_console(a):
         return arg.get("description", arg.get("type", "?"))
 
     if not quiet:
-        console.print(Panel(f"console on {t.get('url', t['id'])}  —  Ctrl-C to stop",
+        console.print(Panel(f"console on {esc(t.get('url', t['id']))}  —  Ctrl-C to stop",
                             border_style="cyan"))
     try:
         c.call("Runtime.enable")
@@ -3810,14 +3810,16 @@ def cmd_console(a):
                     collected.append({"kind": "console", "level": typ, "text": text})
                     if not quiet:
                         color = lvl_color.get(typ, "white")
-                        console.print(f"[{color}]console.{typ}[/{color}] {text}")
+                        console.print(f"[{color}]console.{esc(typ)}[/{color}] {esc(text)}",
+                                      soft_wrap=True)
                 elif method == "Runtime.exceptionThrown":
                     ex = p.get("exceptionDetails", {})
                     desc = ex.get("exception", {}).get("description") or ex.get("text", "")
                     collected.append({"kind": "exception", "level": "error", "text": desc})
                     if not quiet:
                         console.print(f"[bold red]UNCAUGHT[/bold red] "
-                                      f"{desc.splitlines()[0] if desc else ''}")
+                                      f"{esc(desc.splitlines()[0]) if desc else ''}",
+                                      soft_wrap=True)
                 elif method == "Log.entryAdded":
                     e = p.get("entry", {})
                     collected.append({"kind": "log", "level": e.get("level", "log"),
@@ -3825,8 +3827,9 @@ def cmd_console(a):
                                       "url": e.get("url", "")})
                     if not quiet:
                         color = lvl_color.get(e.get("level", "log"), "white")
-                        console.print(f"[{color}]{e.get('source','')}/{e.get('level','')}[/{color}] "
-                                      f"{e.get('text','')}  [dim]{e.get('url','')}[/dim]")
+                        console.print(f"[{color}]{esc(e.get('source',''))}/{esc(e.get('level',''))}[/{color}] "
+                                      f"{esc(e.get('text',''))}  [dim]{esc(e.get('url',''))}[/dim]",
+                                      soft_wrap=True)
             pending = []
             if a.max and time.time() - started > a.max:
                 break
@@ -3858,7 +3861,7 @@ def cmd_watch(a):
     reqs, records = {}, []
     if not quiet:
         stop = f"{a.max}s" if a.max else "Ctrl-C"
-        console.print(Panel(f"live network on {t.get('url', t['id'])}  —  {stop} to stop",
+        console.print(Panel(f"live network on {esc(t.get('url', t['id']))}  —  {stop} to stop",
                             border_style="cyan"))
     try:
         c.call("Network.enable")
@@ -3884,14 +3887,14 @@ def cmd_watch(a):
                 if not quiet:
                     color = "green" if status < 300 else "yellow" if status < 400 else "red"
                     console.print(f"[{color}]{status}[/{color}] [dim]{rtype:11}[/dim] "
-                                  f"{resp.get('url','')[:90]}")
+                                  f"{esc(resp.get('url','')[:90])}")
             elif method == "Network.loadingFailed":
                 url = reqs.get(p["requestId"], {}).get("url", "")
                 records.append({"status": None, "type": p.get("type", ""), "url": url,
                                 "error": p.get("errorText", "")})
                 if not quiet:
                     console.print(f"[red]ERR[/red] [dim]{p.get('type',''):11}[/dim] "
-                                  f"{url[:90]} [red]{p.get('errorText','')}[/red]")
+                                  f"{esc(url[:90])} [red]{esc(p.get('errorText',''))}[/red]")
     except KeyboardInterrupt:
         if not quiet:
             console.print("\n[dim]stopped[/dim]")
@@ -3923,7 +3926,7 @@ def _history_move(a, delta):
         url = target_entry.get("url", "")
         word = "back" if delta < 0 else "forward"
         return emit(a, {"ok": True, "url": url, "index": want, "entries": len(entries)},
-                    lambda: console.print(f"[green]{word}[/green] → {url}"))
+                    lambda: console.print(f"[green]{word}[/green] → {esc(url)}"))
     finally:
         c.close()
 
@@ -3953,7 +3956,7 @@ def cmd_reload(a):
                 break
         return emit(a, {"ok": True, "url": t.get("url", ""), "hard": bool(a.hard),
                         "loaded": loaded},
-                    lambda: console.print(f"[green]reloaded[/green] {t.get('url','')}"
+                    lambda: console.print(f"[green]reloaded[/green] {esc(t.get('url',''))}"
                                           f" {'(loaded)' if loaded else '(load not confirmed)'}"))
     finally:
         c.close()
@@ -3997,16 +4000,16 @@ def cmd_storage(a):
         if a.get:
             val = _storage_eval(c, f"{area}.getItem({json.dumps(a.get)})")
             return emit(a, {"ok": True, "area": area, "key": a.get, "value": val},
-                        lambda: console.print(val if val is not None else "[dim]null[/dim]"))
+                        lambda: print(val) if val is not None else console.print("[dim]null[/dim]"))
         items = _storage_eval(c, f"Object.fromEntries(Object.entries({area}))") or {}
 
         def render():
             if changed:
-                console.print(f"[green]updated[/green] {area}: {', '.join(changed)}")
-            tbl = Table(title=f"{area} · {t.get('url','')[:50]}", header_style="bold cyan")
+                console.print(f"[green]updated[/green] {area}: {esc(', '.join(changed))}")
+            tbl = Table(title=f"{area} · {esc(t.get('url','')[:50])}", header_style="bold cyan")
             tbl.add_column("key"); tbl.add_column("value", max_width=60)
             for k, v in items.items():
-                tbl.add_row(k, str(v)[:60])
+                tbl.add_row(esc(k), esc(str(v)[:60]))
             console.print(tbl)
             console.print(f"[dim]{len(items)} keys[/dim]")
 
@@ -4065,7 +4068,7 @@ def _auth_save(a):
 
     def render():
         console.print(f"[green]saved[/green] {len(cookies)} cookies, "
-                      f"{len(origins)} origin(s) → {a.file}")
+                      f"{len(origins)} origin(s) → {esc(a.file)}")
         console.print("[yellow]note:[/yellow] this file is a live login. Treat it like a password.")
 
     return emit(a, {"ok": True, "file": os.path.abspath(a.file), "cookies": len(cookies),
@@ -4194,12 +4197,12 @@ def cmd_a11y(a):
         kept = kept[:a.max]
 
     def render():
-        console.print(f"[bold]accessibility tree[/bold] [dim]{t.get('url','')[:70]}[/dim]")
+        console.print(f"[bold]accessibility tree[/bold] [dim]{esc(t.get('url','')[:70])}[/dim]")
         for k in kept:
             pad = "  " * min(k["depth"], 12)
-            name = f" [white]{k['name'][:60]!r}[/white]" if k["name"] else ""
-            val = f" [dim]= {str(k['value'])[:30]}[/dim]" if k["value"] not in (None, "") else ""
-            console.print(f"{pad}[cyan]{k['role']}[/cyan]{name}{val}")
+            name = f" [white]{esc(repr(k['name'][:60]))}[/white]" if k["name"] else ""
+            val = f" [dim]= {esc(str(k['value'])[:30])}[/dim]" if k["value"] not in (None, "") else ""
+            console.print(f"{pad}[cyan]{esc(k['role'])}[/cyan]{name}{val}")
         console.print(f"[dim]{len(kept)} nodes[/dim]")
 
     for k in kept:
@@ -4246,7 +4249,7 @@ def cmd_intercept(a):
         c.call("Fetch.enable", {"patterns": patterns})
         if not quiet:
             stop = f"{a.max}s" if a.max else "Ctrl-C"
-            console.print(Panel(f"intercepting on {t.get('url', t['id'])}  —  {stop} to stop",
+            console.print(Panel(f"intercepting on {esc(t.get('url', t['id']))}  —  {stop} to stop",
                                 border_style="cyan"))
         started = time.time()
         while True:
@@ -4294,8 +4297,8 @@ def cmd_intercept(a):
             log.append({"action": action, "url": url, "detail": detail})
             if not quiet and action != "continue":
                 color = {"block": "red", "stub": "yellow", "headers": "cyan"}[action]
-                console.print(f"[{color}]{action:8}[/{color}] {url[:90]} "
-                              f"[dim]{detail}[/dim]")
+                console.print(f"[{color}]{action:8}[/{color}] {esc(url[:90])} "
+                              f"[dim]{esc(detail)}[/dim]")
     except KeyboardInterrupt:
         if not quiet:
             console.print("\n[dim]stopped[/dim]")
@@ -4334,7 +4337,7 @@ def cmd_download(a):
         if a.url:
             c.call("Page.navigate", {"url": a.url})
         if not quiet:
-            console.print(Panel(f"downloads → {outdir}  —  waiting up to {a.wait}s",
+            console.print(Panel(f"downloads → {esc(outdir)}  —  waiting up to {a.wait}s",
                                 border_style="cyan"))
         deadline = time.time() + a.wait
         while time.time() < deadline:
@@ -4348,7 +4351,7 @@ def cmd_download(a):
             if method == "Browser.downloadWillBegin":
                 seen[p["guid"]] = p.get("suggestedFilename", p["guid"])
                 if not quiet:
-                    console.print(f"[cyan]start[/cyan] {seen[p['guid']]}")
+                    console.print(f"[cyan]start[/cyan] {esc(seen[p['guid']])}")
             elif method == "Browser.downloadProgress" and p.get("state") in ("completed", "canceled"):
                 name = seen.get(p["guid"], p["guid"])
                 # allowAndName stores the file under its guid, not its display name
@@ -4364,7 +4367,7 @@ def cmd_download(a):
                              "bytes": int(p.get("receivedBytes") or 0)})
                 if not quiet:
                     color = "green" if p["state"] == "completed" else "red"
-                    console.print(f"[{color}]{p['state']}[/{color}] {name}")
+                    console.print(f"[{color}]{p['state']}[/{color}] {esc(name)}")
                 if not a.all:
                     break
     finally:
@@ -4428,7 +4431,7 @@ def cmd_skill(a):
         f.write(text)
 
     def render():
-        console.print(f"[green]installed[/green] skill → {dest}")
+        console.print(f"[green]installed[/green] skill → {esc(dest)}")
         console.print("[dim]agents that read this directory will pick it up next session[/dim]")
 
     return emit(a, {"ok": True, "path": dest, "chars": len(text)}, render)
@@ -4555,7 +4558,7 @@ def cmd_client(a):
 
         def render():
             if installed:
-                console.print(f"[green]fast client installed[/green] → {bin_path}")
+                console.print(f"[green]fast client installed[/green] → {esc(bin_path)}")
             else:
                 console.print("[yellow]fast client not installed[/yellow] "
                               "(chromectl-py client install)")
@@ -4572,7 +4575,7 @@ def cmd_client(a):
             os.remove(bin_path)
             removed = True
         return emit(a, {"ok": True, "removed": removed},
-                    lambda: console.print(f"[green]removed[/green] {bin_path}" if removed
+                    lambda: console.print(f"[green]removed[/green] {esc(bin_path)}" if removed
                                           else "[yellow]nothing to remove[/yellow]"))
 
     # install
@@ -4614,7 +4617,7 @@ def cmd_client(a):
     os.chmod(bin_path, 0o755)
 
     def render():
-        console.print(f"[green]installed fast client[/green] → {bin_path} [dim]({source})[/dim]")
+        console.print(f"[green]installed fast client[/green] → {esc(bin_path)} [dim]({source})[/dim]")
         if _client_on_path():
             console.print("[dim]calls to [cyan]chromectl[/cyan] now go through the daemon "
                           "(falling back to chromectl-py automatically)[/dim]")

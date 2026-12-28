@@ -363,7 +363,6 @@ def test_e2_links_sees_shadow_dom(jcli, tab, repros):
     assert [link["href"] for link in got] == ["https://example.com/pay"]
 
 
-@gap("E3", 1)
 @pytest.mark.parametrize("name", ["brackets.html", "markup-crash.html"])
 def test_e3_text_prints_the_page_text_as_it_is(cli, jcli, tab, repros, name):
     tid = tab(f"{repros}/{name}")
@@ -372,7 +371,6 @@ def test_e3_text_prints_the_page_text_as_it_is(cli, jcli, tab, repros, name):
     assert p.stdout.strip() == value(jcli, tid, "document.body.innerText").strip()
 
 
-@gap("E3", 1)
 @pytest.mark.parametrize("command,expected", [
     (["links"], "closing tag [/b] link"),
     (["snapshot"], "use [/b]"),
@@ -395,7 +393,26 @@ def test_e3_no_command_reads_page_data_as_markup(cli, tab, repros, command, expe
     assert expected in p.stdout
 
 
-@gap("E3", 1)
+@pytest.mark.parametrize("command", [
+    "list", "goto {t} {u}#2", "reload {t}", "back {t}", "seo {t}", "html {t}", "text {t}",
+    "hover {t} --text 'use [/b]'", "fill {t} [/b] --selector input", "type {t} [/b] --selector input",
+    "emulate {t} --ua [/b]", "watch {t} --max 0.5", "console {t} --max 0.5", "intercept {t} --block '*[/b]*' --max 0.5",
+    "capture --attach {t} --reload --max 2 --quiet 0.3", "perf --attach {t} --wait 0.5",
+    "download {t} --wait 0.3", "storage {t}", "cookies {t}", "raw {t} Page.getFrameTree",
+    "run --target {t} --step 'eval document.title'",
+])
+def test_e3_a_url_and_title_with_brackets_break_no_command(cli, tab, repros, command):
+    """Every one of these prints the tab's URL, its title, or a word of the user's."""
+    import shlex
+    url = f"{repros}/markup-crash.html?q=[/b]"
+    tid = tab(url)
+    cli("eval", tid, "document.title = 'title [/b]'; history.pushState(1, '', '#a'); "
+                     "document.body.append(document.createElement('input'))", "--json")
+    p = cli(*[w.format(t=tid, u=url) if "{" in w else w for w in shlex.split(command)])
+    assert "Traceback" not in p.stderr and "MarkupError" not in p.stderr, p.stderr[-500:]
+    assert p.returncode == 0 or command.startswith("download"), p.stdout + p.stderr
+
+
 def test_e3_console_and_errors_keep_their_brackets(cli, tab, repros):
     tid = tab(f"{repros}/markup-crash.html")
     cli("eval", tid, "console.log('from [/b] the [pdf] page')", "--json")
