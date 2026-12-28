@@ -1,0 +1,27 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>late</title>
+<button id="w">Worker</button>
+<button id="f">Frame</button>
+<pre id="out">none</pre>
+<script>
+  let runs = 0;
+  document.getElementById('w').onclick = () => {
+    runs += 1;
+    const id = runs;
+    const wk = new Worker('/net_worker.js');
+    wk.onmessage = e => {
+      document.getElementById('out').textContent = 'worker:' + id + ':' + e.data;
+    };
+    wk.postMessage('go');
+  };
+  document.getElementById('f').onclick = () => {
+    const fr = document.createElement('iframe');
+    fr.width = 200; fr.height = 100;
+    fr.src = location.href
+      .replace('127.0.0.1', 'localhost')
+      .replace('net_late.html', 'net_frame_child.html');
+    fr.onload = () => { document.title = 'frame loaded'; };
+    document.body.append(fr);
+  };
+</script>

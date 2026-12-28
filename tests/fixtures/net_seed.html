@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>seed</title>
+<h1>seed page</h1>
+<script>
+  fetch('/data.json?done=1')
+    .then(r => r.text())
+    .then(() => { document.title = 'seeded'; });
+</script>

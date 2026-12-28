@@ -1775,48 +1775,61 @@ def wait_url(pg, sub, timeout_ms):
 
 
 class NetworkTracker:
-    """Counts in-flight requests from Network events. Enable *before* navigating."""
+    """Compatibility shim: in-flight state lives on the connection, fed by its reader."""
 
     IGNORE = {"WebSocket", "EventSource"}
 
     def __init__(self, pg):
         self.pg = pg
-        pg.enable("Network")
-        self.inflight = set()
-        self.last = time.time()
+        pg.c.start_network(wait=True)
+        self.c = pg.c
+
+    @property
+    def inflight(self):
+        return self.c.tracker.inflight
 
     def feed(self, m):
-        meth = m.get("method", "")
-        if not meth.startswith("Network."):
-            return
-        p = m.get("params", {})
-        rid = p.get("requestId")
-        if meth == "Network.requestWillBeSent":
-            if p.get("type") not in self.IGNORE:
-                self.inflight.add(rid)
-            self.last = time.time()
-        elif meth in ("Network.loadingFinished", "Network.loadingFailed"):
-            self.inflight.discard(rid)     # an id we never saw start still counts as activity
-            self.last = time.time()
-        elif meth == "Network.responseReceived":
-            self.last = time.time()
+        self.c.tracker.feed(m)
 
     def idle(self, idle_ms):
-        return not self.inflight and (time.time() - self.last) * 1000 >= idle_ms
+        return self.c.tracker.idle(idle_ms)
 
 
-def wait_network_idle(pg, timeout_ms, idle_ms=500, tracker=None, on_event=None):
-    tr = tracker or NetworkTracker(pg)
+def wait_network_idle(pg, timeout_ms, idle_ms=500, tracker=None, on_event=None, on_tick=None):
+    """Wait until the connection tracker has had nothing in flight for `idle_ms`."""
+    c = pg.c
+    c.start_network()
+    if tracker is None:
+        tr = c.tracker
+    elif isinstance(tracker, NetworkTracker):
+        tr = tracker.c.tracker
+    else:
+        tr = tracker
     deadline = time.time() + timeout_ms / 1000
-    for m in pg.events(deadline):
-        if m is not None:
-            tr.feed(m)
-            if on_event:
-                on_event(m)
+    next_tick = 0.0
+    while True:
+        now = time.time()
+        if on_tick is not None and now >= next_tick:
+            try:
+                on_tick()
+            except Exception:
+                pass
+            next_tick = now + 0.25
         if tr.idle(idle_ms):
             return
+        if now >= deadline:
+            break
+        m = c.next(min(0.05, max(0.0, deadline - now)))
+        if isinstance(m, dict) and "__error__" in m:
+            raise ConnectionError(m["__error__"])
+        if m is not None and on_event:
+            on_event(m)
     if not tr.idle(idle_ms):
-        raise DomError(f"timeout waiting for network idle ({len(tr.inflight)} request(s) in flight)")
+        urls = tr.busy_with(5)
+        detail = f"{tr.count} request(s) in flight" if tr.count else "the page keeps sending requests"
+        if urls:
+            detail += ": " + ", ".join(urls)
+        raise DomError(f"timeout waiting for network idle ({detail})", "timeout", inflight=urls)
 
 
 # --------------------------------------------------------------------------

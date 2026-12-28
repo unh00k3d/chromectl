@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>sse</title>
+<h1>events</h1>
+<pre id="out">0</pre>
+<script>
+  let n = 0;
+  const es = new EventSource('/sse');
+  es.onmessage = () => { n += 1; document.getElementById('out').textContent = String(n); };
+</script>

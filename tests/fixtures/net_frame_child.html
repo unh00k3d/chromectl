@@ -1,0 +1,9 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>frame child</title>
+<h1>child</h1>
+<script>
+  fetch('/data.json?from=iframe')
+    .then(r => r.text())
+    .then(t => { document.title = 'child:' + t.length; });
+</script>

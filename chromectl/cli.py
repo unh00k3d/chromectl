@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 
 import websocket  # websocket-client
 
-from . import dom, png, reading, session
+from . import dom, netlog, png, reading, session
 from .session import CDP, CDPError, CDPTimeout
 
 # Lazy rich. Importing rich costs ~30-40ms and is only ever needed to render for
@@ -1382,7 +1382,7 @@ def cmd_goto(a):
         deadline = c.begun + a.timeout + TIMEOUT_MARGIN
         c.deadline = deadline
         remaining_ms = lambda: max(0.0, (deadline - time.time()) * 1000)
-        tracker = dom.NetworkTracker(pg) if a.wait == "networkidle" else None   # before navigating
+        c.start_network(wait=(a.wait == "networkidle"))     # before navigating
         nav = c.call("Page.navigate", {"url": a.url})
         why = nav.get("errorText")
         if why == "net::ERR_HTTP_RESPONSE_CODE_FAILURE":
@@ -1409,8 +1409,6 @@ def cmd_goto(a):
                                 loaded = True
                                 break
                     continue
-                if tracker:
-                    tracker.feed(m)
                 if m.get("method") == want:
                     loaded = True
                     break
@@ -1421,12 +1419,17 @@ def cmd_goto(a):
                "status": status, "sameDocument": same_doc}
         if why:
             out["error"] = why
-        if tracker and loaded:
-            try:
-                dom.wait_network_idle(pg, remaining_ms(), tracker=tracker)
-                out["networkIdle"] = True
-            except dom.DomError:
+        if a.wait == "networkidle":
+            if loaded:
+                try:
+                    dom.wait_network_idle(pg, remaining_ms())
+                    out["networkIdle"] = True
+                except dom.DomError as e:
+                    out["networkIdle"] = False
+                    out["inflight"] = getattr(e, "extra", {}).get("inflight") or c.tracker.busy_with(5)
+            else:
                 out["networkIdle"] = False
+                out["inflight"] = c.tracker.busy_with(5)
         try:
             if a.wait_for_text:
                 dom.wait_text(pg, a.wait_for_text, False, remaining_ms())
@@ -1443,16 +1446,25 @@ def cmd_goto(a):
         obs = _report(c, out)
 
         def render():
-            state = ("(same document)" if same_doc else
-                     "(loaded)" if loaded else "(load not confirmed)")
+            if same_doc:
+                state = "(same document)"
+            elif not loaded:
+                state = "(load not confirmed)"
+            elif out.get("networkIdle") is False:
+                state = "(loaded, network still busy)"
+            else:
+                state = "(loaded)"
             console.print(f"[green]navigated[/green] {esc(t.get('url', ''))} → {esc(a.url)} "
                           f"{state}{_http_note(status)}")
+            if out.get("inflight"):
+                console.print(f"[dim]still in flight: {esc(', '.join(out['inflight']))}[/dim]")
             if out.get("hint"):
                 console.print(f"[dim]{out['hint']}[/dim]")
             _render_report(obs)
 
         return emit(a, out, render)
     finally:
+        _note_inflight(c, t)
         c.deadline = None
         try:
             pg.close()
@@ -1516,6 +1528,7 @@ def cmd_eval(a):
         expr = " ".join(js)
     c, t = connect(a.host, a.port, a.target)
     _apply_dialog_policy(c, a)
+    c.start_network()
     try:
         val = _eval_value(c, expr)
         _note_session(c.take_observations())
@@ -1528,6 +1541,7 @@ def cmd_eval(a):
 
         return emit(a, val, render)
     finally:
+        _note_inflight(c, t)
         c.close()
 
 
@@ -1833,6 +1847,7 @@ def _dom_error(e):
 
 def cmd_press(a):
     pg, t = _dom_page(a)
+    pg.c.start_network()
     try:
         if a.selector:
             try:
@@ -1853,11 +1868,13 @@ def cmd_press(a):
 
         return emit(a, out, render)
     finally:
+        _note_inflight(pg.c, t)
         _dom_close(pg)
 
 
 def cmd_type(a):
     pg, t = _dom_page(a)
+    pg.c.start_network()
     try:
         try:
             if a.selector:
@@ -1888,6 +1905,7 @@ def cmd_type(a):
 
         return emit(a, out, render)
     finally:
+        _note_inflight(pg.c, t)
         _dom_close(pg)
 
 
@@ -1962,6 +1980,8 @@ def cmd_heapsnapshot(a):
                     continue
                 if "__error__" in m:
                     raise ConnectionError(m["__error__"])
+                if m.get("sessionId"):
+                    continue                    # a child session's page-level events
                 if m.get("method") == "HeapProfiler.addHeapSnapshotChunk":
                     chunks.append(m["params"]["chunk"])
                 elif m.get("id") == mid:
@@ -2128,12 +2148,28 @@ def cmd_wait(a):
                 dom.wait_url(pg, a.url, timeout_ms)
             elif a.network_idle:
                 what = "network idle"
-                dom.wait_network_idle(pg, timeout_ms)
+                seeds = _read_net_file(t)
+                pg.c.start_network(wait=True)
+                if any("target" in e for e in seeds):
+                    pg.c.wait_children()
+                tr = pg.c.tracker
+                tr.seed(seeds)
+                deadline = pg.c.deadline or (time.time() + timeout_ms / 1000)
+                remaining_ms = max(0.0, (deadline - TIMEOUT_MARGIN - time.time()) * 1000)
+                dom.wait_network_idle(pg, remaining_ms,
+                                      on_tick=lambda: _resource_check(pg.c, tr))
+                _write_net_file(t, pg.c)
             else:
                 raise UserError("specify --selector / --text / --url / --network-idle", "bad-args")
         except dom.DomError as e:
-            kind = "bad-args" if isinstance(e, dom.JSError) else "timeout"
-            raise UserError(f"timeout waiting for {what}" if kind == "timeout" else str(e), kind)
+            if isinstance(e, dom.JSError):
+                raise UserError(str(e), "bad-args")
+            if a.network_idle:
+                left = [e_["url"] for e_ in pg.c.tracker.seeded_entries()]
+                note = ("; started by an earlier command, so its end may have been missed: "
+                        + ", ".join(left[:5])) if left else ""
+                raise UserError(str(e) + note, "timeout", **getattr(e, "extra", {}))
+            raise UserError(f"timeout waiting for {what}", "timeout")
         url = pg.url()
     finally:
         pg.c.deadline = None
@@ -2186,6 +2222,7 @@ def cmd_fillform(a):
 
     pg, t = _dom_page(a)
     c = pg.c
+    c.start_network()
     _limit(c, a.timeout)
     timeout_ms = a.timeout * 1000
     report, obs = {}, {"dialogs": [], "opened": [], "navigated": False}
@@ -2208,6 +2245,7 @@ def cmd_fillform(a):
         report = {"fields": results, "submitted": submitted, "url": url}
         obs = _report(c, report)
     finally:
+        _note_inflight(c, t)
         c.deadline = None
         _dom_close(pg)
 
@@ -2633,6 +2671,8 @@ def cmd_lighthouse(a):
 
 # ---- Tier 2: element interaction (native CDP engine, chromectl/dom.py) ----
 SNAP_DIR = os.path.expanduser("~/.chromectl/snaps")
+NET_DIR = os.path.expanduser("~/.chromectl/net")
+NET_TTL = 60.0                                  # seeds older than this are ignored
 
 
 def _snap_file(a, target_id):
@@ -2671,6 +2711,114 @@ def _dom_close(pg):
         pg.close()
     finally:
         pg.c.close()
+
+
+def _net_file(target_id):
+    """Where in-flight requests of a tab are remembered for `wait --network-idle`."""
+    safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in str(target_id))
+    return os.path.join(NET_DIR, f"{safe}.json")
+
+
+def _write_net_file(t, c):
+    ents = c.tracker.entries()
+    path = _net_file(t["id"])
+    if not ents:
+        with contextlib.suppress(OSError):
+            os.unlink(path)
+        return
+    try:
+        os.makedirs(NET_DIR, exist_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w") as f:
+            json.dump({"entries": ents}, f)
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _read_net_file(t):
+    try:
+        with open(_net_file(t["id"])) as f:
+            data = json.load(f)
+    except (OSError, ValueError, TypeError):
+        return []
+    entries = data.get("entries") if isinstance(data, dict) else data
+    if not isinstance(entries, list):
+        return []
+    now = time.time()
+    out = []
+    for e in entries:
+        if not isinstance(e, dict):
+            continue
+        rid, url, ts = e.get("requestId"), e.get("url"), e.get("time")
+        if not isinstance(rid, str) or not isinstance(url, str) or not url:
+            continue
+        if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+            continue
+        ts = float(ts)
+        if now - ts > NET_TTL or ts > now + 5:
+            continue
+        target, answered = e.get("target"), e.get("answered")
+        out.append({"requestId": rid, "url": url, "type": str(e.get("type") or ""), "time": ts,
+                    **({"target": target} if isinstance(target, str) else {}),
+                    **({"answered": answered} if type(answered) in (int, float) else {})})
+    return out
+
+
+def _note_inflight(c, t):
+    """Remember what is still in flight when an acting command ends (D4).
+
+    Nobody can tell later whether a fetch() ended when the page does not read its body, so
+    give one that was just sent a moment to be answered while we are here to see it."""
+    if not getattr(c, "_pooled", False):
+        end = time.time() + 0.3
+        while c.tracker.unanswered_fetches() and time.time() < end:
+            time.sleep(0.01)
+    _write_net_file(t, c)
+
+
+# Resource timing is kept per document, so ask every frame this one can reach. A frame in
+# another process, or a worker, is asked in its own session.
+RESOURCE_ENTRIES_JS = r"""(() => {
+  const out = [];
+  const visit = w => {
+    let p;
+    try { p = w.performance; p.timeOrigin; } catch (e) { return; }      // another origin
+    const origin = p.timeOrigin / 1000;
+    for (const e of p.getEntriesByType('resource'))
+      if (e.responseEnd > 0) out.push([e.name, origin + e.startTime / 1000]);
+    for (let i = 0; i < (w.length || 0); i++) visit(w[i]);
+  };
+  visit(globalThis);
+  return [performance.timeOrigin / 1000, out];
+})()"""
+
+
+def _resource_check(c, tr):
+    """Drop seeded in-flight entries that resource timing already reports as complete, and
+    those of documents, frames and workers that are gone."""
+    seeds = tr.seeded_entries()
+    if not seeds:
+        return
+    origin, done = None, []
+    targets = {info["targetId"]: sid for sid, info in list(c.children.items())}
+    for target in {None, *(ent.get("target") for ent in seeds)}:
+        if target is not None and target not in targets:
+            continue
+        try:
+            r = c.call("Runtime.evaluate", {"expression": RESOURCE_ENTRIES_JS, "returnByValue": True},
+                       session_id=targets.get(target), timeout=2)
+            began, entries = r["result"]["value"]
+        except (CDPError, CDPTimeout, KeyError, TypeError, ValueError):
+            continue
+        done += entries
+        if target is None:
+            origin = began
+    for ent in seeds:
+        old = origin is not None and ent["time"] < origin - 0.05
+        gone = ent.get("target") and ent["target"] not in targets
+        if old or gone or any(name == ent["url"] and start >= ent["time"] - 0.05 for name, start in done):
+            tr.remove(ent["requestId"])
 
 
 def _locate(pg, a, t):
@@ -2878,6 +3026,7 @@ def _mouse_modifiers(a):
 def _pointer_cmd(a, verb, past, key, loc_fn, at_fn):
     pg, t = _dom_page(a)
     c = pg.c
+    c.start_network()
     _limit(c, a.timeout)
     try:
         mods = _mouse_modifiers(a)
@@ -2920,6 +3069,7 @@ def _pointer_cmd(a, verb, past, key, loc_fn, at_fn):
 
         return emit(a, out, render)
     finally:
+        _note_inflight(c, t)
         c.deadline = None
         _dom_close(pg)
 
@@ -2942,6 +3092,7 @@ def cmd_fill(a):
     value = " ".join(a.value)
     pg, t = _dom_page(a)
     c = pg.c
+    c.start_network()
     _limit(c, a.timeout)
     try:
         loc, refound = _locate(pg, a, t)
@@ -2970,6 +3121,7 @@ def cmd_fill(a):
             _render_report(obs)
         return emit(a, out, render)
     finally:
+        _note_inflight(c, t)
         c.deadline = None
         _dom_close(pg)
 
@@ -3520,7 +3672,8 @@ def _build_har(records, page_url):
             content["text"] = body
             if r.get("b64"):
                 content["encoding"] = "base64"
-        entries.append({
+        location = netlog._header(respH, "location") or netlog._header(resp.get("headers"), "location")
+        entry = {
             "startedDateTime": r.get("wallTime", ""),
             "time": 0,
             "request": {
@@ -3540,12 +3693,20 @@ def _build_har(records, page_url):
                 "httpVersion": "HTTP/2",
                 "headers": [{"name": k, "value": str(v)} for k, v in respH.items()],
                 "cookies": [], "content": content,
-                "redirectURL": respH.get("location", ""),
+                "redirectURL": r.get("redirectURL") or location or "",
                 "headersSize": -1, "bodySize": content["size"],
             },
             "cache": {},
             "timings": {"send": 0, "wait": 0, "receive": 0},
-        })
+        }
+        ws = r.get("wsMessages")
+        if ws:
+            first = min(m.get("time", 0) for m in ws)
+            entry["_webSocketMessages"] = [
+                {"type": m["type"], "time": round(m.get("time", 0) - first, 6),
+                 "opcode": m.get("opcode", 1), "data": m.get("data", "")}
+                for m in ws]
+        entries.append(entry)
     return {"log": {"version": "1.2",
                     "creator": {"name": "cdp.py", "version": "1.0"},
                     "pages": [{"startedDateTime": "", "id": "page_1",
@@ -3776,50 +3937,41 @@ def cmd_capture(a):
         c = CDP(_target_ws(t))
         page_url = a.url
 
-    records = {}          # requestId -> record
-    body_reqs = {}        # getResponseBody call id -> requestId
-    loaded = {"v": a.attach and not a.reload}   # in attach mode w/o reload, don't wait for load
+    body_reqs = {}          # getResponseBody call id -> record
+    loaded = {"v": a.attach and not a.reload}   # attach w/o reload: don't wait for load
     fetch_bodies = not a.no_bodies
+    activity = {"last": time.time()}
 
-    def rec(rid):
-        return records.setdefault(rid, {})
+    def on_body(rec, sid):
+        if not fetch_bodies:
+            return
+        bid = c.send("Network.getResponseBody", {"requestId": rec["requestId"]}, session_id=sid)
+        body_reqs[bid] = rec
+
+    log = netlog.RequestLog(on_body=on_body, main_frame_id=t.get("id"))
 
     def handle(m):
         if "__error__" in m:
             raise ConnectionError(m["__error__"])
         mid = m.get("id")
         if mid is not None:                     # a response (to a body fetch)
-            rid = body_reqs.pop(mid, None)
-            if rid and "result" in m:
-                r = records.get(rid)
-                if r:
-                    r["body"] = m["result"]["body"]
-                    r["b64"] = m["result"]["base64Encoded"]
-            elif rid:
-                records.get(rid, {})["bodyErr"] = m.get("error", {}).get("message", "?")
+            rec = body_reqs.pop(mid, None)
+            if rec is not None:
+                if "result" in m:
+                    rec["body"] = m["result"].get("body")
+                    rec["b64"] = m["result"].get("base64Encoded", False)
+                else:
+                    rec["bodyErr"] = m.get("error", {}).get("message", "?")
             return
-        method = m.get("method"); p = m.get("params", {})
-        if method == "Network.requestWillBeSent":
-            r = rec(p["requestId"]); r["req"] = p["request"]; r["type"] = p.get("type")
-            r["wallTime"] = p.get("wallTime")
-        elif method == "Network.requestWillBeSentExtraInfo":
-            rec(p["requestId"])["reqRawHeaders"] = p.get("headers")
-        elif method == "Network.responseReceived":
-            r = rec(p["requestId"]); r["resp"] = p["response"]
-        elif method == "Network.responseReceivedExtraInfo":
-            r = rec(p["requestId"]); r["respRawHeaders"] = p.get("headers")
-            r["statusCode"] = p.get("statusCode")
-        elif method == "Network.loadingFinished":
-            if fetch_bodies:
-                bid = c.send("Network.getResponseBody", {"requestId": p["requestId"]})
-                body_reqs[bid] = p["requestId"]
-        elif method == "Network.loadingFailed":
-            r = rec(p["requestId"]); r["bodyErr"] = p.get("errorText", "failed")
-        elif method == "Page.loadEventFired":
+        log.feed(m)
+        method = m.get("method") or ""
+        if method == "Page.loadEventFired" and not m.get("sessionId"):
             loaded["v"] = True
+        if not netlog.ignored_for_idle(m, log):
+            activity["last"] = time.time()
 
     try:
-        c.call("Network.enable")
+        c.start_network(wait=True)
         c.call("Page.enable")
         if not a.attach:
             c.call("Page.navigate", {"url": a.url})
@@ -3827,24 +3979,24 @@ def cmd_capture(a):
             c.call("Page.reload")
 
         # drain events already buffered during the setup calls
-        for m in session.events(c, time.time()):
+        for m in session.events(c, time.time(), sessions=True):
             handle(m)
 
-        start = time.time(); last = time.time()
+        start = time.time()
         with console.status("[cyan]capturing…[/cyan]") as status:
             while True:
-                for m in session.events(c, time.time() + 0.3):
+                for m in session.events(c, time.time() + 0.3, sessions=True):
                     if m is None:
                         continue
-                    handle(m); last = time.time()
-                    status.update(f"[cyan]capturing… {len(records)} requests[/cyan]")
+                    handle(m)
+                    status.update(f"[cyan]capturing… {len(log.records)} requests[/cyan]")
                 elapsed = time.time() - start
-                idle = time.time() - last
-                done = loaded["v"] and not body_reqs and idle > a.quiet and records
+                idle = time.time() - activity["last"]
+                done = loaded["v"] and not body_reqs and idle > a.quiet and log.records
                 if done or elapsed > a.max:
                     break
     finally:
-        rows = [r for r in records.values() if r.get("req")]
+        rows = log.all()
         if not a.attach:
             close_target(a.host, a.port, t["id"])
         c.close()
@@ -3888,16 +4040,33 @@ def cmd_capture(a):
     if agent:
         # bodies are dropped here on purpose: --out/--har carry them, and a full
         # capture inlined into a tool result is nearly always too big to be useful
+        txs = []
+        for r in rows:
+            tx = {"method": r.get("req", {}).get("method"),
+                  "url": r.get("req", {}).get("url"),
+                  "type": r.get("type"),
+                  "status": r.get("statusCode") or r.get("resp", {}).get("status"),
+                  "mime": r.get("resp", {}).get("mimeType"),
+                  "bytes": len(r.get("body") or "")}
+            if r.get("from"):
+                tx["from"] = r["from"]
+            if r.get("messages"):
+                tx["messages"] = dict(r["messages"])
+            if r.get("type") == "EventSource":
+                tx["events"] = int(r.get("events") or 0)
+            if r.get("redirectURL"):
+                tx["redirectURL"] = r["redirectURL"]
+            if r.get("bodyErr"):
+                tx["error"] = r["bodyErr"]
+            elif (fetch_bodies and r.get("type") == "Fetch" and r.get("resp") and "body" not in r
+                  and not r.get("redirectURL")):
+                tx["note"] = "no body: the page has not read it, and Chrome keeps none then"
+            txs.append(tx)
         out_json({"ok": True, "url": page_url, "count": len(rows),
                   "by_type": by_type, "by_status": {str(k): v for k, v in by_status.items()},
                   "out": os.path.abspath(a.out) if a.out else None,
                   "har": os.path.abspath(a.har) if a.har else None,
-                  "transactions": [{"method": r.get("req", {}).get("method"),
-                                    "url": r.get("req", {}).get("url"),
-                                    "type": r.get("type"),
-                                    "status": r.get("statusCode") or r.get("resp", {}).get("status"),
-                                    "mime": r.get("resp", {}).get("mimeType"),
-                                    "bytes": len(r.get("body") or "")} for r in rows]})
+                  "transactions": txs})
     return rows
 
 
@@ -4615,6 +4784,8 @@ def cmd_console(a):
         started = time.time()
         while True:
             for m in pending:
+                if m.get("sessionId"):
+                    continue                    # page-level console/log events only
                 method = m.get("method"); p = m.get("params", {})
                 if method == "Runtime.consoleAPICalled":
                     typ = p.get("type", "log")
@@ -4662,6 +4833,28 @@ def cmd_console(a):
     return collected
 
 
+def _watch_summary(rec):
+    """One `watch` entry from a RequestLog record (same field names as before)."""
+    req = rec.get("req") or {}
+    resp = rec.get("resp")
+    r = resp or {}
+    status = None
+    if resp is not None:
+        status = rec.get("statusCode") if rec.get("statusCode") is not None else r.get("status")
+    out = {"status": status, "type": rec.get("type") or "",
+           "url": r.get("url") or req.get("url", ""),
+           "mime": r.get("mimeType", "")}
+    if rec.get("bodyErr"):
+        out["error"] = rec["bodyErr"]
+    if rec.get("from"):
+        out["from"] = rec["from"]
+    if rec.get("type") == "WebSocket":
+        out["messages"] = dict(rec.get("messages") or {"sent": 0, "received": 0})
+    if rec.get("type") == "EventSource":
+        out["events"] = int(rec.get("events") or 0)
+    return out
+
+
 def cmd_watch(a):
     """Tail network activity.
 
@@ -4670,48 +4863,47 @@ def cmd_watch(a):
     """
     c, t = connect(a.host, a.port, a.target)
     quiet = getattr(a, "json", False)
-    reqs, records = {}, []
+    log = netlog.RequestLog(main_frame_id=t.get("id"))
+
+    def show(rec):
+        if quiet:
+            return
+        s = _watch_summary(rec)
+        if s["status"] is None:
+            console.print(f"[red]ERR[/red] [dim]{(s['type'] or ''):11}[/dim] "
+                          f"{esc((s['url'] or '')[:90])} [red]{esc(s.get('error', ''))}[/red]")
+            return
+        status = s["status"]
+        color = "green" if status < 300 else "yellow" if status < 400 else "red"
+        extra = f" [dim]{esc(s['from'])}[/dim]" if s.get("from") else ""
+        console.print(f"[{color}]{status}[/{color}] [dim]{(s['type'] or ''):11}[/dim] "
+                      f"{esc((s['url'] or '')[:90])}{extra}")
+
+    log.on_record = show
     if not quiet:
         stop = f"{a.max}s" if a.max else "Ctrl-C"
         console.print(Panel(f"live network on {esc(t.get('url', t['id']))}  —  {stop} to stop",
                             border_style="cyan"))
     try:
-        c.call("Network.enable")
-        c.buf.clear()
+        c.start_network(wait=True)
         started = time.time()
         while True:
             if a.max and time.time() - started > a.max:
                 break
-            try:
-                m = c.q.get(timeout=0.5)
-            except queue.Empty:
+            m = c.next(0.2)
+            if m is None:
                 continue
-            if "__error__" in m:
+            if isinstance(m, dict) and "__error__" in m:
                 break
-            method = m.get("method"); p = m.get("params", {})
-            if method == "Network.requestWillBeSent":
-                reqs[p["requestId"]] = p["request"]
-            elif method == "Network.responseReceived":
-                resp = p["response"]; rtype = p.get("type", "")
-                status = resp.get("status", 0)
-                records.append({"status": status, "type": rtype, "url": resp.get("url", ""),
-                                "mime": resp.get("mimeType", "")})
-                if not quiet:
-                    color = "green" if status < 300 else "yellow" if status < 400 else "red"
-                    console.print(f"[{color}]{status}[/{color}] [dim]{rtype:11}[/dim] "
-                                  f"{esc(resp.get('url','')[:90])}")
-            elif method == "Network.loadingFailed":
-                url = reqs.get(p["requestId"], {}).get("url", "")
-                records.append({"status": None, "type": p.get("type", ""), "url": url,
-                                "error": p.get("errorText", "")})
-                if not quiet:
-                    console.print(f"[red]ERR[/red] [dim]{p.get('type',''):11}[/dim] "
-                                  f"{esc(url[:90])} [red]{esc(p.get('errorText',''))}[/red]")
+            if isinstance(m, dict) and m.get("id") is not None:
+                continue
+            log.feed(m)
     except KeyboardInterrupt:
         if not quiet:
             console.print("\n[dim]stopped[/dim]")
     finally:
         c.close()
+    records = [_watch_summary(r) for r in log.records]
     if quiet:
         out_json({"ok": True, "url": t.get("url", ""), "count": len(records),
                   "requests": records})
@@ -4755,6 +4947,7 @@ def cmd_reload(a):
     c, t = connect(a.host, a.port, a.target, allow_wedged=True)
     _apply_dialog_policy(c, a)
     recovering = c._page_enabled and not c._page_ready.is_set()
+    c.start_network()
     try:
         deadline = c.begun + a.timeout + TIMEOUT_MARGIN
         c.deadline = deadline
@@ -4785,6 +4978,7 @@ def cmd_reload(a):
 
         return emit(a, out, render)
     finally:
+        _note_inflight(c, t)
         c.deadline = None
         c.close()
 
@@ -5094,6 +5288,8 @@ def cmd_intercept(a):
                 continue
             if "__error__" in m:
                 break
+            if m.get("sessionId"):
+                continue
             if m.get("method") != "Fetch.requestPaused":
                 continue
             p = m["params"]

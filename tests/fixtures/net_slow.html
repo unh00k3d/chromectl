@@ -1,0 +1,5 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>slow</title>
+<button id="sl" onclick="fetch('/slow').then(r => r.text()).then(() => { document.title = 'slowdone'; })">Slow</button>
+<button id="quick" onclick="document.title = 'quick'">Quick</button>

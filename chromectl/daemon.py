@@ -33,6 +33,8 @@ import sys
 import threading
 import time
 
+from . import netlog
+
 _DIR = os.path.expanduser("~/.chromectl")
 SOCK = os.path.join(_DIR, "daemon.sock")
 PIDFILE = os.path.join(_DIR, "daemon.pid")
@@ -209,10 +211,26 @@ _SUB_LOCK = threading.Lock()
 
 def _compact(rid, r):
     req = r.get("req", {})
-    return {"id": rid, "ts": r.get("ts"), "type": r.get("type"),
-            "method": req.get("method"), "url": req.get("url"),
-            "status": r.get("status"), "mime": r.get("mime"),
-            "headers": req.get("headers", {}), "body": req.get("postData")}
+    if "requestId" in r:                     # a RequestLog hop record
+        resp = r.get("resp") or {}
+        status = r.get("statusCode")
+        if status is None:
+            status = resp.get("status")
+        mime = resp.get("mimeType")
+        ts = r.get("wallTime")
+    else:                                    # the old flat daemon record
+        status, mime, ts = r.get("status"), r.get("mime"), r.get("ts")
+    tx = {"id": rid, "ts": ts, "type": r.get("type"),
+          "method": req.get("method"), "url": req.get("url"),
+          "status": status, "mime": mime,
+          "headers": req.get("headers", {}), "body": req.get("postData")}
+    if r.get("from"):
+        tx["from"] = r["from"]
+    if r.get("type") == "WebSocket":
+        tx["messages"] = dict(r.get("messages") or {})
+    if r.get("type") == "EventSource":
+        tx["events"] = int(r.get("events") or 0)
+    return tx
 
 
 def _publish(tx):
@@ -225,30 +243,24 @@ def _publish(tx):
             q.put_nowait(tx)
 
 
-def _capture_loop(conn, stop):
-    records = {}
+def _capture_loop(conn, stop, main_frame_id=None):
+    def publish(rec):
+        tx = _compact(rec.get("requestId", ""), rec)
+        with _BUFFER_LOCK:
+            _BUFFER.append(tx)
+        _publish(tx)
+
+    log = netlog.RequestLog(on_record=publish, main_frame_id=main_frame_id, keep=False)
     while not stop.is_set():
-        try:
-            m = conn.q.get(timeout=0.3)
-        except queue.Empty:
-            continue
-        if "__error__" in m:                    # the tapped tab went away
+        m = conn.buf.pop(0) if conn.buf else None
+        if m is None:
+            try:
+                m = conn.q.get(timeout=0.3)
+            except queue.Empty:
+                continue
+        if isinstance(m, dict) and "__error__" in m:   # the tapped tab went away
             break
-        method, p = m.get("method"), m.get("params", {})
-        if method == "Network.requestWillBeSent":
-            r = records.setdefault(p["requestId"], {})
-            r["req"] = p["request"]
-            r["type"] = p.get("type")
-            r["ts"] = p.get("wallTime")
-        elif method == "Network.responseReceived":
-            r = records.setdefault(p["requestId"], {})
-            r["status"] = p["response"].get("status")
-            r["mime"] = p["response"].get("mimeType")
-            if "req" in r:                       # complete enough to replay — record it
-                tx = _compact(p["requestId"], r)
-                with _BUFFER_LOCK:
-                    _BUFFER.append(tx)
-                _publish(tx)
+        log.feed(m)
 
 
 def buffer_start(host, port, target, maxlen=1000):
@@ -261,10 +273,11 @@ def buffer_start(host, port, target, maxlen=1000):
         raise cli.UserError("a capture buffer is already running (buffer stop first)", "exists")
     t = cli.resolve(host, port, target)
     conn = cli.CDP(cli._target_ws(t))
-    conn.call("Network.enable")
+    conn.target_id = t.get("id")
+    conn.start_network(wait=True)               # also attaches cross-origin frames/workers
     _BUFFER = collections.deque(maxlen=maxlen)
     stop = threading.Event()
-    th = threading.Thread(target=_capture_loop, args=(conn, stop), daemon=True)
+    th = threading.Thread(target=_capture_loop, args=(conn, stop, t.get("id")), daemon=True)
     _CAPTURE = {"cdp": conn, "thread": th, "stop": stop,
                 "target": t.get("url", ""), "started": time.time()}
     th.start()

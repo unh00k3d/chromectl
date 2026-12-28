@@ -1,0 +1,10 @@
+<!doctype html>
+<meta charset="utf-8">
+<title>ws</title>
+<h1>websocket</h1>
+<pre id="out">waiting</pre>
+<script>
+  const ws = new WebSocket(new URLSearchParams(location.search).get('ws'));
+  ws.onopen = () => ws.send('ping');
+  ws.onmessage = e => { document.getElementById('out').textContent = 'got:' + e.data; };
+</script>
