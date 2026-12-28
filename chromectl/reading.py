@@ -157,8 +157,39 @@ def combine_text(parts):
     return "\n".join(texts)
 
 
-def text(pg):
-    return combine_text([collect_text(pg)])
+def _frames(pg, frame_sub=None):
+    return pg.visible_frames(frame_sub=frame_sub)
+
+
+def _safe(fn, frame, default):
+    try:
+        return fn(frame) or default
+    except Exception:
+        return default
+
+
+def text_frames(pg, frame_sub=None):
+    """Text of the main frame, then each visible frame under a marker; and their metadata."""
+    frames = _frames(pg, frame_sub)
+    if len(frames) == 1:
+        return combine_text([collect_text(frames[0])]), None
+    main_part = collect_text(frames[0]) or {}
+    sections = [main_part.get("text") or ""]
+    infos = []
+    for f in frames[1:]:
+        part = _safe(collect_text, f, {})
+        t = part.get("text") or ""
+        try:
+            url = f.url()
+        except Exception:
+            url = f.display_url()
+        infos.append({"url": url, "chars": len(t)})
+        sections.append(f"--- frame: {url} ---\n{t}")
+    return "\n".join(sections), infos
+
+
+def text(pg, frame_sub=None):
+    return text_frames(pg, frame_sub)[0]
 
 
 # --- links ------------------------------------------------------------------
@@ -212,8 +243,12 @@ def combine_links(parts):
     return {"host": host, "links": links}
 
 
-def links(pg):
-    return combine_links([collect_links(pg)])
+def links(pg, frame_sub=None):
+    frames = _frames(pg, frame_sub)
+    if len(frames) == 1:
+        return combine_links([collect_links(frames[0])])
+    parts = [collect_links(frames[0])] + [_safe(collect_links, f, {}) for f in frames[1:]]
+    return combine_links(parts)
 
 
 # --- extract ----------------------------------------------------------------
@@ -252,7 +287,8 @@ EXTRACT_JS = _fn(r"""
 
 def collect_extract(pg, specs):
     js = EXTRACT_JS.replace("__SPECS__", json.dumps(specs, ensure_ascii=False))
-    return _call(pg, js, own_world=False) or {}      # `@prop` may be the page's own property
+    # `@prop` may be the page's own property
+    return pg.eval_document(js) or {}
 
 
 def combine_extract(parts, specs):
@@ -267,8 +303,13 @@ def combine_extract(parts, specs):
     return out
 
 
-def extract(pg, specs):
-    return combine_extract([collect_extract(pg, specs)], specs)
+def extract(pg, specs, frame_sub=None):
+    frames = _frames(pg, frame_sub)
+    if len(frames) == 1:
+        return combine_extract([collect_extract(frames[0], specs)], specs)
+    parts = [collect_extract(frames[0], specs)] + [
+        _safe(lambda f: collect_extract(f, specs), f, {}) for f in frames[1:]]
+    return combine_extract(parts, specs)
 
 
 # --- read: flattened HTML copy for readability ------------------------------
@@ -346,8 +387,18 @@ def combine_read(parts):
     return base
 
 
-def read_page(pg):
-    return combine_read([collect_read(pg)])
+def read_parts(pg, frame_sub=None):
+    """[(frame Page, collect_read part)] for the main frame and each visible frame."""
+    frames = _frames(pg, frame_sub)
+    out = [(frames[0], collect_read(frames[0]) or {})]
+    for f in frames[1:]:
+        out.append((f, _safe(collect_read, f, {})))
+    return out
+
+
+def read_page(pg, frame_sub=None):
+    parts = [p for _, p in read_parts(pg, frame_sub)]
+    return combine_read(parts)
 
 
 # --- html: declarative shadow roots -----------------------------------------

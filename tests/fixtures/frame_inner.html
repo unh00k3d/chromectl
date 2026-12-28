@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>frame inner</title>
+<style>
+  body { margin: 8px; font-family: sans-serif; }
+  .spacer { height: 1200px; }
+  #fhov { width: 100px; height: 24px; background: #eee; }
+  #fdst { width: 140px; height: 28px; border: 1px dashed #999; }
+  #fbox { height: 60px; overflow: auto; border: 1px solid #ccc; }
+</style></head>
+<body>
+  <h1>Inner Frame</h1>
+  <p id="note">Frame body text for reading inside the inner document.</p>
+  <button id="fbtn" type="button" onclick="this.dataset.clicks = (+this.dataset.clicks || 0) + 1; document.getElementById('fres').textContent = 'clicked'">Same</button>
+  <button id="fsave" type="button" onclick="document.getElementById('fres').textContent = 'saved'">Save</button>
+  <div id="fres">idle</div>
+  <input id="finput" type="text" aria-label="Frame field">
+  <input id="fkey" type="text" aria-label="Frame key field">
+  <a id="flink" href="https://example.com/inner">Inner link</a>
+  <span id="agree">Agree wording inside</span>
+  <span id="shared">frame shared</span>
+  <button id="fdlg" type="button" onclick="var r = prompt('frame say', 'hi'); document.getElementById('fres').textContent = 'dlg:' + r">Ask</button>
+  <button id="fpop" type="button" onclick="window.open('frame_popup.html', '_blank')">Pop</button>
+  <input id="fup" type="file" aria-label="Frame upload">
+  <div id="fhov">hover here</div>
+  <div id="fdbl">double click</div>
+  <div id="fctx">right click</div>
+  <form id="fform" onsubmit="event.preventDefault(); document.getElementById('fres').textContent = 'submitted:' + document.getElementById('fuser').value">
+    <input id="fuser" type="text" aria-label="Frame user">
+    <button id="fgo" type="submit">Send</button>
+  </form>
+  <div id="fbox"><div style="height:300px">scrollable frame box</div></div>
+  <div id="fdst">drop here</div>
+  <div id="ftree" role="tree">
+    <div id="tnode" role="treeitem" aria-expanded="false" onclick="this.setAttribute('aria-expanded','true'); document.getElementById('tchild').hidden = false">TreeRoot<div id="tchild" hidden><div id="tchilditem" role="treeitem" onclick="document.getElementById('fres').textContent = 'treechild'">TreeChild</div></div></div>
+  </div>
+  <div class="spacer">spacer</div>
+  <button id="fdeep" type="button" onclick="document.getElementById('fres').textContent = 'deep'">Deep</button>
+  <div id="fby">by</div>
+  <script>
+    document.addEventListener('keydown', e => {
+      if (e.target.id !== 'fkey') return;
+      document.getElementById('fres').textContent = e.key === 'Enter' ? 'enterkey' : 'key:' + e.key;
+    });
+    document.getElementById('fhov').addEventListener('mouseenter', () => { document.getElementById('fres').textContent = 'hovered'; });
+    document.getElementById('fdbl').addEventListener('dblclick', () => { document.getElementById('fres').textContent = 'dbl'; });
+    document.getElementById('fctx').addEventListener('contextmenu', () => { document.getElementById('fres').textContent = 'ctx'; });
+    document.getElementById('fdst').addEventListener('dragover', e => e.preventDefault());
+    document.getElementById('fdst').addEventListener('drop', e => { e.preventDefault(); document.getElementById('fres').textContent = 'dropped:' + (e.dataTransfer.getData('text/plain') || ''); });
+  </script>
+</body>
+</html>

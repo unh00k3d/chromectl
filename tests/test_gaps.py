@@ -1,10 +1,8 @@
 """Every verified finding of the 2026-12-27 gap analysis, as at least one test.
 
 IDs (A1, B1, …) are those of docs/superpowers/specs/2026-12-27-cross-stack-gap-analysis.md;
-pages live in 2026-12-27-gap-repros/ next to it. A finding whose phase has not landed
-yet is marked with `gap(ID, phase)`: a strict xfail, so the marker has to go the moment
-the finding is fixed. A9 (Monaco 0.52) and D5 (`capture` misses WebSocket, SSE, worker
-and frame traffic) were seen on live sites only and have no test yet. `pytest --runxfail tests/test_gaps.py` shows how each one fails.
+pages live in 2026-12-27-gap-repros/ next to it. All of them are fixed. A9 (Monaco) is tested
+in test_input.py, D5 (WebSocket, SSE, worker and frame traffic in `capture`) in test_network.py.
 """
 import contextlib
 import json
@@ -18,11 +16,6 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import pytest
 
 from .conftest import MOCK_KEYCHAIN, REPROS, free_port, script_server
-
-
-def gap(finding, phase):
-    return pytest.mark.xfail(strict=True, raises=AssertionError,
-                             reason=f"gap {finding}, planned for phase {phase}")
 
 
 @contextlib.contextmanager
@@ -288,7 +281,6 @@ def test_c2_an_alert_does_not_wedge_the_tab(jcli, tab, repros):
     assert jcli("eval", tid, "1 + 1", timeout=8) == (2, 0)
 
 
-@gap("C3", 3)
 def test_c3_an_element_in_a_same_origin_frame_can_be_clicked(jcli, tab, repros):
     tid = tab(f"{repros}/same-origin-frame.html")
     snap, _ = jcli("snapshot", tid)
@@ -297,20 +289,32 @@ def test_c3_an_element_in_a_same_origin_frame_can_be_clicked(jcli, tab, repros):
     assert rc == 0, got
 
 
-def test_c3_snapshot_discloses_a_frame_it_cannot_read(jcli, tab, repros):
+def test_c3_snapshot_includes_a_cross_origin_frame(jcli, tab, repros):
     tid = tab(f"{repros}/cross-origin-frame.html")
     got, rc = jcli("snapshot", tid)
-    assert rc == 0, got
-    frame = next(w for w in got.get("warnings", [{}]) if w.get("kind", "frame") == "frame")
-    assert frame, got
-    listed = {t["id"]: t["url"] for t in jcli("list")[0]}
-    assert listed[frame["target"]].endswith("/form-fields-alert-popup.html"), (frame, listed)
-    # and the id it hands out is usable: the frame can be driven as its own target
-    inner, rc = jcli("snapshot", frame["target"])
+    assert rc == 0 and got["warnings"] == [], got
+    alert = next(e for e in got["elements"] if e["name"] == "Alert")
+    assert alert["frame"].endswith("/form-fields-alert-popup.html") and alert["frameId"], alert
+    done, rc = jcli("click", tid, "--ref", alert["ref"])
+    assert rc == 0 and done["dialog"][0]["type"] == "alert", done
+    # the frame's id also works as a target of its own
+    inner, rc = jcli("snapshot", alert["frameId"])
     assert rc == 0 and any(e["name"] == "Alert" for e in inner["elements"]), inner
 
 
-@gap("C4", 3)
+def test_c3_snapshot_discloses_a_frame_it_cannot_read(chrome, tab, repros, monkeypatch):
+    from chromectl import cli, dom
+    tid = tab(f"{repros}/cross-origin-frame.html")
+    c, _t = cli.connect("localhost", chrome, tid)
+    try:
+        monkeypatch.setattr(dom, "_build_frames", lambda root: [root])      # could not attach to it
+        _els, _total, unreadable = dom.snapshot(dom.Page(c))
+    finally:
+        c.close()
+    frame = next(u for u in unreadable if u["kind"] == "frame")
+    assert frame["frameId"] and frame["width"] > 20, frame
+
+
 def test_c4_wait_gone_sees_text_inside_a_frame(jcli, tab, repros):
     tid = tab(f"{repros}/same-origin-frame.html")
     got, rc = jcli("wait", tid, "--text", "Agree", "--gone", "--timeout", "1000")

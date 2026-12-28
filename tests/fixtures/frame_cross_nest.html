@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>cross then same frame host</title></head>
+<body>
+  <h1>Cross Nest Host</h1>
+  <div id="cres">idle</div>
+  <iframe id="cf" width="520" height="360"></iframe>
+  <script>
+    document.getElementById('cf').src = location.href
+      .replace('127.0.0.1', 'localhost')
+      .replace('frame_cross_nest.html', 'frame_mid.html');
+  </script>
+</body>
+</html>

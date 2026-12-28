@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>same-origin frame host</title>
+<style>body { margin: 12px; font-family: sans-serif; } iframe { border: 5px solid #888; padding: 6px; }</style></head>
+<body>
+  <h1>Host Page</h1>
+  <p>Host-only paragraph text that belongs to the main document.</p>
+  <button id="mbtn" type="button" onclick="document.getElementById('mres').textContent = 'main clicked'">Main</button>
+  <div id="mres">idle</div>
+  <input id="minput" type="text" aria-label="Main field">
+  <span id="shared">main shared</span>
+  <div id="msrc" draggable="true" style="width:90px;height:24px;border:1px solid #999" onmousedown="0" ondragstart="event.dataTransfer.setData('text/plain', 'from-main')">drag source</div>
+  <a id="mlink" href="https://example.com/main">Main link</a>
+  <span id="magree">Agree wording in host</span>
+  <iframe id="sf" name="innerframe" title="same" src="frame_inner.html" width="420" height="220"></iframe>
+</body>
+</html>

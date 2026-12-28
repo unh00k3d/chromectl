@@ -1029,14 +1029,13 @@ def test_text_matches_turkish_dotted_capital_i(jcli, page):
         assert _res(jcli, tid) == "ist"
 
 
-def test_ref_inside_iframe_says_so(jcli, page):
+def test_ref_inside_iframe_is_clicked(jcli, page):
     with page("/widgets.html") as tid:
         snap, _ = jcli("snapshot", tid)
         e = next(e for e in snap["elements"] if e["name"] == "Frame Btn")
-        assert e.get("frame") is True
+        assert e["frame"] and e["frameId"], e
         got, rc = jcli("click", tid, "--ref", e["ref"])
-        assert rc == 1 and got["error"]["kind"] == "bad-args", got
-        assert "iframe" in got["error"]["message"]
+        assert rc == 0 and got["hit"]["name"] == "Frame Btn" and got["hit"]["frame"] == e["frame"], got
 
 
 def test_eval_awaits_a_promise(jcli, page):

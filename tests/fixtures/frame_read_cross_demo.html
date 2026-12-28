@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Framed Cross Demo</title>
+<style>body { margin: 0; font-family: sans-serif; } iframe { border: 0; display: block; width: 760px; height: 520px; }</style></head>
+<body>
+  <div id="banner">Demo</div>
+  <iframe id="demo" title="demo" width="760" height="520"></iframe>
+  <script>
+    document.getElementById('demo').src = location.href
+      .replace('127.0.0.1', 'localhost')
+      .replace('frame_read_cross_demo.html', 'frame_article.html');
+  </script>
+</body>
+</html>

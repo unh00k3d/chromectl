@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>overlay over frame</title>
+<style>
+  body { margin: 12px; font-family: sans-serif; }
+  #wrap { position: relative; width: 440px; height: 300px; }
+  iframe { border: 0; width: 440px; height: 300px; display: block; }
+  #cover { position: absolute; left: 0; top: 0; width: 100%; height: 100%; background: rgba(0,0,0,.25); z-index: 2; }
+</style></head>
+<body>
+  <h1>Overlay Host</h1>
+  <div id="wrap">
+    <iframe id="of" src="frame_inner.html"></iframe>
+    <div id="cover">cover</div>
+  </div>
+</body>
+</html>

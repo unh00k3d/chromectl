@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Reading Cross Host</title></head>
+<body>
+  <article>
+    <h1>Main Cross Article</h1>
+    <p>The main document has its own article with enough text to keep readability happy. It describes the host page in a couple of clear paragraphs so that the frame content is appended after it rather than replacing it.</p>
+    <p>A second paragraph adds more ordinary words to the host document, keeping the main article substantial and independent of anything shown inside the embedded frame.</p>
+  </article>
+  <iframe id="af" width="640" height="480"></iframe>
+  <script>
+    document.getElementById('af').src = location.href
+      .replace('127.0.0.1', 'localhost')
+      .replace('frame_read_cross_host.html', 'frame_article.html');
+  </script>
+</body>
+</html>

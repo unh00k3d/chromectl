@@ -491,24 +491,38 @@ class CDP:
         if method == "Page.javascriptDialogClosed":
             self._on_dialog_closed(m.get("params") or {})
             return
-        if sid:
-            return
-        if method == "Target.targetCreated":
-            ti = (m.get("params") or {}).get("targetInfo") or {}
-            if self.target_id and ti.get("openerId") == self.target_id:
-                url = ""
-                with self._cond:
-                    if self._discover_armed:
-                        if self._window_opens:
-                            url = self._window_opens.pop(0)
-                        url = url or ti.get("url", "")
-                        self._opened.append({"id": ti.get("targetId", ""), "url": url})
-                        self._cond.notify_all()
-        elif method == "Page.windowOpen":
+        if method == "Page.windowOpen":
+            # a window.open from a cross-origin frame arrives on that frame's session
             p = m.get("params") or {}
             with self._cond:
                 self._window_opens.append(p.get("url", ""))
                 self._cond.notify_all()
+            return
+        if sid:
+            return
+        if method == "Target.targetCreated":
+            ti = (m.get("params") or {}).get("targetInfo") or {}
+            opener = ti.get("openerId")
+            with self._cond:
+                child_targets = {i.get("targetId") for i in self.children.values()}
+                matches = bool(opener and self.target_id
+                               and (opener == self.target_id or opener in child_targets))
+                if matches and self._discover_armed:
+                    url = self._window_opens.pop(0) if self._window_opens else ""
+                    url = url or ti.get("url", "")
+                    self._opened.append({"id": ti.get("targetId", ""), "url": url})
+                    self._cond.notify_all()
+        elif method == "Target.targetInfoChanged":
+            ti = (m.get("params") or {}).get("targetInfo") or {}
+            tid = ti.get("targetId")
+            url = ti.get("url", "")
+            if tid and url:
+                with self._cond:
+                    for o in self._opened:
+                        if o.get("id") == tid and not o.get("url"):
+                            o["url"] = url
+                            self._cond.notify_all()
+                            break
         elif method == "Page.frameNavigated":
             frame = (m.get("params") or {}).get("frame") or {}
             if not frame.get("parentId"):
