@@ -1,0 +1,71 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>input fields</title></head>
+<body>
+  <label>Date <input id="d" type="date"></label>
+  <label>Time <input id="t" type="time"></label>
+  <label>Datetime <input id="dt" type="datetime-local"></label>
+  <label>Month <input id="mo" type="month"></label>
+  <label>Week <input id="wk" type="week"></label>
+  <label>Range <input id="rg" type="range" min="0" max="100" value="0"></label>
+  <label>Color <input id="co" type="color" value="#000000"></label>
+  <label>Number <input id="num" type="number"></label>
+  <label>Max <input id="m" maxlength="3"></label>
+  <label>Mask <input id="mask" oninput="this.value=this.value.replace(/\D/g,'')"></label>
+  <label>Password <input id="pw" type="password"></label>
+  <label>Password4 <input id="pw4" type="password" maxlength="4"></label>
+  <label>Text <input id="txt" value="seed"></label>
+  <label>Defer <input id="defer"></label>
+  <label>Late <input id="late"></label>
+  <label>Swap <input id="swap" value="old"></label>
+  <label>SwapBad <input id="swapbad" value="old"></label>
+  <label>Gone <input id="gone" value="old"></label>
+  <label>Select <select id="sel"><option value="a">Alpha</option><option value="b">Beta</option></select></label>
+  <textarea id="ta"></textarea>
+  <div id="ce" contenteditable="true">old</div>
+  <div id="cezw" contenteditable="true">old</div>
+  <form onsubmit="event.preventDefault(); window.__submitted = true;">
+    <input id="q" name="q">
+    <button id="sub" type="submit">Go</button>
+  </form>
+  <x-field id="host"></x-field>
+  <script>
+    const $ = id => document.getElementById(id);
+    // a framework that clears the field and settles to the typed value a tick later
+    $('defer').addEventListener('input', e => {
+      const v = e.target.value;
+      e.target.value = '';
+      setTimeout(() => { e.target.value = v; }, 80);
+    });
+    // a framework that reformats after input
+    $('late').addEventListener('input', e => {
+      const v = e.target.value;
+      e.target.value = '';
+      setTimeout(() => { e.target.value = v + '!'; }, 60);
+    });
+    // the page replaces the input and focuses the replacement during the fill
+    for (const [id, suffix] of [['swap', ''], ['swapbad', '!']]) {
+      $(id).addEventListener('input', e => {
+        const old = e.target, v = old.value;
+        const copy = document.createElement('input');
+        copy.id = id;
+        copy.value = v + suffix;
+        old.replaceWith(copy);
+        copy.focus();
+      });
+    }
+    // the page removes the input during the fill: nothing can be read back
+    $('gone').addEventListener('input', e => {
+      e.target.replaceWith(document.createElement('span'));
+    });
+    // an editor that wraps its text in <p> and leaves a zero-width character
+    $('cezw').addEventListener('input', e => {
+      const t = e.target.textContent.replace(/\u200b/g, '');
+      e.target.innerHTML = '<p>' + t + '\u200b</p>';
+    });
+    customElements.define('x-field', class extends HTMLElement {
+      connectedCallback() {
+        this.attachShadow({mode: 'open'}).innerHTML = '<input id="inner" aria-label="Inner">';
+      }
+    });
+  </script>
+</body></html>

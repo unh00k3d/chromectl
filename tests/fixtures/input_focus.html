@@ -1,0 +1,13 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>input focus trap</title></head>
+<body>
+  <input id="name" aria-label="Name">
+  <div role="dialog" id="dlg" aria-modal="true" style="position:fixed;inset:40px;background:#eee">
+    <input id="email" aria-label="Email">
+  </div>
+  <script>
+    const dlg = document.getElementById('dlg'), email = document.getElementById('email');
+    document.addEventListener('focusin', e => { if (!dlg.contains(e.target)) email.focus(); });
+    email.focus();
+  </script>
+</body></html>

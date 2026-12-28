@@ -1,0 +1,21 @@
+<!doctype html>
+<html><head><meta charset="utf-8"><title>input keys</title></head>
+<body>
+  <input id="first" aria-label="First">
+  <input id="second" aria-label="Second">
+  <input id="i" aria-label="Main">
+  <button id="b">B</button>
+  <input type="checkbox" id="c">
+  <pre id="log"></pre>
+  <script>
+    window.__keys = [];
+    for (const t of ['keydown', 'keyup']) {
+      addEventListener(t, e => {
+        const modifiers = (e.altKey ? 1 : 0) | (e.ctrlKey ? 2 : 0)
+                        | (e.metaKey ? 4 : 0) | (e.shiftKey ? 8 : 0);
+        window.__keys.push({type: t, key: e.key, code: e.code, keyCode: e.keyCode,
+                            modifiers, target: e.target.id || e.target.tagName.toLowerCase()});
+      }, true);
+    }
+  </script>
+</body></html>

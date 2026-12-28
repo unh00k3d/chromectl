@@ -131,6 +131,7 @@ ERROR_KINDS = {
     "launch-failed": "the process we started never opened the debug port",
     "missing-dep": "an external tool this command needs is not installed",
     "tool-failed": "an external tool ran but failed",
+    "mismatch": "the field did not end up holding the requested value (see expected and actual)",
     "connection": "nothing reachable on that host:port",
     "cdp": "the browser rejected the command (its own message is passed through)",
 }
@@ -1662,13 +1663,6 @@ def cmd_pdf(a):
 
 
 # ---- Tier 1: emulation, input, dialogs, upload, heap ----
-KEYMAP = {  # name -> (windowsVirtualKeyCode, text)
-    "Enter": (13, "\r"), "Tab": (9, "\t"), "Escape": (27, ""), "Backspace": (8, ""),
-    "Delete": (46, ""), "Space": (32, " "), "ArrowUp": (38, ""), "ArrowDown": (40, ""),
-    "ArrowLeft": (37, ""), "ArrowRight": (39, ""), "Home": (36, ""), "End": (35, ""),
-    "PageUp": (33, ""), "PageDown": (34, ""),
-}
-
 # name -> (offline, latency_ms, download_Bps, upload_Bps) | None to disable
 THROTTLE = {
     "offline": (True, 0, 0, 0),
@@ -1677,35 +1671,6 @@ THROTTLE = {
     "4g":      (False, 20, 500 * 1024, 500 * 1024),
     "none":    None,
 }
-
-
-def _press_key(c, key):
-    if key == " ":
-        key = "Space"
-    if key in KEYMAP:
-        vk, text = KEYMAP[key]
-        # "Space" is the name of the physical key (`code`); the DOM's `key` for it is " "
-        name = " " if key == "Space" else key
-        down = {"type": "keyDown", "key": name, "code": key, "windowsVirtualKeyCode": vk}
-        if text:
-            down["text"] = text
-        c.call("Input.dispatchKeyEvent", down)
-        c.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": name, "code": key,
-                                          "windowsVirtualKeyCode": vk})
-    elif len(key) == 1:
-        c.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": key, "text": key})
-        c.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": key})
-    else:
-        raise CDPError(f"unknown key {key!r} (single char, or one of: {', '.join(KEYMAP)})")
-
-
-def _focus(c, selector):
-    r = c.call("Runtime.evaluate", {
-        "expression": f"(()=>{{const e=document.querySelector({json.dumps(selector)});"
-                      f"if(!e)return false;e.focus();return true;}})()",
-        "returnByValue": True})
-    if not r["result"].get("value"):
-        raise UserError(f"selector not found: {selector}", "not-found")
 
 
 def cmd_emulate(a):
@@ -1798,33 +1763,58 @@ def cmd_resize(a):
     cmd_emulate(a)
 
 
+def _dom_error(e):
+    return UserError(str(e), e.kind, **getattr(e, "extra", {}))
+
+
 def cmd_press(a):
-    c, t = connect(a.host, a.port, a.target)
+    pg, t = _dom_page(a)
     try:
         if a.selector:
-            _focus(c, a.selector)
-        for key in a.keys:
-            _press_key(c, key)
+            try:
+                dom.focus_selector(pg, a.selector)
+            except dom.DomError as e:
+                raise _dom_error(e) from None
+        try:
+            for key in a.keys:
+                dom.key(pg, key)
+        except dom.DomError as e:
+            raise _dom_error(e) from None
         return emit(a, {"ok": True, "pressed": list(a.keys)},
                     lambda: console.print(f"[green]pressed[/green] {esc(' '.join(a.keys))}"))
     finally:
-        c.close()
+        _dom_close(pg)
 
 
 def cmd_type(a):
-    c, t = connect(a.host, a.port, a.target)
+    pg, t = _dom_page(a)
     try:
-        if a.selector:
-            _focus(c, a.selector)
+        try:
+            if a.selector:
+                info = dom.focus_selector(pg, a.selector)
+                if not info.get("took"):
+                    raise dom.DomError(
+                        f"selector {a.selector!r} did not take the focus "
+                        f"({info.get('active') or 'nothing'} has it)", "bad-args")
+            act = dom.active_info(pg)
+        except dom.DomError as e:
+            raise _dom_error(e) from None
+        if not act.get("editable"):
+            raise UserError(f"nothing editable is focused ({act.get('desc')} has it)", "bad-args")
         text = " ".join(a.text)
-        c.call("Input.insertText", {"text": text})
+        pg.c.call("Input.insertText", {"text": text})
         if a.enter:
-            _press_key(c, "Enter")
-        return emit(a, {"ok": True, "chars": len(text), "enter": bool(a.enter)},
-                    lambda: console.print(f"[green]typed[/green] {len(text)} chars"
+            try:
+                dom.key(pg, "Enter")
+            except dom.DomError as e:
+                raise _dom_error(e) from None
+        return emit(a, {"ok": True, "chars": len(text), "enter": bool(a.enter),
+                        "focused": act.get("desc")},
+                    lambda: console.print(f"[green]typed[/green] {len(text)} chars into "
+                                          f"{esc(act.get('desc'))}"
                                           + (" + Enter" if a.enter else "")))
     finally:
-        c.close()
+        _dom_close(pg)
 
 
 def cmd_upload(a):
@@ -2076,12 +2066,15 @@ def cmd_fillform(a):
         """Run one step of the form; record how it went and remember the first failure."""
         nonlocal failure
         try:
-            fn()
-            return {**what, "ok": True}
+            info = fn()
+            return {**what, "ok": True, **(info if isinstance(info, dict) else {})}
         except dom.DomError as e:
             reason = f"{next(iter(what.values()))}: {e}"
-            failure = failure or UserError(reason, e.kind)
-            return {**what, "ok": False, "error": {"kind": e.kind, "message": str(e)}}
+            extra = dict(getattr(e, "extra", {}) or {})
+            if failure is None:
+                failure = UserError(reason, e.kind, **extra)
+            return {**what, "ok": False,
+                    "error": {"kind": e.kind, "message": str(e)}, **extra}
 
     pg, t = _dom_page(a)
     try:
@@ -2115,7 +2108,7 @@ def cmd_fillform(a):
         if not a.json:
             render()
         note = "" if submitted or not (a.submit or a.enter) else " (the form was not submitted)"
-        raise UserError(f"{failure}{note}", failure.kind, **report)
+        raise UserError(f"{failure}{note}", failure.kind, **failure.extra, **report)
     return emit(a, {"ok": True, **report}, render)
 
 
@@ -2491,13 +2484,14 @@ def _locate(pg, a, t):
 def _act(verb, fn, loc):
     """Run an element action, turning engine errors into CLI errors."""
     try:
-        fn()
+        return fn()
     except dom.JSError as e:
         raise UserError(f"{verb} failed on {loc.desc}: {e}", "bad-args")
     except dom.DomError as e:
         if e.kind == "timeout":
-            raise UserError(f"{verb} timed out on {loc.desc} ({e})", "timeout")
-        raise UserError(str(e), e.kind)
+            raise UserError(f"{verb} timed out on {loc.desc} ({e})", "timeout",
+                            **getattr(e, "extra", {}))
+        raise UserError(str(e), e.kind, **getattr(e, "extra", {}))
 
 
 EMPTY_SNAPSHOT_HINT = ("0 interactive elements; if the page is still loading run "
@@ -2614,14 +2608,23 @@ def cmd_fill(a):
     pg, t = _dom_page(a)
     try:
         loc, refound = _locate(pg, a, t)
-        _act("fill", lambda: dom.fill(pg, loc, value, a.timeout), loc)
+        info = _act("fill", lambda: dom.fill(pg, loc, value, a.timeout), loc) or {}
         if a.enter:
             _act("press Enter", lambda: dom.press_enter(pg, loc, a.timeout), loc)
         url = pg.url()
-        return emit(a, {"ok": True, "filled": loc.desc, "value": value, "enter": bool(a.enter),
-                        "url": url},
-                    lambda: console.print(f"[green]filled[/green] {esc(loc.desc)} = {esc(repr(value))}"
-                                          + (" + Enter" if a.enter else "")))
+        out = {"ok": True, "filled": loc.desc, "value": value, "enter": bool(a.enter),
+               "url": url, "verified": bool(info.get("verified"))}
+        if "actual" in info:
+            out["actual"] = info["actual"]
+
+        def render():
+            shown = f"<{len(value)} characters>" if info.get("password") else repr(value)
+            console.print(f"[green]filled[/green] {esc(loc.desc)} = {esc(shown)}"
+                          + (" + Enter" if a.enter else ""))
+            if info.get("verified") is False:
+                console.print("[yellow]note:[/yellow] could not read the value back; "
+                              "the effect is unverified")
+        return emit(a, out, render)
     finally:
         _dom_close(pg)
 
