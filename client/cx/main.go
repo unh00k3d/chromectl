@@ -10,7 +10,7 @@
 // Protocol (see chromectl/daemon.py — _send/_recv/route/_process):
 //
 //	ping:    send {"op":"ping"}\n            -> {"ok":true}
-//	command: send {"argv":[...]}\n           -> one response line, either
+//	command: send {"argv":[...],"cwd":str}\n -> one response line, either
 //	           {"ok":bool,"code":int,"stdout":str,"stderr":str}  (print + exit code)
 //	           {"ok":true,"passthrough":true}                    (run locally instead)
 //
@@ -19,8 +19,7 @@
 // terminator — we read bytes until the first '\n'.
 //
 // This binary installs as `chromectl` (the front-facing command). Fallback:
-// whenever the daemon is unreachable, replies passthrough, or the exchange
-// errors, it execs the Python CLI `chromectl-py` on PATH with the same args,
+// whenever the daemon is unreachable or replies passthrough, it execs the Python CLI `chromectl-py` on PATH with the same args,
 // inheriting stdio and propagating its exit code. The distinct fallback name
 // means it can never exec itself.
 package main
@@ -82,8 +81,8 @@ func main() {
 // tryDaemon attempts to service the command via the daemon. On success it writes
 // the daemon's output and calls os.Exit with the command's code — it does not
 // return. It returns normally only to signal "fall back to local exec": the
-// socket is missing/unreachable, the daemon replied passthrough, or a
-// protocol/read error occurred.
+// socket is missing/unreachable or the daemon replied passthrough. Once the
+// daemon has taken the command there is no way back (see lostAnswer).
 func tryDaemon(argv []string) {
 	sock, err := socketPath()
 	if err != nil {
@@ -117,19 +116,23 @@ func tryDaemon(argv []string) {
 	_ = conn.SetDeadline(time.Time{})
 
 	// Send the command request: one JSON object, newline-terminated.
-	if err := writeJSONLine(conn, map[string]any{"argv": argv}); err != nil {
+	// The working directory goes along, so that relative paths mean ours.
+	cwd, _ := os.Getwd()
+	if err := writeJSONLine(conn, map[string]any{"argv": argv, "cwd": cwd}); err != nil {
 		return // write error -> fall back
 	}
 
 	// Read exactly one response line (bytes up to the first '\n').
+	// The daemon has the command now and may have carried it out. Running it again
+	// locally could click or submit twice, so a lost answer is an error, not a fallback.
 	line, err := readLine(r)
 	if err != nil {
-		return // read error -> fall back
+		lostAnswer(argv)
 	}
 
 	var resp daemonResponse
 	if err := json.Unmarshal(line, &resp); err != nil {
-		return // malformed response -> fall back
+		lostAnswer(argv)
 	}
 
 	// A passthrough reply means this command must run locally.
@@ -141,6 +144,20 @@ func tryDaemon(argv []string) {
 	fmt.Fprint(os.Stdout, resp.Stdout)
 	fmt.Fprint(os.Stderr, resp.Stderr)
 	os.Exit(resp.Code)
+}
+
+// lostAnswer reports that the daemon went away between taking a command and
+// answering it, in the CLI's own error format, and exits with 1.
+func lostAnswer(argv []string) {
+	const msg = "the daemon stopped before it answered; the command may or may not have run"
+	for _, a := range argv {
+		if a == "--json" {
+			fmt.Printf("{\n  \"ok\": false,\n  \"error\": {\n    \"kind\": \"connection\",\n    \"message\": %q\n  }\n}\n", msg)
+			os.Exit(1)
+		}
+	}
+	fmt.Fprintln(os.Stderr, "connection: "+msg)
+	os.Exit(1)
 }
 
 // ping sends {"op":"ping"} and reports whether the reply is {"ok":true}.

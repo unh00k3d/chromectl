@@ -2,6 +2,7 @@
 import contextlib
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
@@ -510,3 +511,104 @@ def test_a_command_may_take_longer_than_the_client_used_to_allow(monkeypatch):
     monkeypatch.setattr(d, "_recv", lambda f: {"code": 0})
     assert d.route(["wait", "--timeout", "60s"]) == 0
     assert seen["timeout"] is None
+
+
+def test_a_lost_answer_is_an_error_not_a_success(monkeypatch):
+    from chromectl import cli
+    from chromectl import daemon as d
+
+    @contextlib.contextmanager
+    def dial(timeout=30):
+        yield None
+
+    monkeypatch.setattr(d, "_dial", dial)
+    monkeypatch.setattr(d, "_send", lambda f, obj: None)
+    monkeypatch.setattr(d, "_recv", lambda f: None)
+    with pytest.raises(cli.UserError) as e:
+        d.route(["click", "--text", "Pay"])
+    assert e.value.kind == "connection" and "may or may not" in str(e.value)
+
+
+@pytest.fixture(scope="module")
+def front_end(tmp_path_factory):
+    """The native `chromectl`, with a `chromectl-py` next to it that only leaves a trace."""
+    if not shutil.which("go"):
+        pytest.skip("needs a Go toolchain")
+    d = tmp_path_factory.mktemp("cx")
+    src = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "client", "cx")
+    p = subprocess.run(["go", "build", "-o", str(d / "chromectl"), "."], cwd=src,
+                       capture_output=True, text=True)
+    assert p.returncode == 0, p.stderr
+    (d / "chromectl-py").write_text('#!/bin/sh\necho "local $*"\n')
+    (d / "chromectl-py").chmod(0o755)
+    return d
+
+
+def _front(front_end, env, *args, cwd=None):
+    p = subprocess.run([str(front_end / "chromectl"), *map(str, args)], capture_output=True, text=True,
+                       timeout=60, cwd=cwd, env=dict(env, PATH=f"{front_end}:/usr/bin:/bin"))
+    return p.returncode, p.stdout, p.stderr
+
+
+def test_front_end_never_runs_an_accepted_command_twice(front_end, short_tmp):
+    """The daemon dies after taking a click: a second click could buy the thing twice."""
+    home = short_tmp / ".chromectl"
+    home.mkdir(exist_ok=True)
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(home / "daemon.sock"))
+    srv.listen(1)
+    got = []
+
+    def serve():
+        for _ in range(2):
+            conn, _addr = srv.accept()
+            f = conn.makefile("rwb")
+            f.readline()
+            f.write(b'{"ok": true}\n')
+            f.flush()
+            got.append(json.loads(f.readline()))
+            f.close()
+            conn.close()
+
+    th = threading.Thread(target=serve, daemon=True)
+    th.start()
+    try:
+        env = dict(os.environ, HOME=str(short_tmp))
+        rc, out, err = _front(front_end, env, "click", "--text", "Pay", "--json", cwd=short_tmp)
+        assert rc == 1 and json.loads(out)["error"]["kind"] == "connection", (out, err)
+        rc, out, err = _front(front_end, env, "click", "--text", "Pay")
+        assert rc == 1 and out == "" and "may or may not" in err, (out, err)
+        assert got[0]["argv"] == ["click", "--text", "Pay", "--json"]
+        assert os.path.samefile(got[0]["cwd"], short_tmp)
+    finally:
+        srv.close()
+
+
+def test_front_end_uses_the_callers_directory_and_falls_back(front_end, daemon, page, tmp_path):
+    with page("/index.html") as tid:
+        rc, out, err = _front(front_end, daemon.env, "--port", daemon.chrome, "screenshot", tid,
+                              "--out", "shot.png", "--json", cwd=tmp_path)
+        assert rc == 0, (out, err)
+        assert (tmp_path / "shot.png").read_bytes().startswith(b"\x89PNG")
+        assert os.path.samefile(json.loads(out)["out"], tmp_path / "shot.png")
+        rc, out, _ = _front(front_end, daemon.env, "--port", daemon.chrome, "pdf", tid, "--json", cwd=tmp_path)
+        assert rc == 0 and list(tmp_path.glob("page-*.pdf")), out
+        (tmp_path / "up.txt").write_text("x")
+        rc, out, _ = _front(front_end, daemon.env, "--port", daemon.chrome, "watch", tid, cwd=tmp_path)
+        assert rc == 0 and out.startswith("local "), out                 # not for the daemon
+        rc, out, _ = _front(front_end, daemon.env, "replay", "--burp", "-", cwd=tmp_path)
+        assert rc == 0 and out.startswith("local "), out                 # stdin is ours
+
+
+def test_python_client_passes_directory_and_stdin_through(daemon, server, tmp_path, page):
+    env = dict(daemon.env, PYTHONPATH=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    with page("/index.html") as tid:
+        p = subprocess.run([sys.executable, "-m", "chromectl", "--daemon", "--port", str(daemon.chrome),
+                            "html", tid, "--out", "page.html"], capture_output=True, text=True,
+                           timeout=60, cwd=tmp_path, env=env)
+        assert p.returncode == 0 and (tmp_path / "page.html").exists(), p.stdout + p.stderr
+    host = server.split("//")[1]
+    p = subprocess.run([sys.executable, "-m", "chromectl", "--daemon", "replay", "--burp", "-",
+                        "--scheme", "http", "--json"], input=f"GET /index.html HTTP/1.1\nHost: {host}\n\n",
+                       capture_output=True, text=True, timeout=60, cwd=tmp_path, env=env)
+    assert p.returncode == 0 and json.loads(p.stdout)["ok"] is True, p.stdout + p.stderr

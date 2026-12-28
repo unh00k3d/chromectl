@@ -141,8 +141,12 @@ class Client:
 
     def call(self, argv):
         """Run one command; return {ok, code, stdout, stderr}."""
-        _send(self._f, {"argv": list(argv)})
-        return _recv(self._f) or {}
+        _send(self._f, {"argv": list(argv), "cwd": os.getcwd()})
+        resp = _recv(self._f)
+        if resp is None:
+            raise ConnectionError("the daemon stopped before it answered; the command may "
+                                  "or may not have run")
+        return resp
 
     def close(self):
         with contextlib.suppress(Exception):
@@ -169,10 +173,20 @@ def is_running():
 
 
 def route(argv):
-    """Forward one argv to the daemon; print its output; return its exit code."""
+    """Forward one argv to the daemon; print its output; return its exit code, or None
+    when the command has to run in the caller's own process."""
     with _dial(timeout=None) as f:          # the command has its own time limits
-        _send(f, {"argv": list(argv)})
-        resp = _recv(f) or {}
+        _send(f, {"argv": list(argv), "cwd": os.getcwd()})
+        try:
+            resp = _recv(f)
+        except (OSError, ValueError):
+            resp = None
+    if resp is None:                        # not a success, and not safe to repeat
+        import chromectl.cli as cli
+        raise cli.UserError("the daemon stopped before it answered; the command may or may "
+                            "not have run", "connection")
+    if resp.get("passthrough"):
+        return None
     sys.stdout.write(resp.get("stdout", ""))
     sys.stderr.write(resp.get("stderr", ""))
     return int(resp.get("code", 0))
@@ -1081,7 +1095,28 @@ def _is_passthrough(args):
             or (args.cmd == "buffer" and getattr(args, "action", None) == "subscribe"))
 
 
-def _run_command(cli, argv):
+# Options and positionals that name a file or directory.
+_PATH_ARGS = ("out", "file", "files", "shot", "har", "burp", "curl", "body_file", "as_", "vs", "dir")
+
+
+def _reads_stdin(args):
+    return any(getattr(args, name, None) == "-" for name in _PATH_ARGS)
+
+
+def _use_cwd(args, cwd):
+    """Relative paths mean the caller's directory, not the one the daemon was started in."""
+    if not cwd:
+        return
+    args.cwd = cwd                       # for default output names
+    for name in _PATH_ARGS:
+        v = getattr(args, name, None)
+        if isinstance(v, str) and v:
+            setattr(args, name, os.path.join(cwd, os.path.expanduser(v)))
+        elif isinstance(v, list):
+            setattr(args, name, [os.path.join(cwd, os.path.expanduser(x)) for x in v])
+
+
+def _run_command(cli, argv, cwd=None):
     """Parse+dispatch one argv inside the daemon, capturing output and code.
 
     Reuses cli.dispatch (same -i resolution and error mapping as the CLI). The
@@ -1101,8 +1136,9 @@ def _run_command(cli, argv):
             code = e.code if isinstance(e.code, int) else (0 if e.code is None else 2)
             return {"ok": code == 0, "code": code,
                     "stdout": out.getvalue(), "stderr": errbuf.getvalue()}
-        if _is_passthrough(args):
+        if _is_passthrough(args) or _reads_stdin(args):
             return {"ok": True, "passthrough": True}
+        _use_cwd(args, cwd)
         code = 0
         try:
             cli.dispatch(args)
@@ -1142,7 +1178,7 @@ def _process(req, cli, started):
     argv = req.get("argv")
     if argv is None:
         return {"ok": False, "code": 2, "stdout": "", "stderr": "bad request: no argv\n"}
-    result = _run_command(cli, argv)
+    result = _run_command(cli, argv, req.get("cwd"))
     if not result.get("passthrough"):
         _evict_dead(cli)
     return result

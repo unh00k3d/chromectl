@@ -1877,7 +1877,7 @@ def cmd_pdf(a):
     try:
         c.call("Page.enable")
         data = c.call("Page.printToPDF", {"printBackground": True})["data"]
-        out = a.out or f"page-{int(time.time())}.pdf"
+        out = a.out or os.path.join(getattr(a, "cwd", ""), f"page-{int(time.time())}.pdf")
         with open(out, "wb") as f:
             f.write(base64.b64decode(data))
         return emit(a, {"ok": True, "out": os.path.abspath(out)},
@@ -6511,7 +6511,12 @@ def main():
         # into the daemon (it connects to the daemon and reads its stream).
         client_stream = args.cmd == "buffer" and getattr(args, "action", None) == "subscribe"
         if args.cmd not in _d.NON_ROUTABLE and not client_stream and _d.is_running():
-            sys.exit(_d.route(sys.argv[1:]))
+            try:
+                code = _d.route(sys.argv[1:])
+            except UserError as e:
+                die(args, e.kind, e)
+            if code is not None:           # None: the daemon wants it run here
+                sys.exit(code)
     try:
         dispatch(args)
     except KeyboardInterrupt:
