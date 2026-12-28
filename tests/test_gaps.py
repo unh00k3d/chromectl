@@ -398,7 +398,6 @@ def test_d4_wait_network_idle_sees_a_request_already_in_flight(jcli, tab, traffi
 
 
 # --- E. reading drops content without saying so -------------------------------------
-@gap("E1", 4)
 @pytest.mark.parametrize("name,content", [("read-cookie-banner.html", "Tax your vehicle"),
                                           ("read-thread.html", "Comment number 12")])
 def test_e1_read_keeps_the_main_content_or_says_so(jcli, tab, repros, name, content):
@@ -407,13 +406,11 @@ def test_e1_read_keeps_the_main_content_or_says_so(jcli, tab, repros, name, cont
     assert content in got["markdown"] or got.get("hint") or got.get("warnings"), got["markdown"][:300]
 
 
-@gap("E2", 4)
 def test_e2_text_sees_shadow_dom(jcli, tab, repros):
     got, _ = jcli("text", tab(f"{repros}/shadow-only.html"))
     assert "Account balance" in got["text"]
 
 
-@gap("E2", 4)
 def test_e2_links_sees_shadow_dom(jcli, tab, repros):
     got, _ = jcli("links", tab(f"{repros}/shadow-only.html"))
     assert [link["href"] for link in got] == ["https://example.com/pay"]
@@ -478,7 +475,6 @@ def test_e3_console_and_errors_keep_their_brackets(cli, tab, repros):
     assert p.returncode == 1 and "input[name=user]" in p.stderr, p.stderr
 
 
-@gap("E4", 4)
 def test_e4_a_full_screenshot_shows_the_page_below_16384_px(jcli, tab, repros, tmp_path):
     from .conftest import ReproHandler, serving
     tid = tab(f"{repros}/full-screenshot-tall.html")

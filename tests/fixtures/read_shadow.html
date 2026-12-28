@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>Shadow Reading</title></head>
+<body>
+<h1>Host title</h1>
+<span class="dup">Doc dup</span>
+<p class="lead">Light lead <a href="/light" id="light-link">Light link</a></p>
+
+<x-card id="card1">
+  <span slot="title" id="slotted-title">Slotted Title</span>
+  <a href="/slotted" id="slotted-link">Slotted <b>link</b></a>
+  <p id="unassigned" slot="missing">Unassigned light child</p>
+</x-card>
+
+<x-card id="card2"></x-card>
+<x-nested id="nested"></x-nested>
+<x-closed id="closed"></x-closed>
+
+<div id="hidden" style="display:none">Hidden display text</div>
+<div id="vis-hidden" style="visibility:hidden">Hidden visibility text<span style="visibility:visible">Visible override</span></div>
+
+<table id="tbl"><tr><td>Cell A</td><td>Cell B</td></tr><tr><td>Cell C</td><td>Cell D</td></tr></table>
+<pre id="pre">pre line 1
+  pre indented</pre>
+<p id="breaks">Before<br>After</p>
+<img src="pixel.png" alt="host image">
+<script>
+customElements.define('x-card', class extends HTMLElement {
+  constructor() {
+    super();
+    const r = this.attachShadow({mode: 'open'});
+    r.innerHTML = `
+      <style>.footer{color:red}</style>
+      <div class="wrap">
+        <h2 class="card-title"><slot name="title">Default Title</slot></h2>
+        <p class="body"><slot>Fallback body</slot></p>
+        <div class="footer"><slot name="foot">Fallback footer</slot></div>
+        <a class="shadow-link" href="https://example.com/shadow-link">Shadow link</a>
+        <img src="pixel.png" alt="">
+      </div>`;
+  }
+});
+customElements.define('x-inner', class extends HTMLElement {
+  constructor() {
+    super();
+    const r = this.attachShadow({mode: 'open'});
+    r.innerHTML = '<p class="deep">Nested inner text</p><span class="dup">Shadow dup</span>'
+                + '<a href="https://example.com/deep">Deep link</a>';
+  }
+});
+customElements.define('x-nested', class extends HTMLElement {
+  constructor() {
+    super();
+    const r = this.attachShadow({mode: 'open'});
+    r.innerHTML = '<div class="outer"><h2>Nested outer</h2><x-inner></x-inner>'
+                + '<a href="https://example.com/nested">Nested link</a></div>';
+  }
+});
+customElements.define('x-closed', class extends HTMLElement {
+  constructor() {
+    super();
+    const r = this.attachShadow({mode: 'closed'});
+    r.innerHTML = '<p>Closed ' + 'secret text</p>'
+                + '<a href="https://example.com/closed">Closed link</a>';
+  }
+});
+</script>
+</body>
+</html>
