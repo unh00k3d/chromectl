@@ -68,7 +68,7 @@ globalThis.__cx = (() => {
   function textOf(el, memo) {
     // textContent minus <script>/<style>/<template> bodies, through open shadow roots
     if (memo.has(el)) return memo.get(el);
-    let t = '';
+    let t = buttonValue(el);
     const kids = el.shadowRoot ? [...el.shadowRoot.childNodes, ...el.childNodes] : el.childNodes;
     for (const n of kids) {
       if (n.nodeType === 3) t += n.nodeValue;
@@ -77,7 +77,9 @@ globalThis.__cx = (() => {
     memo.set(el, t);
     return t;
   }
-  const labelOf = el => wsN(el.getAttribute('aria-label') || el.innerText || el.textContent
+  // <input type=submit value="Log in"> shows its value; it has no text
+  const buttonValue = el => el.tagName === 'INPUT' && /^(submit|button|reset)$/.test(el.type) ? el.value : '';
+  const labelOf = el => wsN(el.getAttribute('aria-label') || buttonValue(el) || el.innerText || el.textContent
                              || el.getAttribute('title') || el.getAttribute('alt') || '').slice(0, 70);
   const elInfo = el => el ? {tag: el.tagName.toLowerCase(), name: labelOf(el)} : null;
   function innermost(list) {
@@ -390,7 +392,10 @@ JS_INPUT_HELPERS = r"""
   function cxDesc(el) {
     if (!el) return 'nothing';
     const tag = (el.tagName || '').toLowerCase();
-    return el.id ? tag + '#' + el.id : tag;
+    if (el.id) return tag + '#' + el.id;
+    const t = (el.getAttribute('aria-label') || (cxEditable(el) ? '' : el.textContent) || '')
+      .replace(/\s+/g, ' ').trim();
+    return t ? `${tag} "${t.slice(0, 40)}"` : tag;
   }
   function cxEditable(el) {
     if (!el || el.nodeType !== 1) return false;
@@ -815,7 +820,9 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
         except DomError:
             raise
         except Exception as e:          # node vanished mid-check, context swapped, ...
-            why = f"unstable ({str(e)[:60]})"
+            # cut short by the deadline: the last real reason says more than the cut-off call
+            if time.time() < deadline or why == "not found":
+                why = f"unstable ({str(e)[:60]})"
             last = None
         if time.time() >= deadline:
             raise DomError(why)

@@ -358,3 +358,22 @@ def test_snapshot_of_a_very_long_list_stays_fast(jcli, page):
         assert rc == 0 and snap["total"] == 12000, snap
         assert snap["elements"][1]["selector"].endswith("button:nth-of-type(2)")
         assert time.time() - t0 < 15
+
+
+def test_a_submit_input_is_found_and_named_by_its_value(jcli, page):
+    with page("/empty.html") as tid:
+        jcli("eval", tid, "document.body.innerHTML = '<input type=submit value=\"Log in\" onclick=\"window.hit = 1\">'")
+        got, rc = jcli("click", tid, "--text", "Log in")
+        assert rc == 0 and got["hit"] == {"tag": "input", "name": "Log in"}, got
+        assert value(jcli, tid, "window.hit") == 1
+
+
+def test_a_modal_in_the_way_is_named(jcli, page):
+    with page("/empty.html") as tid:
+        jcli("eval", tid, "document.body.innerHTML = '<input id=q><button id=b>under</button>"
+                          "<dialog id=m style=\"width:90vw;height:90vh\"><a href=#>Promo link</a></dialog>';"
+                          "document.getElementById('m').showModal(); 1")
+        got, rc = jcli("click", tid, "--selector", "#b", "--timeout", "800")
+        assert rc == 1 and "obscured by <dialog#m>" in got["error"]["message"], got
+        got, rc = jcli("fill", tid, "x", "--selector", "#q", "--timeout", "800")
+        assert rc == 1 and 'a "Promo link" has it' in got["error"]["message"], got
