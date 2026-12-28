@@ -425,7 +425,7 @@ def test_screenshot_tile_height_respects_device_and_area_limits():
     assert cli._screenshot_tile_height(1000, 2) == 4000
     eight = cli._screenshot_tile_height(1000, 8)
     assert eight * 8 <= 16384 and 1000 * 8 * eight * 8 <= 16_000_000
-    assert eight == 250                                           # area cap kicks in
+    assert eight == 240                                           # area cap (250), whole device px
     wide = cli._screenshot_tile_height(6000, 1)
     assert wide <= 4000 and 6000 * wide <= 16_000_000
     scaled_wide = cli._screenshot_tile_height(4000, 2)
@@ -508,3 +508,22 @@ def test_full_screenshot_tiles_at_device_scale_factor_above_one(jcli, page, tmp_
         samples = sample_pixels(jcli, tid, out, tmp_path, coords)
         assert samples == [band_colour(jcli, tid, 9), band_colour(jcli, tid, 7),
                            band_colour(jcli, tid, 8)]
+
+
+@pytest.mark.parametrize("dpr", [1, 1.25, 1.5, 2, 3])
+def test_screenshot_tiles_end_on_whole_device_pixels(dpr):
+    """Otherwise neighbouring tiles are each rounded their own way and the seam is off by one."""
+    from chromectl import cli
+    for width in (360, 1280, 1440, 2560):
+        height = cli._screenshot_tile_height(width, dpr)
+        assert height >= 1 and height == int(height) and height * dpr == int(height * dpr), (width, height)
+
+
+def test_extract_reads_a_property_the_page_defined_itself(jcli, page):
+    """A custom element's `value` is a JavaScript property; only the page's own world has it."""
+    with page("/index.html") as tid:
+        value(jcli, tid, """customElements.define('x-field', class extends HTMLElement {
+              get value() { return 'from the class' } });
+            document.body.append(document.createElement('x-field')); 1""")
+        got, rc = jcli("extract", tid, "--field", "v=x-field@value")
+        assert rc == 0 and got == {"v": "from the class"}, got

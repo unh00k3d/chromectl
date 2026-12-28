@@ -1633,8 +1633,10 @@ def _screenshot_tile_height(css_width, dpr):
     """CSS px height of one screenshot tile, bounded by Chrome's device edge and memory."""
     dpr = dpr or 1.0
     device_width = max(1.0, float(css_width) * dpr)
-    return max(1.0, min(TILE_MAX_CSS, TILE_MAX_DEVICE / dpr,
-                        (TILE_MAX_PIXELS / device_width) / dpr))
+    height = min(TILE_MAX_CSS, TILE_MAX_DEVICE / dpr, (TILE_MAX_PIXELS / device_width) / dpr)
+    # a multiple of 20 is a whole number of device px at every common scale (1.1, 1.25, 1.5 …),
+    # so no tile begins in the middle of a pixel
+    return max(20, int(height // 20) * 20)
 
 
 def cmd_screenshot(a):

@@ -128,8 +128,8 @@ def _fn(body):
     return "function(doc) {\n" + _JS_HELPERS + body + "\n}"
 
 
-def _call(pg, js):
-    return pg.eval(f"({js})(document)")
+def _call(pg, js, own_world=True):
+    return pg.eval(f"({js})(document)", own_world=own_world)
 
 
 # --- text -------------------------------------------------------------------
@@ -252,7 +252,7 @@ EXTRACT_JS = _fn(r"""
 
 def collect_extract(pg, specs):
     js = EXTRACT_JS.replace("__SPECS__", json.dumps(specs, ensure_ascii=False))
-    return _call(pg, js) or {}
+    return _call(pg, js, own_world=False) or {}      # `@prop` may be the page's own property
 
 
 def combine_extract(parts, specs):

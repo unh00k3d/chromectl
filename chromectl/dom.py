@@ -212,9 +212,12 @@ class Page:
                 return fn()
             raise
 
-    def eval(self, expr, by_value=True):
+    def eval(self, expr, by_value=True, own_world=True):
+        """Evaluate in our isolated world, or (own_world=False) in the page's: only that one
+        has what the page's scripts defined, such as a custom element's properties."""
         def go():
-            r = self.c.call("Runtime.evaluate", {"expression": expr, "contextId": self.world(),
+            where = {"contextId": self.world()} if own_world else {}
+            r = self.c.call("Runtime.evaluate", {"expression": expr, **where,
                                                  "returnByValue": by_value, "awaitPromise": True,
                                                  "objectGroup": WORLD})
             if "exceptionDetails" in r:
