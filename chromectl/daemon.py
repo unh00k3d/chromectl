@@ -43,6 +43,40 @@ PIDFILE = os.path.join(_DIR, "daemon.pid")
 # between calls (the capture buffer) check it and refuse to run locally.
 _IN_DAEMON = False
 
+# Per-command thread-local output buffers. One proxy is installed on sys.stdout and
+# sys.stderr while serving; a command thread's writes land in its own StringIO,
+# while any other thread (including threads a command started) uses the real stream.
+_OUT_TLS = threading.local()
+
+
+class _StreamProxy:
+    def __init__(self, real, slot):
+        self._real = real
+        self._slot = slot
+
+    def _target(self):
+        buf = getattr(_OUT_TLS, self._slot, None)
+        return buf if buf is not None else self._real
+
+    def write(self, s):
+        return self._target().write(s)
+
+    def writelines(self, lines):
+        for line in lines:
+            self.write(line)
+
+    def flush(self):
+        t = self._target()
+        with contextlib.suppress(Exception):
+            t.flush()
+
+    def isatty(self):
+        t = self._target()
+        return t.isatty() if hasattr(t, "isatty") else False
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
 # Commands that stream/block (run until Ctrl-C or --max) or manage OS processes:
 # these must run in their own process, never inside the shared daemon loop.
 NON_ROUTABLE = {
@@ -97,7 +131,7 @@ class Client:
             c.call(["replay", "--burp", "req.txt", "--as", "a.json", "--json"])
     """
 
-    def __init__(self, timeout=30):
+    def __init__(self, timeout=None):
         if not is_running():
             raise ConnectionError("no daemon running (start it: chromectl daemon start)")
         self._s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -136,7 +170,7 @@ def is_running():
 
 def route(argv):
     """Forward one argv to the daemon; print its output; return its exit code."""
-    with _dial() as f:
+    with _dial(timeout=None) as f:          # the command has its own time limits
         _send(f, {"argv": list(argv)})
         resp = _recv(f) or {}
     sys.stdout.write(resp.get("stdout", ""))
@@ -196,17 +230,61 @@ def spawn_background():
 
 # --------------------------------------------------------------------------
 # capture ring buffer — a resident, always-on tap on a target's network traffic.
-# The daemon holds one CDP connection with Network enabled and a background
-# thread appending each request to a bounded deque, so an agent can watch traffic
-# accumulate and `replay --last` any of it without pre-arming a capture. Records
-# hold the full request (method/url/headers/postData) — enough to replay — but
-# not response bodies, so memory stays bounded by maxlen.
+# One capture per (instance, tab): each has its own CDP connection and ring, so
+# several tabs can be watched at once. `_capture_loop` appends through the
+# thread-aware `_BUFFER` router to the ring belonging to the current capture
+# thread; `buffer list/stop` and `replay --last` select the addressed instance's
+# most recently started buffer, or the named tab's buffer.
 # --------------------------------------------------------------------------
-_BUFFER = collections.deque(maxlen=1000)
-_BUFFER_LOCK = threading.Lock()
-_CAPTURE = None                 # {cdp, thread, stop, target, started} while running
+_LEGACY_BUFFER = collections.deque(maxlen=1000)
+_CAP_TLS = threading.local()
+
+
+class _BufferRouter:
+    """The module-global `_BUFFER` seen by `_capture_loop`: per-thread routing."""
+
+    def append(self, tx):
+        cap = getattr(_CAP_TLS, "cap", None)
+        if cap is None:
+            _LEGACY_BUFFER.append(tx)
+            return
+        with cap.lock:
+            cap.ring.append(tx)
+
+    def __iter__(self):
+        return iter(_LEGACY_BUFFER)
+
+    def __len__(self):
+        return len(_LEGACY_BUFFER)
+
+
+_BUFFER = _BufferRouter()
+_BUFFER_LOCK = threading.RLock()
+_CAPTURE_LOCK = threading.RLock()
+_CAPTURES = {}                  # (host, port, target_id) -> _Capture
+_STOPPED = {}                   # stopped/closed captures kept for list / --last
 _SUBSCRIBERS = set()            # live subscriber queues, fed by the capture loop
 _SUB_LOCK = threading.Lock()
+
+
+class _Capture:
+    def __init__(self, host, port, target, maxlen):
+        self.host, self.port = host, port
+        self.id = target.get("id", "")
+        self.target = target.get("url", "")
+        self.maxlen = maxlen
+        self.ring = collections.deque(maxlen=maxlen)
+        self.lock = threading.Lock()
+        self.stop = threading.Event()
+        self.cdp = None
+        self.thread = None
+        self.started = time.time()
+        self.state = "running"          # running | stopped | closed
+        self.reason = None
+
+    @property
+    def key(self):
+        return (self.host, self.port, self.id)
 
 
 def _compact(rid, r):
@@ -263,56 +341,202 @@ def _capture_loop(conn, stop, main_frame_id=None):
         log.feed(m)
 
 
+def _capture_thread(cap, conn):
+    _CAP_TLS.cap = cap
+    try:
+        _capture_loop(conn, cap.stop, cap.id)
+    except Exception:
+        pass
+    finally:
+        _CAP_TLS.cap = None
+        with cap.lock:
+            if cap.state == "running":
+                cap.state = "closed"
+                cap.reason = "tab closed"
+        with contextlib.suppress(Exception):
+            conn.close()
+
+
+def _host_port(host, port):
+    return str(host or "localhost"), int(port)
+
+
+def _matches_instance(cap, host, port):
+    if host is None and port is None:
+        return True
+    if host is None or port is None:
+        return False
+    return (cap.host, cap.port) == _host_port(host, port)
+
+
+def _select_capture(host=None, port=None, target=None, include_stopped=True):
+    """The addressed tab's capture, else the instance's most recently started one."""
+    tid = None
+    if target:
+        try:
+            import chromectl.cli as cli
+            tid = cli.resolve(host, port, target).get("id")
+        except Exception:
+            tid = None
+
+    def matches(cap):
+        if not _matches_instance(cap, host, port):
+            return False
+        if not target:
+            return True
+        if tid and cap.id == tid:
+            return True
+        return (cap.id.startswith(str(target))
+                or str(target).lower() in (cap.target or "").lower())
+
+    with _CAPTURE_LOCK:
+        pools = [list(_CAPTURES.values())]
+        if include_stopped:
+            pools.append(list(_STOPPED.values()))
+        for pool in pools:
+            cands = [c for c in pool if matches(c)]
+            if cands:
+                return max(cands, key=lambda c: c.started)
+    return None
+
+
+def has_capture(host, port, target):
+    return _select_capture(host, port, target) is not None
+
+
+def _tx_summary(items, maxn=None):
+    rows = [{"i": i, "method": x["method"], "url": x["url"],
+             "status": x["status"], "type": x["type"]}
+            for i, x in enumerate(items)]
+    return rows[-maxn:] if maxn is not None else rows
+
+
+def _has_running_capture():
+    with _CAPTURE_LOCK:
+        return any(c.state == "running" for c in _CAPTURES.values())
+
+
+def _prune_captures(keep=10):
+    """Drop the oldest captures that ended; a long-lived daemon would keep them all."""
+    ended = [(d, k, c) for d in (_CAPTURES, _STOPPED) for k, c in d.items()
+             if c.state != "running"]
+    ended.sort(key=lambda x: x[2].started, reverse=True)
+    for d, k, _ in ended[keep:]:
+        d.pop(k, None)
+
+
 def buffer_start(host, port, target, maxlen=1000):
-    global _CAPTURE, _BUFFER
     import chromectl.cli as cli
     if not _IN_DAEMON:
         raise cli.UserError("the capture buffer needs the daemon "
                             "(chromectl daemon start; then --daemon)", "bad-args")
-    if _CAPTURE:
-        raise cli.UserError("a capture buffer is already running (buffer stop first)", "exists")
+    h, p = _host_port(host, port)
     t = cli.resolve(host, port, target)
+    key = (h, p, t.get("id", ""))
+    with _CAPTURE_LOCK:
+        existing = _CAPTURES.get(key)
+        if existing is not None and existing.state == "running":
+            raise cli.UserError("a capture buffer is already running on that tab "
+                                "(buffer stop first)", "exists")
+        _CAPTURES.pop(key, None)
+        _STOPPED.pop(key, None)
     conn = cli.CDP(cli._target_ws(t))
-    conn.target_id = t.get("id")
-    conn.start_network(wait=True)               # also attaches cross-origin frames/workers
-    _BUFFER = collections.deque(maxlen=maxlen)
-    stop = threading.Event()
-    th = threading.Thread(target=_capture_loop, args=(conn, stop, t.get("id")), daemon=True)
-    _CAPTURE = {"cdp": conn, "thread": th, "stop": stop,
-                "target": t.get("url", ""), "started": time.time()}
+    try:
+        conn.target_id = t.get("id")
+        conn.start_network(wait=True)           # also attaches cross-origin frames/workers
+    except BaseException:
+        with contextlib.suppress(Exception):
+            conn.close()
+        raise
+    cap = _Capture(h, p, t, maxlen)
+    cap.cdp = conn
+    th = threading.Thread(target=_capture_thread, args=(cap, conn), daemon=True,
+                          name=f"capture-{h}-{p}-{cap.id}")
+    cap.thread = th
+    with _CAPTURE_LOCK:
+        existing = _CAPTURES.get(key)
+        if existing is not None and existing.state == "running":
+            with contextlib.suppress(Exception):
+                conn.close()
+            raise cli.UserError("a capture buffer is already running on that tab "
+                                "(buffer stop first)", "exists")
+        _CAPTURES[key] = cap
+        _prune_captures()
     th.start()
-    return {"target": t.get("url", ""), "id": t.get("id"), "maxlen": maxlen}
+    return {"target": cap.target, "id": cap.id, "maxlen": maxlen,
+            "instance": f"{h}:{p}"}
 
 
-def buffer_stop():
-    global _CAPTURE
-    if not _CAPTURE:
+def _stop_one(cap):
+    with cap.lock:
+        if cap.state == "running":
+            cap.state = "stopped"
+    cap.stop.set()
+    with contextlib.suppress(Exception):
+        cap.cdp.call("Network.disable", timeout=5)
+    with contextlib.suppress(Exception):
+        cap.cdp.close()
+    return {"stopped": True, "target": cap.target, "id": cap.id,
+            "instance": f"{cap.host}:{cap.port}"}
+
+
+def buffer_stop(host=None, port=None, target=None):
+    if host is None and port is None and target is None:
+        with _CAPTURE_LOCK:
+            caps = list(_CAPTURES.values())
+            _CAPTURES.clear()
+            for c in caps:
+                _STOPPED[c.key] = c
+        if not caps:
+            return {"stopped": False}
+        last = None
+        for c in caps:
+            last = _stop_one(c)
+        return last
+    cap = _select_capture(host, port, target, include_stopped=False)
+    if cap is None:
         return {"stopped": False}
-    _CAPTURE["stop"].set()
-    with contextlib.suppress(Exception):
-        _CAPTURE["cdp"].call("Network.disable", timeout=5)
-    with contextlib.suppress(Exception):
-        _CAPTURE["cdp"].close()
-    target = _CAPTURE["target"]
-    _CAPTURE = None
-    return {"stopped": True, "target": target}
+    with _CAPTURE_LOCK:
+        _CAPTURES.pop(cap.key, None)
+        _STOPPED[cap.key] = cap
+    return _stop_one(cap)
 
 
-def buffer_list(maxn=50):
-    with _BUFFER_LOCK:
-        items = list(_BUFFER)
-    running = bool(_CAPTURE)
-    return {"running": running, "target": _CAPTURE["target"] if running else None,
-            "count": len(items),
-            "transactions": [{"i": i, "method": x["method"], "url": x["url"],
-                              "status": x["status"], "type": x["type"]}
-                             for i, x in enumerate(items)][-maxn:]}
+def buffer_list(maxn=50, host=None, port=None, target=None):
+    if isinstance(_BUFFER, collections.deque):       # legacy/test direct-ring mode
+        with _BUFFER_LOCK:
+            items = list(_BUFFER)
+        return {"running": False, "state": "legacy", "closed": False, "target": None,
+                "id": None, "instance": None, "maxlen": None, "count": len(items),
+                "transactions": _tx_summary(items, maxn)}
+    cap = _select_capture(host, port, target)
+    if cap is None:
+        return {"running": False, "state": "none", "closed": False, "reason": None,
+                "target": None, "id": None, "instance": None, "maxlen": None,
+                "count": 0, "transactions": []}
+    with cap.lock:
+        if (cap.state == "running" and cap.thread is not None
+                and cap.thread.ident is not None and not cap.thread.is_alive()):
+            cap.state, cap.reason = "closed", "tab closed"
+        items = list(cap.ring)
+        state, reason = cap.state, cap.reason
+    return {"running": state == "running", "state": state, "closed": state == "closed",
+            "reason": reason, "target": cap.target, "id": cap.id,
+            "instance": f"{cap.host}:{cap.port}", "maxlen": cap.maxlen,
+            "count": len(items), "transactions": _tx_summary(items, maxn)}
 
 
-def buffer_get(index):
+def buffer_get(index, host=None, port=None, target=None):
     """Return the full record at index (negative counts from the end)."""
-    with _BUFFER_LOCK:
-        items = list(_BUFFER)
+    if isinstance(_BUFFER, collections.deque):       # legacy/test direct-ring mode
+        with _BUFFER_LOCK:
+            items = list(_BUFFER)
+    else:
+        cap = _select_capture(host, port, target)
+        if cap is None:
+            return None
+        with cap.lock:
+            items = list(cap.ring)
     if not items:
         return None
     try:
@@ -360,10 +584,10 @@ def subscribe(backlog=0, max_seconds=0):
 
 # --------------------------------------------------------------------------
 # resident hooks — scripts injected before any page script on every target.
-# Mirrors the capture buffer: one BROWSER-level CDP connection with auto-attach,
-# and a background thread that keeps the registered hooks applied to every current
-# and future page/webview session. This survives navigations and new tabs, which a
-# per-connection `hook` in the CLI cannot. See cli.STEALTH_JS.
+# One registry + browser-level attach thread PER (host, port): each keeps its own
+# CDP connection and applies its hooks to every current and future page/webview
+# session of that instance. When the browser goes away the hooks stay registered
+# and the thread polls (about once a second) to attach again on the same port.
 #
 # Two CDP realities shape the design (both verified against Chrome):
 #   * Browser-level auto-attach does NOT attach to tabs that already exist — we
@@ -376,23 +600,61 @@ def subscribe(backlog=0, max_seconds=0):
 #
 # The attach thread is the SOLE owner of its CDP connection (conn.call there
 # competes with nothing), so dispatch-thread entry points only mutate the shared
-# registry + a pending-removal list under _HOOK_LOCK and let the thread reconcile.
+# entry registry + a pending-removal list and let the thread reconcile.
 # --------------------------------------------------------------------------
-_HOOKS = collections.OrderedDict()   # id -> source           (dispatch thread writes, locked)
-_HOOK_REMOVE = []                    # ids pending removal     (dispatch thread appends, locked)
-_HOOK_LOCK = threading.Lock()
-_HOOK_ATTACH = None                  # {cdp, thread, stop} while active
-_HOOK_IDENT = {}                     # id -> {sessionId: script identifier}  (attach thread owns)
-_HOOK_SESSIONS = {}                  # sessionId -> targetId                 (attach thread owns)
-_HOOK_PREEXISTING = set()            # targetIds present when we attached (never reload these)
-_HOOK_RELOADED = set()               # sessionIds already reloaded once (avoid loops)
+_HOOK_INSTANCES = {}                 # (host, port) -> _HookInstance
+_HOOK_REG_LOCK = threading.RLock()
+_HOOK_SEQ_LOCK = threading.Lock()
 _HOOK_SEQ = 0
+
+
+class _HookInstance:
+    def __init__(self, host, port):
+        self.host, self.port = host, port
+        self.label = f"{host}:{port}"
+        self.lock = threading.RLock()          # registry + session data
+        self.attach_lock = threading.Lock()    # one creator at a time
+        self.hooks = collections.OrderedDict()
+        self.pending_remove = []
+        self.ident = {}                        # id -> {sessionId: identifier}
+        self.sessions = {}                     # sessionId -> targetId
+        self.preexisting = set()
+        self.reloaded = set()
+        self.conn = None
+        self.thread = None
+        self.stop = None
+        self.attached = False
+
+
+def _hook_key(host, port):
+    return _host_port(host, port)
+
+
+def _hook_label(host, port):
+    h, p = _host_port(host, port)
+    return f"{h}:{p}"
+
+
+def _hook_instance(host, port):
+    key = _hook_key(host, port)
+    with _HOOK_REG_LOCK:
+        inst = _HOOK_INSTANCES.get(key)
+        if inst is None:
+            inst = _HookInstance(key[0], key[1])
+            _HOOK_INSTANCES[key] = inst
+        return inst
+
+
+def _hook_get(host, port):
+    with _HOOK_REG_LOCK:
+        return _HOOK_INSTANCES.get(_hook_key(host, port))
 
 
 def _hook_new_id():
     global _HOOK_SEQ
-    _HOOK_SEQ += 1
-    return f"h{_HOOK_SEQ}"
+    with _HOOK_SEQ_LOCK:
+        _HOOK_SEQ += 1
+        return f"h{_HOOK_SEQ}"
 
 
 def _hook_drain(conn, timeout):
@@ -405,66 +667,102 @@ def _hook_drain(conn, timeout):
         return None
 
 
-def _hook_reconcile(conn):
+def _hook_clear_live(inst, conn=None):
+    with inst.lock:
+        if conn is not None and inst.conn is not conn:
+            return
+        inst.attached = False
+        inst.conn = None
+        inst.sessions.clear()
+        inst.ident.clear()
+        inst.preexisting.clear()
+        inst.reloaded.clear()
+
+
+def _hook_drain_offline(inst):
+    """Removals need no CDP calls while disconnected: drop them from the registry."""
+    with inst.lock:
+        for hid in list(inst.pending_remove):
+            inst.hooks.pop(hid, None)
+            inst.ident.pop(hid, None)
+            with contextlib.suppress(ValueError):
+                inst.pending_remove.remove(hid)
+
+
+def _hook_reconcile(inst, conn):
     """Register any (hook, session) pair not yet applied and process removals.
 
     Attach-thread only, so conn has a single owner here."""
-    with _HOOK_LOCK:
-        hooks = list(_HOOKS.items())
-        removing = list(_HOOK_REMOVE)
+    with inst.lock:
+        hooks = list(inst.hooks.items())
+        removing = list(inst.pending_remove)
+        sessions = list(inst.sessions)
+        ident_seen = {hid: set(seen) for hid, seen in inst.ident.items()}
+    removing_set = set(removing)
     for hid, source in hooks:
-        seen = _HOOK_IDENT.setdefault(hid, {})
-        for sid in list(_HOOK_SESSIONS):
+        if hid in removing_set:
+            continue
+        seen = ident_seen.get(hid, set())
+        for sid in sessions:
             if sid in seen:
                 continue
             try:
                 r = conn.call("Page.addScriptToEvaluateOnNewDocument",
                               {"source": source}, session_id=sid)
-                seen[sid] = r.get("identifier")
             except Exception:
-                pass
+                continue
+            ident = r.get("identifier")
+            with inst.lock:
+                if hid in inst.hooks:
+                    inst.ident.setdefault(hid, {})[sid] = ident
     if removing:
         for hid in removing:
-            for sid, ident in list(_HOOK_IDENT.get(hid, {}).items()):
+            with inst.lock:
+                idents = list(inst.ident.get(hid, {}).items())
+            for sid, ident in idents:
                 with contextlib.suppress(Exception):
                     conn.call("Page.removeScriptToEvaluateOnNewDocument",
                               {"identifier": ident}, session_id=sid)
-            _HOOK_IDENT.pop(hid, None)
-        with _HOOK_LOCK:
-            for hid in removing:
-                _HOOKS.pop(hid, None)
-                if hid in _HOOK_REMOVE:
-                    _HOOK_REMOVE.remove(hid)
+            with inst.lock:
+                inst.ident.pop(hid, None)
+                inst.hooks.pop(hid, None)
+                with contextlib.suppress(ValueError):
+                    inst.pending_remove.remove(hid)
 
 
-def _hook_missed_first_load(target_id, session_id, url):
+def _hook_missed_first_load(inst, target_id, session_id, url):
     """A brand-new tab already sitting at a real URL when we attached — its first
     document loaded before the script was registered, so reload once to apply it."""
-    if target_id in _HOOK_PREEXISTING or session_id in _HOOK_RELOADED:
-        return False
+    with inst.lock:
+        if target_id in inst.preexisting or session_id in inst.reloaded:
+            return False
     return bool(url) and url != "about:blank" and not url.startswith("chrome://")
 
 
-def _hook_attach_loop(conn, stop):
+def _hook_session_loop(inst, conn, stop):
     try:
         while not stop.is_set():
-            _hook_reconcile(conn)
+            if not getattr(conn.conn, "connected", True):
+                return "error"
+            _hook_reconcile(inst, conn)
             m = _hook_drain(conn, 0.1)
             if m is None:
                 continue
             if "__error__" in m:
-                break
+                return "error"
             method, p = m.get("method"), m.get("params", {})
             if method == "Target.attachedToTarget":
                 sid, ti = p.get("sessionId"), p.get("targetInfo", {})
                 tid, turl = ti.get("targetId"), ti.get("url", "")
                 if ti.get("type") in ("page", "webview"):
-                    _HOOK_SESSIONS[sid] = tid
+                    with inst.lock:
+                        inst.sessions[sid] = tid
                     with contextlib.suppress(Exception):
                         conn.call("Page.enable", session_id=sid)
-                    _hook_reconcile(conn)          # register before the page runs (blank tabs)
-                    if _hook_missed_first_load(tid, sid, turl):
-                        _HOOK_RELOADED.add(sid)
+                    _hook_reconcile(inst, conn)    # register before the page runs (blank tabs)
+                    if _hook_missed_first_load(inst, tid, sid, turl):
+                        with inst.lock:
+                            inst.reloaded.add(sid)
                         with contextlib.suppress(Exception):
                             conn.call("Page.reload", session_id=sid)   # apply to the first load
                 # resume the target whether or not we hook it (it may have paused on start)
@@ -472,59 +770,131 @@ def _hook_attach_loop(conn, stop):
                     conn.call("Runtime.runIfWaitingForDebugger", session_id=sid)
             elif method == "Target.detachedFromTarget":
                 sid = p.get("sessionId")
-                _HOOK_SESSIONS.pop(sid, None)
-                _HOOK_RELOADED.discard(sid)
-                for seen in _HOOK_IDENT.values():
-                    seen.pop(sid, None)
-    finally:
+                with inst.lock:
+                    inst.sessions.pop(sid, None)
+                    inst.reloaded.discard(sid)
+                    for seen in inst.ident.values():
+                        seen.pop(sid, None)
+        return "stop"
+    except Exception:
+        return "error"
+
+
+def _hook_connect(inst):
+    import chromectl.cli as cli
+    conn = cli.CDP(cli.browser_ws(inst.host, inst.port))
+    try:
+        # Snapshot the tabs open right now: auto-attach won't report them, and we must
+        # NOT reload them (they're the user's, mid-task). Then enable auto-attach for
+        # every FUTURE tab and explicitly attach to each pre-existing one. All of this
+        # is synchronous so a tab opened right after hook_add is already covered; stray
+        # attachedToTarget events buffer on conn and the loop drains them once it owns it.
+        pre = set()
         with contextlib.suppress(Exception):
-            conn.call("Target.setAutoAttach",
-                      {"autoAttach": False, "waitForDebuggerOnStart": False, "flatten": True},
-                      timeout=5)
+            for t in cli.list_targets(inst.host, inst.port):
+                if t.get("type") in ("page", "webview"):
+                    pre.add(t["id"])
+        with inst.lock:
+            inst.preexisting = set(pre)
+            inst.reloaded.clear()
+        conn.call("Target.setAutoAttach",
+                  {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True})
+        for tid in pre:
+            with contextlib.suppress(Exception):
+                conn.call("Target.attachToTarget", {"targetId": tid, "flatten": True})
+    except BaseException:
         with contextlib.suppress(Exception):
             conn.close()
-        _HOOK_SESSIONS.clear()
-        _HOOK_IDENT.clear()
-        _HOOK_PREEXISTING.clear()
-        _HOOK_RELOADED.clear()
+        raise
+    return conn
 
 
-def _hook_ensure_attached(host, port):
-    global _HOOK_ATTACH
-    if _HOOK_ATTACH:
-        return
-    import chromectl.cli as cli
-    conn = cli.CDP(cli.browser_ws(host, port))
-    # Snapshot the tabs open right now: auto-attach won't report them, and we must
-    # NOT reload them (they're the user's, mid-task). Then enable auto-attach for
-    # every FUTURE tab and explicitly attach to each pre-existing one. All of this
-    # is synchronous so a tab opened right after hook_add is already covered; stray
-    # attachedToTarget events buffer on conn and the loop drains them once it owns it.
-    _HOOK_PREEXISTING.clear()
-    _HOOK_RELOADED.clear()
-    with contextlib.suppress(Exception):
-        for t in cli.list_targets(host, port):
-            if t.get("type") in ("page", "webview"):
-                _HOOK_PREEXISTING.add(t["id"])
-    conn.call("Target.setAutoAttach",
-              {"autoAttach": True, "waitForDebuggerOnStart": True, "flatten": True})
-    for tid in list(_HOOK_PREEXISTING):
+def _hook_manager_loop(inst, first_conn, stop):
+    conn = first_conn
+    owner = first_conn
+    try:
+        while not stop.is_set():
+            with inst.lock:
+                has_hooks = bool(inst.hooks)
+            if not has_hooks:
+                break
+            if conn is None:
+                try:
+                    conn = _hook_connect(inst)
+                except Exception:
+                    conn = None
+                    _hook_drain_offline(inst)
+                    with inst.lock:
+                        if not inst.hooks:
+                            break
+                    if stop.wait(1.0):
+                        break
+                    continue
+                owner = conn
+                with inst.lock:
+                    inst.conn = conn
+                    inst.attached = True
+            reason = _hook_session_loop(inst, conn, stop)
+            if reason == "stop":
+                with contextlib.suppress(Exception):
+                    conn.call("Target.setAutoAttach",
+                              {"autoAttach": False, "waitForDebuggerOnStart": False,
+                               "flatten": True}, timeout=2)
+            with contextlib.suppress(Exception):
+                conn.close()
+            conn = None
+            _hook_clear_live(inst, owner)
+            _hook_drain_offline(inst)
+            if stop.is_set():
+                break
+            with inst.lock:
+                if not inst.hooks:
+                    break
+            if stop.wait(1.0):
+                break
+    finally:
         with contextlib.suppress(Exception):
-            conn.call("Target.attachToTarget", {"targetId": tid, "flatten": True})
-    stop = threading.Event()
-    th = threading.Thread(target=_hook_attach_loop, args=(conn, stop), daemon=True)
-    _HOOK_ATTACH = {"cdp": conn, "thread": th, "stop": stop}
-    th.start()
+            if conn is not None:
+                conn.call("Target.setAutoAttach",
+                          {"autoAttach": False, "waitForDebuggerOnStart": False,
+                           "flatten": True}, timeout=2)
+                conn.close()
+        _hook_clear_live(inst, owner)
+        _hook_drain_offline(inst)
+        with inst.lock:
+            if inst.thread is threading.current_thread():
+                inst.thread = None
+                inst.stop = None
 
 
-def _hook_maybe_detach():
+def _hook_ensure_attached(inst):
+    with inst.attach_lock:
+        with inst.lock:
+            th, stop = inst.thread, inst.stop
+        if th is not None and th.is_alive() and (stop is None or not stop.is_set()):
+            return
+        if th is not None and th.is_alive():
+            th.join(timeout=2.0)
+        conn = _hook_connect(inst)
+        stop_ev = threading.Event()
+        th = threading.Thread(target=_hook_manager_loop, args=(inst, conn, stop_ev),
+                              daemon=True, name=f"hooks-{inst.host}-{inst.port}")
+        with inst.lock:
+            inst.conn = conn
+            inst.stop = stop_ev
+            inst.attached = True
+            inst.thread = th
+        th.start()
+
+
+def _hook_maybe_detach(inst):
     """Tear the auto-attach connection down once nothing is registered."""
-    global _HOOK_ATTACH
-    with _HOOK_LOCK:
-        empty = not _HOOKS
-    if empty and _HOOK_ATTACH:
-        _HOOK_ATTACH["stop"].set()          # the attach thread closes conn on exit
-        _HOOK_ATTACH = None
+    with inst.lock:
+        if inst.hooks:
+            return
+        stop = inst.stop
+    if stop is not None and not stop.is_set():
+        stop.set()                          # the attach thread closes conn on exit
 
 
 def _hook_wait(pred, timeout=2.0):
@@ -533,67 +903,162 @@ def _hook_wait(pred, timeout=2.0):
         time.sleep(0.05)
 
 
+def _hook_ready(inst, hid):
+    with inst.lock:
+        return (len(inst.sessions) >= len(inst.preexisting)
+                and len(inst.ident.get(hid, {})) >= len(inst.sessions))
+
+
+def _hook_applied(inst, hid):
+    with inst.lock:
+        return len(inst.ident.get(hid, {}))
+
+
+def _hook_attached(inst):
+    with inst.lock:
+        return inst.attached
+
+
+def _hook_hook_absent(inst, hid):
+    with inst.lock:
+        return hid not in inst.hooks
+
+
+def _hook_has_hooks(inst):
+    with inst.lock:
+        return bool(inst.hooks)
+
+
 def hook_add(host, port, source, hook_id=None):
     """Register a hook and (re)apply it to every current and future target."""
     import chromectl.cli as cli
     if not _IN_DAEMON:
         raise cli.UserError("resident hooks need the daemon "
                             "(chromectl daemon start; then --daemon)", "bad-args")
+    inst = _hook_instance(host, port)
     hid = hook_id or _hook_new_id()
-    with _HOOK_LOCK:
-        _HOOKS[hid] = source
-    _hook_ensure_attached(host, port)
+    with inst.lock:
+        inst.hooks[hid] = source
+        with contextlib.suppress(ValueError):
+            inst.pending_remove.remove(hid)
+    try:
+        _hook_ensure_attached(inst)
+    except BaseException:
+        with inst.lock:
+            if inst.hooks.get(hid) == source:
+                inst.hooks.pop(hid, None)
+        raise
     # let the attach thread apply to the tabs open right now, for an honest count
-    _hook_wait(lambda: len(_HOOK_IDENT.get(hid, {})) >= len(_HOOK_SESSIONS))
-    return {"id": hid, "sessions": len(_HOOK_IDENT.get(hid, {}))}
+    _hook_wait(lambda: _hook_ready(inst, hid))
+    return {"id": hid, "sessions": _hook_applied(inst, hid),
+            "instance": inst.label, "attached": _hook_attached(inst)}
 
 
-def hook_remove(hook_id):
-    with _HOOK_LOCK:
-        exists = hook_id in _HOOKS
-        if exists and hook_id not in _HOOK_REMOVE:
-            _HOOK_REMOVE.append(hook_id)
+def hook_remove(host, port, hook_id):
+    inst = _hook_get(host, port)
+    label = _hook_label(host, port)
+    if inst is None:
+        return {"removed": False, "id": hook_id, "instance": label}
+    with inst.lock:
+        exists = hook_id in inst.hooks
+        if exists and hook_id not in inst.pending_remove:
+            inst.pending_remove.append(hook_id)
+        need_live = inst.attached and inst.conn is not None
+        if exists and not need_live:
+            inst.hooks.pop(hook_id, None)
+            inst.ident.pop(hook_id, None)
+            with contextlib.suppress(ValueError):
+                inst.pending_remove.remove(hook_id)
     if not exists:
-        return {"removed": False, "id": hook_id}
-    _hook_wait(lambda: hook_id not in _HOOKS)
-    _hook_maybe_detach()
-    return {"removed": True, "id": hook_id}
+        return {"removed": False, "id": hook_id, "instance": label}
+    if need_live:
+        _hook_wait(lambda: _hook_hook_absent(inst, hook_id))
+        _hook_drain_offline(inst)
+        with inst.lock:
+            inst.hooks.pop(hook_id, None)
+            inst.ident.pop(hook_id, None)
+            with contextlib.suppress(ValueError):
+                inst.pending_remove.remove(hook_id)
+    _hook_maybe_detach(inst)
+    return {"removed": True, "id": hook_id, "instance": label}
 
 
-def hook_clear():
-    with _HOOK_LOCK:
-        ids = list(_HOOKS)
+def hook_clear(host, port):
+    inst = _hook_get(host, port)
+    label = _hook_label(host, port)
+    if inst is None:
+        return {"removed": 0, "instance": label}
+    with inst.lock:
+        ids = list(inst.hooks)
         for hid in ids:
-            if hid not in _HOOK_REMOVE:
-                _HOOK_REMOVE.append(hid)
+            if hid not in inst.pending_remove:
+                inst.pending_remove.append(hid)
+        need_live = inst.attached and inst.conn is not None
+        if not need_live:
+            for hid in ids:
+                inst.hooks.pop(hid, None)
+                inst.ident.pop(hid, None)
+            inst.pending_remove.clear()
     if ids:
-        _hook_wait(lambda: not _HOOKS)
-    _hook_maybe_detach()
-    return {"removed": len(ids)}
+        if need_live:
+            _hook_wait(lambda: not _hook_has_hooks(inst))
+            _hook_drain_offline(inst)
+            with inst.lock:
+                for hid in ids:
+                    inst.hooks.pop(hid, None)
+                    inst.ident.pop(hid, None)
+                    with contextlib.suppress(ValueError):
+                        inst.pending_remove.remove(hid)
+        _hook_maybe_detach(inst)
+    return {"removed": len(ids), "instance": label}
 
 
-def hook_list():
-    with _HOOK_LOCK:
-        items = list(_HOOKS.items())
-    hooks = [{"id": hid, "source": src, "sessions": len(_HOOK_IDENT.get(hid, {}))}
-             for hid, src in items]
-    return {"running": bool(_HOOK_ATTACH), "targets": len(_HOOK_SESSIONS), "hooks": hooks}
+def hook_list(host, port):
+    inst = _hook_get(host, port)
+    label = _hook_label(host, port)
+    if inst is None:
+        return {"running": False, "attached": False, "instance": label,
+                "targets": 0, "hooks": []}
+    with inst.lock:
+        attached = inst.attached
+        targets = len(inst.sessions)
+        items = list(inst.hooks.items())
+        hooks = [{"id": hid, "source": src,
+                  "sessions": len(inst.ident.get(hid, {})),
+                  "instance": label, "attached": attached}
+                 for hid, src in items]
+    return {"running": attached, "attached": attached, "instance": label,
+            "targets": targets, "hooks": hooks}
+
+
+def _hook_status():
+    with _HOOK_REG_LOCK:
+        insts = list(_HOOK_INSTANCES.values())
+    total = 0
+    for inst in insts:
+        with inst.lock:
+            total += len(inst.hooks)
+    return total
 
 
 def hook_shutdown():
-    global _HOOK_ATTACH
-    if _HOOK_ATTACH:
-        _HOOK_ATTACH["stop"].set()
-        _HOOK_ATTACH = None
-    with _HOOK_LOCK:
-        _HOOKS.clear()
-        _HOOK_REMOVE.clear()
+    with _HOOK_REG_LOCK:
+        insts = list(_HOOK_INSTANCES.values())
+        _HOOK_INSTANCES.clear()
+    for inst in insts:
+        with inst.lock:
+            stop = inst.stop
+            inst.hooks.clear()
+            inst.pending_remove.clear()
+        if stop is not None:
+            stop.set()
 
 
 # --------------------------------------------------------------------------
 # server side
 # --------------------------------------------------------------------------
 _PARSER = None
+_PARSE_LOCK = threading.RLock()
 
 
 def _parser(cli):
@@ -601,9 +1066,10 @@ def _parser(cli):
     ~11ms — the dominant per-call expense — and argparse parsers are safe to
     parse_args() repeatedly (each call returns a fresh Namespace)."""
     global _PARSER
-    if _PARSER is None:
-        _PARSER = cli.build_parser()
-    return _PARSER
+    with _PARSE_LOCK:
+        if _PARSER is None:
+            _PARSER = cli.build_parser()
+        return _PARSER
 
 
 def _is_passthrough(args):
@@ -619,24 +1085,25 @@ def _run_command(cli, argv):
     """Parse+dispatch one argv inside the daemon, capturing output and code.
 
     Reuses cli.dispatch (same -i resolution and error mapping as the CLI). The
-    lazy consoles are reset so any human-mode rich output lands in our captured
-    buffers rather than the daemon's own stdout. Returns a response dict; a
-    non-routable command yields {"passthrough": true} so the client runs it
-    locally instead.
+    serving process installs thread-aware proxies on sys.stdout/sys.stderr; this
+    command thread's buffers catch its output (including rich) without touching
+    another command's. Returns a response dict; a non-routable command yields
+    {"passthrough": true} so the client runs it locally instead.
     """
     out, errbuf = io.StringIO(), io.StringIO()
-    cli.console._real = None
-    cli.err._real = None
-    code = 0
-    with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errbuf):
+    _OUT_TLS.stdout = out
+    _OUT_TLS.stderr = errbuf
+    try:
         try:
-            args = cli.parse_argv(argv, _parser(cli))
+            with _PARSE_LOCK:
+                args = cli.parse_argv(argv, _parser(cli))
         except SystemExit as e:             # argparse rejected the args
             code = e.code if isinstance(e.code, int) else (0 if e.code is None else 2)
             return {"ok": code == 0, "code": code,
                     "stdout": out.getvalue(), "stderr": errbuf.getvalue()}
         if _is_passthrough(args):
             return {"ok": True, "passthrough": True}
+        code = 0
         try:
             cli.dispatch(args)
         except SystemExit as e:             # die() exits this way
@@ -644,14 +1111,15 @@ def _run_command(cli, argv):
         except BaseException as e:          # never let one bad request kill the loop
             code = 1
             errbuf.write(f"{type(e).__name__}: {e}\n")
-    return {"ok": code == 0, "code": code,
-            "stdout": out.getvalue(), "stderr": errbuf.getvalue()}
+        return {"ok": code == 0, "code": code,
+                "stdout": out.getvalue(), "stderr": errbuf.getvalue()}
+    finally:
+        for name in ("stdout", "stderr"):
+            with contextlib.suppress(AttributeError):
+                delattr(_OUT_TLS, name)
+        cli._release_pool_locks()
 
 
-# Commands run one at a time under this lock (the connection pool and the
-# per-request stdout redirect are process-global); subscribe streams run outside
-# it, concurrently, so a live subscriber never blocks command service.
-_DISPATCH_LOCK = threading.Lock()
 _STOP = threading.Event()
 _SRV = None                     # the listening socket, so shutdown can unblock accept()
 
@@ -663,19 +1131,20 @@ def _process(req, cli, started):
     if op == "ping":
         return {"ok": True}
     if op == "status":
+        with cli._POOL_LOCK:
+            pooled = len(cli._RUN_POOL)
         return {"ok": True, "pid": os.getpid(),
                 "uptime": round(time.time() - started, 1),
-                "pooled": len(cli._RUN_POOL), "capturing": bool(_CAPTURE),
-                "subscribers": len(_SUBSCRIBERS), "hooks": len(_HOOKS)}
+                "pooled": pooled, "capturing": _has_running_capture(),
+                "subscribers": len(_SUBSCRIBERS), "hooks": _hook_status()}
     if op == "shutdown":
         return {"ok": True, "shutdown": True}
     argv = req.get("argv")
     if argv is None:
         return {"ok": False, "code": 2, "stdout": "", "stderr": "bad request: no argv\n"}
-    with _DISPATCH_LOCK:                     # serialize command execution
-        result = _run_command(cli, argv)
-        if not result.get("passthrough"):
-            _evict_dead(cli)
+    result = _run_command(cli, argv)
+    if not result.get("passthrough"):
+        _evict_dead(cli)
     return result
 
 
@@ -688,12 +1157,19 @@ def _serve_subscribe(f, req):
     with _SUB_LOCK:
         _SUBSCRIBERS.add(q)
     try:
-        _send(f, {"event": "subscribed", "capturing": bool(_CAPTURE),
-                  "target": _CAPTURE["target"] if _CAPTURE else None})
+        cap = _select_capture()
+        _send(f, {"event": "subscribed", "capturing": _has_running_capture(),
+                  "target": cap.target if cap else None})
         backlog = int(req.get("backlog") or 0)
         if backlog:
-            with _BUFFER_LOCK:
-                recent = list(_BUFFER)[-backlog:]
+            if isinstance(_BUFFER, collections.deque):
+                with _BUFFER_LOCK:
+                    recent = list(_BUFFER)[-backlog:]
+            elif cap is not None:
+                with cap.lock:
+                    recent = list(cap.ring)[-backlog:]
+            else:
+                recent = []
             for tx in recent:
                 _send(f, {"event": "request", "tx": tx})
         while not _STOP.is_set():
@@ -744,15 +1220,16 @@ def _handle(conn, cli, started):
 def _evict_dead(cli):
     """Drop pooled connections whose reader thread has died, so the next call
     for that target reconnects instead of raising on a corpse."""
-    for ws, c in list(cli._RUN_POOL.items()):
-        if not getattr(c, "_alive", False):
-            cli._RUN_POOL.pop(ws, None)
+    with cli._POOL_LOCK:
+        for ws, c in list(cli._RUN_POOL.items()):
+            if not getattr(c, "_alive", False):
+                cli._RUN_POOL.pop(ws, None)
 
 
 def serve():
     """Run the accept loop until a shutdown op. Blocks. One thread per
-    connection: commands are serialized by _DISPATCH_LOCK; subscribe streams run
-    concurrently so they never block command service."""
+    connection: commands run concurrently, serialized per tab by the pooled
+    connection's lock; subscribe streams run alongside them."""
     global _IN_DAEMON, _SRV
     import chromectl.cli as cli
     os.makedirs(_DIR, exist_ok=True)
@@ -768,6 +1245,10 @@ def serve():
     _SRV = srv
     with open(PIDFILE, "w") as f:
         f.write(str(os.getpid()))
+    real_out, real_err = sys.stdout, sys.stderr
+    out_proxy = _StreamProxy(real_out, "stdout")
+    err_proxy = _StreamProxy(real_err, "stderr")
+    sys.stdout, sys.stderr = out_proxy, err_proxy
     cli._RUN_ACTIVE = True                  # make connect() pool into cli._RUN_POOL
     _IN_DAEMON = True
     started = time.time()
@@ -792,11 +1273,18 @@ def serve():
         with contextlib.suppress(Exception):
             srv.close()
         _SRV = None
-        for c in list(cli._RUN_POOL.values()):
+        with cli._POOL_LOCK:
+            conns = list(cli._RUN_POOL.values())
+            cli._RUN_POOL.clear()
+            cli._POOL_PENDING.clear()
+        for c in conns:
             c._pooled = False
             with contextlib.suppress(Exception):
                 c.close()
-        cli._RUN_POOL.clear()
+        if sys.stdout is out_proxy:
+            sys.stdout = real_out
+        if sys.stderr is err_proxy:
+            sys.stderr = real_err
         # Only remove the socket/pidfile if they're still ours: on a rapid
         # stop→start, a newer daemon may already own them, and a blind unlink
         # here would delete the live one's files out from under it.
