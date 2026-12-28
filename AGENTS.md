@@ -36,6 +36,11 @@ Profiles **persist by default** per name — cookies/logins survive restarts. Ta
 chromectl -i work open https://site && chromectl -i work read --json
 ```
 
+A headless window is 1440x900 unless you pass `-- --window-size=W,H` (or `--stealth`, 1920x1080).
+In profiles it creates, chromectl turns off Chrome's "this password was in a breach" dialog,
+which would block all input to the tab. A directory of your own passed as `--profile` is left
+as it is.
+
 ## Proxies and extra Chrome flags (`start` only)
 
 ```bash
@@ -72,6 +77,13 @@ chromectl -i work run --step 'open https://site/login' \
   --step 'fill-form --set #user=ada --set #pass=secret --submit #go' \
   --step 'wait --url /dashboard' --step 'read'
 ```
+
+- A step may name another browser with its own `-i NAME` / `--port N`; each browser keeps its
+  own current tab.
+- With a current tab, the words after `fill`, `type`, `press`, `eval` and `upload` are all
+  content: `type main page` types "main page". To aim such a step at another tab, start with
+  its id (8 characters or more, from `list`). Titles and URLs select a tab in every other
+  command, and in these before any tab is current.
 
 Add `--json` to the `run` itself (not to the steps) to get every step's result back
 as one array — see below.
@@ -162,7 +174,7 @@ itself still has side-channels.
 failures: `{"ok": false, "error": {"kind": "...", "message": "..."}}`, still with a
 non-zero exit — so parsing stdout always yields a value instead of an empty string.
 
-Branch on `error.kind`: `bad-args`, `no-instance`, `no-target`, `not-found`, `exists`, `timeout`, `js-exception`, `no-snapshot`, `no-history`, `no-storage`, `close-failed`, `launch-failed`, `missing-dep`, `tool-failed`, `connection`, `cdp`.
+Branch on `error.kind`: `bad-args`, `no-instance`, `no-target`, `not-found`, `exists`, `timeout`, `js-exception`, `no-snapshot`, `no-history`, `no-storage`, `close-failed`, `navigation-failed`, `launch-failed`, `missing-dep`, `tool-failed`, `connection`, `cdp`.
 
 `run --json` returns the whole batch at once — every step runs in its own `--json`
 mode and its result is captured:
@@ -176,6 +188,24 @@ mode and its result is captured:
 
 `watch`, `console` and `intercept` stream until interrupted — **always pass `--max N`**
 (seconds) so they terminate, and they return one array at the end under `--json`.
+
+## Reading the answers
+
+- **`open` / `goto`** report `status` (the HTTP status) and `loaded`. A 404 or a 500 is a
+  page that loaded: `ok: true` with that `status`. DNS, TLS and connection failures are
+  `ok: false`, kind `navigation-failed`, and `open` then leaves no tab behind.
+- **`fill-form`** reports each field. One failed field makes the whole call `ok: false` with
+  a non-zero exit, and the form is **not** submitted. In `--set sel=value` the split is at
+  the first `=` outside brackets and quotes, so `--set 'input[name=q]=hi'` works.
+- **`snapshot`** has `total` and `truncated`: it lists 200 elements by default, those in view
+  first; `--max 0` lists all. `warnings` names what it cannot read: a large `canvas` (use
+  `screenshot`), or a `frame` from another site, with its `target` id when `list` has one
+  (`snapshot ID` and `click ID …` work on it).
+- **`auth load`** has `origins` (restored), `tabs` and, when something could not be restored,
+  `ok: false` with the origins it skipped. A tab is left open for an origin that has
+  sessionStorage, because that storage lives and dies with its tab.
+- A **background tab** can be driven like any other. While a command is attached the page
+  believes it is visible and focused; when the command ends it sees `hidden`/`blur` again.
 
 ## Sessions: reuse a login without cloning a profile
 

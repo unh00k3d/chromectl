@@ -33,7 +33,8 @@ chromectl -i work run --json \
 ```
 
 `run --json` returns `{"ok", "steps", "failed", "results": [{step, cmd, ok, result|error}]}`.
-Add `--keep-going` to continue past a failing step.
+Add `--keep-going` to continue past a failing step. In `fill`, `type`, `press`, `eval` and
+`upload` steps every word is content once a tab is current; start with a tab id to aim elsewhere.
 
 ## Speed (transparent)
 
@@ -49,6 +50,14 @@ It falls back to `chromectl-py` automatically when no daemon is up or a command
 can't be routed, so `chromectl` is always safe to call. (If your build had no Go
 toolchain and only `chromectl-py` was installed, run `chromectl-py client
 install` once to add the native `chromectl`.)
+
+## Reading the answers
+
+- `open`/`goto`: `status` is the HTTP status, and a 404 is still `ok: true`. A network failure
+  is `ok: false`, kind `navigation-failed`.
+- `fill-form`: one failed field means `ok: false` and no submit.
+- `snapshot`: check `truncated` (then `--max 0` or a `--role`/`--name` lookup) and `warnings`:
+  a `canvas` needs `screenshot`; a `frame` with a `target` id can be used as a tab of its own.
 
 ## Reading a page
 

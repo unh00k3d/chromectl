@@ -452,6 +452,13 @@ def test_every_error_kind_used_in_the_source_is_documented():
     assert not undocumented, f"add to ERROR_KINDS: {sorted(undocumented)}"
 
 
+@pytest.mark.parametrize("doc", ["AGENTS.md", "README.md"])
+def test_the_docs_list_every_error_kind(doc):
+    root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
+    with open(os.path.join(root, doc), encoding="utf-8") as f:
+        assert cli._error_kind_list() in f.read()
+
+
 def test_agents_md_command_table_matches_the_parser():
     """AGENTS.md pastes the generated table by hand, and it had already drifted once.
     Regenerate with: python -c 'from chromectl.cli import _command_table; print(_command_table())'"""

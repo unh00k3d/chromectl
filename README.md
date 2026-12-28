@@ -215,6 +215,8 @@ chromectl run --step "open https://site/login" \
           --step "wait --url /dashboard" \
           --step "read --json"
 # opened tab auto-becomes the target for later steps; one connection; state persists; --keep-going to continue on error
+# a step can name another browser: --step "-i work goto https://site"
+# with a current tab, the words after fill/type/press/eval/upload are content; only a tab id (8+ characters) picks another tab
 
 # --- read & extract (turn pages into data) ---
 chromectl read example                                    # main content as clean Markdown
@@ -354,7 +356,13 @@ returns the same elements inline. Locate an element by any of: `--ref`, `--selec
 Every command takes `--json` and prints exactly one JSON value on stdout. **Failures
 do too** — `{"ok": false, "error": {"kind": "timeout", "message": "…"}}`, still with a
 non-zero exit — so a script that parses stdout always gets a value instead of an empty
-string plus red prose on stderr. `kind` is one of `bad-args`, `no-instance`, `no-target`, `not-found`, `exists`, `timeout`, `js-exception`, `no-snapshot`, `no-history`, `no-storage`, `close-failed`, `launch-failed`, `missing-dep`, `tool-failed`, `connection`, `cdp`.
+string plus red prose on stderr. `kind` is one of `bad-args`, `no-instance`, `no-target`, `not-found`, `exists`, `timeout`, `js-exception`, `no-snapshot`, `no-history`, `no-storage`, `close-failed`, `navigation-failed`, `launch-failed`, `missing-dep`, `tool-failed`, `connection`, `cdp`.
+
+What counts as success: `open` and `goto` report `status` and `loaded`; an HTTP 404 is
+`ok: true` with `status: 404`, a DNS or connection failure is `ok: false`
+(`navigation-failed`). `fill-form` with one failed field is `ok: false` and does not submit.
+`snapshot` says when it left something out: `total`/`truncated` for its element limit, and
+`warnings` for a canvas or a frame it cannot read.
 
 `run --json` runs every step in its own JSON mode and returns the whole batch:
 
@@ -431,7 +439,11 @@ python -m venv .venv && .venv/bin/pip install -e ".[test]"
 
 The integration tests start and stop their own headless Chrome on a free port with a
 throwaway profile, and serve fixtures from `tests/fixtures` over a local HTTP server —
-they never touch your own instances. They skip cleanly when no Chrome is on PATH.
+they never touch your own instances. They look for Chrome on PATH and in the usual
+macOS and Windows locations, and **fail** when there is none; set `CHROMECTL_SKIP_BROWSER=1`
+to skip them on purpose. `tests/test_gaps.py` holds one test per finding of
+`docs/superpowers/specs/2026-12-27-cross-stack-gap-analysis.md`; the open ones are strict
+`xfail`s, so remove the `@gap` marker when you fix one.
 
 ## Layout
 - `chromectl/cli.py` — the CLI.
