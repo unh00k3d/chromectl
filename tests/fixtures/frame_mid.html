@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>nested middle frame</title>
+<style>
+  body { margin: 10px; font-family: sans-serif; }
+  iframe { border: 12px solid #468; padding: 9px; display: block; }
+  .spacer { height: 700px; }
+</style></head>
+<body>
+  <h1>Middle Frame</h1>
+  <p>Middle paragraph only.</p>
+  <button id="midbtn" type="button" onclick="document.getElementById('midres').textContent = 'mid clicked'">Middle</button>
+  <div id="midres">idle</div>
+  <div class="spacer">middle spacer</div>
+  <iframe id="nf" title="nested inner" width="400" height="200"></iframe>
+  <script>
+    document.getElementById('nf').src = location.href
+      .replace('127.0.0.1', 'localhost')
+      .replace('frame_mid.html', 'frame_inner.html');
+  </script>
+</body>
+</html>

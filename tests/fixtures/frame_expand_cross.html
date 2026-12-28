@@ -1,0 +1,14 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>expand cross frame host</title></head>
+<body>
+  <h1>Expand Cross Host</h1>
+  <div id="eres">idle</div>
+  <iframe id="ef" width="420" height="360"></iframe>
+  <script>
+    document.getElementById('ef').src = location.href
+      .replace('127.0.0.1', 'localhost')
+      .replace('frame_expand_cross.html', 'frame_inner.html');
+  </script>
+</body>
+</html>

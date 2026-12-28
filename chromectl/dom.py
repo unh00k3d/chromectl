@@ -107,14 +107,14 @@ globalThis.__cx = (() => {
       else if (norm(raw) === qf) ranks[1].push(el);
       else if (norm(raw).includes(qf)) ranks[2].push(el);
     }
-    let cands = [];
-    for (const r of ranks) {
-      const inn = innermost(r);
-      if (inn.length) { cands = inn; break; }
+    let cands = [], rank = 2;
+    for (let ri = 0; ri < ranks.length; ri++) {
+      const inn = innermost(ranks[ri]);
+      if (inn.length) { cands = inn; rank = ri; break; }
     }
     const vis = cands.filter(visible);
     const chosen = vis[0] || cands[0] || null;
-    __cx.lastMatch = {matched: cands.length, hit: elInfo(chosen)};
+    __cx.lastMatch = {matched: cands.length, hit: elInfo(chosen), rank, visible: vis.length > 0};
     return chosen;
   }
   function resolvePath(root, parts, idx) {
@@ -134,7 +134,7 @@ globalThis.__cx = (() => {
     const els = selectAll(document, sel);
     const vis = els.filter(visible);
     const chosen = vis[0] || els[0] || null;
-    __cx.lastMatch = {matched: els.length, hit: elInfo(chosen)};
+    __cx.lastMatch = {matched: els.length, hit: elInfo(chosen), rank: 0, visible: vis.length > 0};
     return chosen;
   }
   function hitAt(x, y) {
@@ -154,7 +154,7 @@ globalThis.__cx = (() => {
     const els = allElements(document).filter(el => el.tagName.toLowerCase() === tag
       && wsN(textOf(el, memo)).slice(0, 1000) === text);
     const chosen = els[0] || null;
-    __cx.lastMatch = {matched: els.length, hit: elInfo(chosen)};
+    __cx.lastMatch = {matched: els.length, hit: elInfo(chosen), rank: 0, visible: elInfo(chosen) !== null};
     return chosen;
   }
   function flatParent(n) { return n.assignedSlot || n.parentNode || n.host; }
@@ -501,7 +501,18 @@ JS_INPUT_HELPERS = r"""
 
 JS_ACTIVE_INFO = "function() {" + JS_INPUT_HELPERS + r"""
   const a = cxDeepActive(document);
-  return {desc: cxDesc(a), editable: cxEditable(a)};
+  const tag = (a && a.tagName || '').toUpperCase();
+  return {desc: cxDesc(a), editable: cxEditable(a),
+          has: !!a && a !== document.body && a !== document.documentElement
+               && tag !== 'IFRAME' && tag !== 'FRAME',
+          tag: (a && a.tagName || '').toLowerCase(), id: (a && a.id) || ''};
+}"""
+
+JS_FOCUS_TARGET = "function() {" + JS_INPUT_HELPERS + r"""
+  try { this.focus(); } catch (e) {}
+  const active = cxDeepActive(this.ownerDocument || document);
+  return {notFound: false, target: cxDesc(this), took: cxInChain(active, this),
+          active: cxDesc(active), editable: cxEditable(active)};
 }"""
 
 JS_FOCUS_SELECTOR = "function(sel) {" + JS_INPUT_HELPERS + r"""
@@ -522,20 +533,54 @@ JS_FOCUS_STATE = "function() {" + JS_INPUT_HELPERS + r"""
 # --------------------------------------------------------------------------
 # page handle
 # --------------------------------------------------------------------------
-class Page:
-    """One command's view of a tab: an isolated world plus the domains it enabled."""
+JS_FRAME_VISIBLE = r"""function() {
+  if (!this.isConnected) return {ok: false, visible: false, width: 0, height: 0};
+  const r = this.getBoundingClientRect(), s = getComputedStyle(this);
+  const vis = r.width > 0 && r.height > 0 && s.display !== 'none' && s.visibility !== 'hidden'
+              && s.visibility !== 'collapse'
+              && (this.checkVisibility ? this.checkVisibility() : true);
+  return {ok: true, visible: vis, width: r.width, height: r.height};
+}"""
 
-    def __init__(self, c):
+FRAME_MIN = (20, 10)
+
+
+class Page:
+    """One frame of a tab: its own isolated world, DOM/AX endpoint and session."""
+
+    def __init__(self, c, session_id=None, frame_id=None, parent=None):
         self.c = c
+        self.session_id = session_id
+        self.frame_id = frame_id
+        self.parent = parent
+        self.main_pg = self
+        self.session_root = self
         self._ctx = None
         self._enabled = []
+        self._info = {}
+        self._owner_bid = None
+        self._owner_idx = None
+        self._elem_id = ""
+        self._frames_cache = None
+        self._frames_at = 0.0
+        self._session_roots = {}
+        self._usable = None
+
+    @property
+    def owner_bid(self):
+        return self._owner_bid
+
+    @property
+    def elem_id(self):
+        return self._elem_id or ""
 
     # -- plumbing --
     def enable(self, domain):
-        if domain == "Page" and getattr(self.c, "_page_enabled", False):
+        if (domain == "Page" and self.session_id is None
+                and getattr(self.c, "_page_enabled", False)):
             return                      # the connection keeps Page enabled for its whole life
         if domain not in self._enabled:
-            self.c.call(f"{domain}.enable")
+            self.c.call(f"{domain}.enable", session_id=self.session_id)
             self._enabled.append(domain)
 
     def close(self):
@@ -548,22 +593,32 @@ class Page:
             if d == "Page":
                 continue                # dialogs/nav events must survive this command
             try:
-                self.c.call(f"{d}.disable", timeout=0.5)
+                self.c.call(f"{d}.disable", session_id=self.session_id, timeout=0.5)
             except Exception:
                 pass
         self._enabled = []
         try:
-            self.c.call("Runtime.releaseObjectGroup", {"objectGroup": WORLD}, timeout=0.5)
+            self.c.call("Runtime.releaseObjectGroup", {"objectGroup": WORLD},
+                        session_id=self.session_id, timeout=0.5)
         except Exception:
             pass
 
+    def ensure_frame_id(self):
+        if self.frame_id is None:
+            ft = self.c.call("Page.getFrameTree", session_id=self.session_id)["frameTree"]
+            self.frame_id = ft["frame"]["id"]
+            self._info = dict(ft["frame"])
+        return self.frame_id
+
     def world(self):
         if self._ctx is None:
-            frame = self.c.call("Page.getFrameTree")["frameTree"]["frame"]["id"]
+            frame = self.ensure_frame_id()
             self._ctx = self.c.call("Page.createIsolatedWorld",
-                                    {"frameId": frame, "worldName": WORLD})["executionContextId"]
+                                    {"frameId": frame, "worldName": WORLD},
+                                    session_id=self.session_id)["executionContextId"]
             r = self.c.call("Runtime.evaluate", {"expression": JS_LIB + "; true",
-                                                 "contextId": self._ctx})
+                                                 "contextId": self._ctx},
+                            session_id=self.session_id)
             if "exceptionDetails" in r:
                 raise DomError(_exc_text(r["exceptionDetails"]))
         return self._ctx
@@ -586,16 +641,47 @@ class Page:
             where = {"contextId": self.world()} if own_world else {}
             r = self.c.call("Runtime.evaluate", {"expression": expr, **where,
                                                  "returnByValue": by_value, "awaitPromise": True,
-                                                 "objectGroup": WORLD})
+                                                 "objectGroup": WORLD},
+                            session_id=self.session_id)
             if "exceptionDetails" in r:
                 raise JSError(_exc_text(r["exceptionDetails"]))
             return r["result"]
         res = self._retry(go)
         return res.get("value") if by_value else res
 
+    def document_object(self):
+        """Object id of a same-process frame's document in the page's own world, or None."""
+        if self.parent is None or self.session_root is self or self._owner_bid is None:
+            return None
+        try:
+            self.parent.enable("DOM")
+            oid = self.c.call("DOM.resolveNode", {"backendNodeId": self._owner_bid},
+                              session_id=self.parent.session_id)["object"]["objectId"]
+            r = self.c.call("Runtime.callFunctionOn", {
+                "functionDeclaration": "function(){ return this.contentDocument; }",
+                "objectId": oid, "returnByValue": False},
+                session_id=self.parent.session_id)
+            return (r.get("result") or {}).get("objectId")
+        except Exception:
+            return None
+
+    def eval_document(self, fn_src):
+        """Run `fn_src(document)` in the page's own world (for page-defined properties)."""
+        doc_oid = self.document_object()
+        if doc_oid:
+            r = self.c.call("Runtime.callFunctionOn", {
+                "functionDeclaration": f"function(){{ return ({fn_src})(this); }}",
+                "objectId": doc_oid, "returnByValue": True, "awaitPromise": True},
+                session_id=self.parent.session_id)
+            if "exceptionDetails" in r:
+                raise JSError(_exc_text(r["exceptionDetails"]))
+            return r["result"].get("value")
+        return self.eval(f"({fn_src})(document)", own_world=False)
+
     def _object(self, backend_id):
         return self.c.call("DOM.resolveNode", {"backendNodeId": backend_id, "objectGroup": WORLD,
-                                               "executionContextId": self.world()})["object"]["objectId"]
+                                               "executionContextId": self.world()},
+                           session_id=self.session_id)["object"]["objectId"]
 
     def call_on(self, backend_id, fn_src, *args, return_by_value=True):
         """Call fn_src with `this` = the node. Args are plain values or ('node', backend_id)."""
@@ -607,9 +693,11 @@ class Page:
                     argv.append({"objectId": self._object(x[1])})
                 else:
                     argv.append({"value": x})
-            r = self.c.call("Runtime.callFunctionOn", {"functionDeclaration": fn_src, "objectId": oid,
-                                                       "arguments": argv, "returnByValue": return_by_value,
-                                                       "awaitPromise": True})
+            r = self.c.call("Runtime.callFunctionOn", {"functionDeclaration": fn_src,
+                                                        "objectId": oid, "arguments": argv,
+                                                        "returnByValue": return_by_value,
+                                                        "awaitPromise": True},
+                            session_id=self.session_id)
             if "exceptionDetails" in r:
                 raise JSError(_exc_text(r["exceptionDetails"]))
             return r["result"].get("value") if return_by_value else r["result"]
@@ -624,13 +712,17 @@ class Page:
         oid = remote.get("objectId")
         if not oid or remote.get("subtype") == "null":
             return None
-        return self.c.call("DOM.describeNode", {"objectId": oid})["node"]["backendNodeId"]
+        return self.c.call("DOM.describeNode", {"objectId": oid},
+                           session_id=self.session_id)["node"]["backendNodeId"]
 
     def url(self):
         try:
-            return self.eval("location.href") or ""
+            return self.eval("location.href") or self._info.get("url") or ""
         except Exception:
-            return ""
+            return self._info.get("url") or ""
+
+    def display_url(self):
+        return self._info.get("url") or self.url()
 
     def events(self, until):
         """Yield CDP events until `until` (a time.time() deadline)."""
@@ -649,6 +741,360 @@ class Page:
             if m.get("sessionId"):
                 continue
             yield m
+
+    # -- frames --
+    def frames(self, refresh=True, ttl=0.0, visible_only=False, frame_sub=None):
+        """This frame and all descendant frames, in document order."""
+        root = self.main_pg or self
+        now = time.time()
+        cached = root._frames_cache
+        if (not refresh and ttl and cached and root._frames_at
+                and now - root._frames_at < ttl and cached and cached[0] is root):
+            frames = cached
+        else:
+            frames = _build_frames(root)
+            root._frames_cache = frames
+            root._frames_at = now
+        if self is not root:
+            mine = next((f for f in frames if f.frame_id == self.frame_id
+                         and f.session_id == self.session_id), None)
+            frames = _descendants_of(frames, mine) if mine is not None else [self]
+        if frame_sub:
+            frames = [f for f in frames if f._matches_frame(frame_sub)]
+        if visible_only:
+            frames = [f for f in frames if f.usable()]
+        return frames
+
+    def visible_frames(self, ttl=0.0, frame_sub=None):
+        try:
+            return self.frames(refresh=(ttl <= 0), ttl=ttl, visible_only=True,
+                               frame_sub=frame_sub)
+        except Exception:
+            return [self]
+
+    def _matches_frame(self, sub):
+        q = _fold(sub)
+        bits = [self._info.get("url") or self._info.get("name") or "", self._info.get("name") or "",
+                self._info.get("id") or "", self.frame_id or "", self.elem_id or ""]
+        try:
+            bits.append(self._info.get("url") or "")
+        except Exception:
+            pass
+        return any(q in _fold(str(b)) for b in bits if b)
+
+    def usable(self):
+        """Not hidden and not a tiny tracking frame, and no ancestor is either."""
+        if self.parent is None:
+            return True
+        if not self.parent.usable():
+            return False
+        try:
+            st = self.parent.call_on(self._owner_bid, JS_FRAME_VISIBLE) or {}
+        except Exception:
+            return False
+        if not st.get("ok") or not st.get("visible"):
+            return False
+        if st.get("width", 0) < FRAME_MIN[0] or st.get("height", 0) < FRAME_MIN[1]:
+            return False
+        return True
+
+    def owner_state(self):
+        if self.parent is None:
+            return {"ok": True, "visible": True, "width": 0, "height": 0}
+        try:
+            return self.parent.call_on(self._owner_bid, JS_FRAME_VISIBLE) or {}
+        except Exception:
+            return {}
+
+    # -- geometry --
+    def _session_offset(self, sid):
+        if sid is None:
+            return (0.0, 0.0)
+        root = self.main_pg or self
+        f = root._session_roots.get(sid)
+        if f is None or f.parent is None:
+            return (0.0, 0.0)
+        return f.content_origin_main()
+
+    def owner_content_rect(self):
+        """Content box of this frame's iframe in the parent session's viewport coords."""
+        if self.parent is None:
+            return None
+        self.parent.enable("DOM")
+        model = self.parent.c.call("DOM.getBoxModel", {"backendNodeId": self._owner_bid},
+                                   session_id=self.parent.session_id)["model"]
+        q = model["content"]
+        xs, ys = q[0::2], q[1::2]
+        return min(xs), min(ys), max(xs) - min(xs), max(ys) - min(ys)
+
+    def content_rect_main(self):
+        """(x, y, width, height) of this frame's viewport in main-viewport CSS px."""
+        if self.parent is None:
+            vw, vh = _main_viewport(self)
+            return (0.0, 0.0, float(vw or 0), float(vh or 0))
+        x, y, w, h = self.owner_content_rect()
+        ox, oy = self.parent._session_offset(self.parent.session_id)
+        return x + ox, y + oy, w, h
+
+    def content_origin_main(self):
+        if self.parent is None:
+            return (0.0, 0.0)
+        x, y, _, _ = self.content_rect_main()
+        return (x, y)
+
+    def visible_clip_main(self):
+        """(x0, y0, x1, y1) visible part of this frame in main CSS px, or None."""
+        if self.parent is None:
+            vw, vh = _main_viewport(self)
+            if not vw or not vh:
+                return None
+            return (0.0, 0.0, float(vw), float(vh))
+        try:
+            x, y, w, h = self.content_rect_main()
+        except Exception:
+            return None
+        clip = self.parent.visible_clip_main()
+        if clip is None:
+            vw, vh = _main_viewport(self)
+            if not vw or not vh:
+                return None
+            clip = (0.0, 0.0, float(vw), float(vh))
+        x0, y0 = max(x, clip[0]), max(y, clip[1])
+        x1, y1 = min(x + w, clip[2]), min(y + h, clip[3])
+        if x1 - x0 < 0.5 or y1 - y0 < 0.5:
+            return None
+        return (x0, y0, x1, y1)
+
+
+def _descendants_of(frames, frame):
+    out = []
+    for f in frames:
+        p = f
+        while p is not None and p is not frame:
+            p = p.parent
+        if p is frame:
+            out.append(f)
+    return out
+
+
+def _main_viewport(pg):
+    try:
+        vp = pg.c.call("Page.getLayoutMetrics").get("cssLayoutViewport", {})
+        return vp.get("clientWidth") or None, vp.get("clientHeight") or None
+    except Exception:
+        return None, None
+
+
+def _has_iframes(root):
+    """Cheap probe on the main session: does this document contain any frame element?"""
+    try:
+        r = root.c.call("Runtime.evaluate", {
+            "expression": "document.querySelector('iframe,frame') !== null",
+            "returnByValue": True}, session_id=root.session_id)
+        return bool(r.get("result", {}).get("value"))
+    except Exception:
+        return False
+
+
+def _walk_frame_tree(tree, root_fid, session_id, descs):
+    def walk(ft, parent_id):
+        f = ft.get("frame") or {}
+        fid = f.get("id")
+        if not fid:
+            return
+        descs[fid] = {"id": fid, "url": f.get("url", ""), "name": f.get("name", ""),
+                      "parentId": parent_id, "session": session_id}
+        for ch in ft.get("childFrames", []) or []:
+            walk(ch, fid)
+    walk(tree, None)
+
+
+def _owner_elements(parent):
+    """Ordered iframe elements of a parent frame, with their frame ids and backend ids."""
+    parent.enable("DOM")
+    js = r"""(() => {
+      const out = [];
+      const walk = root => {
+        for (const el of root.querySelectorAll('*')) {
+          if (el.tagName === 'IFRAME' || el.tagName === 'FRAME') out.push(el);
+          if (el.shadowRoot) walk(el.shadowRoot);
+        }
+      };
+      walk(document);
+      return out;
+    })()"""
+    remote = parent.eval(js, by_value=False)
+    oid = remote.get("objectId")
+    if not oid:
+        return []
+    props = parent.c.call("Runtime.getProperties",
+                          {"objectId": oid, "ownProperties": True},
+                          session_id=parent.session_id).get("result", [])
+    elems = []
+    for p in props:
+        k = p.get("name", "")
+        if not k.isdigit():
+            continue
+        v = p.get("value") or {}
+        eoid = v.get("objectId")
+        if eoid:
+            elems.append((int(k), eoid))
+    elems.sort()
+    out = []
+    for idx, (_, eoid) in elems:
+        try:
+            node = parent.c.call("DOM.describeNode", {"objectId": eoid},
+                                 session_id=parent.session_id)["node"]
+        except Exception:
+            continue
+        attrs = node.get("attributes") or []
+        amap = {attrs[i]: attrs[i + 1] for i in range(0, len(attrs) - 1, 2)}
+        out.append({"idx": idx, "backend": node.get("backendNodeId"),
+                    "frameId": node.get("frameId"), "id": amap.get("id", ""),
+                    "name": amap.get("name", "")})
+    return out
+
+
+def _build_frames(root):
+    """Build the current frame tree of `root` (the main frame) in document order."""
+    root.main_pg = root
+    root.parent = None
+    root.session_id = None if root.session_id is None else root.session_id
+    root.session_root = root
+    root._session_roots = {root.session_id: root}
+    fid = root.ensure_frame_id()
+    if root._info.get("id") != fid:
+        root._info = dict(root._info or {}, id=fid)
+    if _has_iframes(root):
+        try:
+            root.c.attach_children()
+            root.c.wait_children(timeout=1.0, quiet=0.1)
+        except Exception:
+            pass
+    descs = {}
+    try:
+        tree = root.c.call("Page.getFrameTree", session_id=root.session_id)["frameTree"]
+        _walk_frame_tree(tree, fid, root.session_id, descs)
+    except Exception:
+        return [root]
+    # same-process and cross-origin sessions attached as children
+    children = list(getattr(root.c, "children", {}).items())
+    for sid, info in children:
+        if info.get("type") != "iframe":
+            continue
+        try:
+            ct = root.c.call("Page.getFrameTree", session_id=sid, timeout=2.0)["frameTree"]
+        except Exception:
+            continue
+        _walk_frame_tree(ct, None, sid, descs)
+    # parent ids for frame trees of attached sessions come from their own frame.parentId
+    # (already set to None above for roots); recover the real parent frame id.
+    for sid, info in children:
+        if info.get("type") != "iframe":
+            continue
+        try:
+            ct = root.c.call("Page.getFrameTree", session_id=sid, timeout=2.0)["frameTree"]
+        except Exception:
+            continue
+        f = ct.get("frame") or {}
+        if f.get("id") and f["id"] in descs:
+            descs[f["id"]]["parentId"] = f.get("parentId")
+    pages = {fid: root}
+    root._owner_bid = None
+    root._owner_idx = None
+    root._elem_id = ""
+    pending = [d for k, d in descs.items() if k != fid]
+    # resolve parents in passes (child session trees may reference frames from other trees)
+    changed = True
+    while pending and changed:
+        changed = False
+        rest = []
+        for d in pending:
+            pid = d.get("parentId")
+            parent = pages.get(pid)
+            if parent is None:
+                rest.append(d)
+                continue
+            if d["session"] is None:
+                sess = parent.session_id
+            else:
+                sess = d["session"]
+            pg = Page(root.c, session_id=sess, frame_id=d["id"], parent=parent)
+            pg._info = d
+            pg._set_owner_info(parent, d)
+            pg.main_pg = root
+            if sess == parent.session_id:
+                pg.session_root = parent.session_root
+            else:
+                pg.session_root = pg
+            pages[d["id"]] = pg
+            if pg.session_root is pg:
+                root._session_roots[sess] = pg
+            changed = True
+        pending = rest
+    # owners and document order from each parent's iframe elements
+    by_parent = {}
+    for pg in pages.values():
+        if pg is root:
+            continue
+        by_parent.setdefault(pg.parent.frame_id, []).append(pg)
+    for pid, kids in by_parent.items():
+        parent = pages.get(pid)
+        if parent is None:
+            continue
+        try:
+            owners = _owner_elements(parent)
+        except Exception:
+            owners = []
+        by_fid = {o["frameId"]: o for o in owners if o.get("frameId")}
+        for kid in kids:
+            o = by_fid.get(kid.frame_id)
+            if o is not None:
+                kid._owner_bid = o["backend"]
+                kid._owner_idx = o["idx"]
+                kid._elem_id = o.get("id", "")
+            else:
+                try:
+                    parent.enable("DOM")
+                    r = parent.c.call("DOM.getFrameOwner", {"frameId": kid.frame_id},
+                                      session_id=parent.session_id)
+                    kid._owner_bid = r.get("backendNodeId")
+                    kid._owner_idx = 999999
+                    try:
+                        node = parent.c.call("DOM.describeNode",
+                                             {"backendNodeId": kid._owner_bid},
+                                             session_id=parent.session_id)["node"]
+                        attrs = node.get("attributes") or []
+                        amap = {attrs[i]: attrs[i + 1] for i in range(0, len(attrs) - 1, 2)}
+                        kid._elem_id = amap.get("id", "")
+                    except Exception:
+                        pass
+                except Exception:
+                    kid._owner_bid = None
+        kids.sort(key=lambda k: (k._owner_idx if k._owner_idx is not None else 999999))
+    # DFS document order; drop frames whose owner vanished (no backend id and no usable link)
+    ordered = []
+
+    def visit(f):
+        ordered.append(f)
+        kids = sorted(by_parent.get(f.frame_id, []),
+                      key=lambda k: (k._owner_idx if k._owner_idx is not None else 999999,
+                                     k.frame_id or ""))
+        for k in kids:
+            if k._owner_bid is None:
+                continue
+            visit(k)
+    visit(root)
+    return ordered
+
+
+def _page_set_owner_info(self, parent, d):
+    self._owner_bid = None
+    self._owner_idx = None
+    self._elem_id = ""
+
+
+Page._set_owner_info = _page_set_owner_info
 
 
 def _exc_text(ex):
@@ -675,52 +1121,102 @@ class Locator:
     """A re-resolvable element query. ``find()`` returns a backendNodeId or None
     and records how many matched and which one was chosen in ``matches``/``hit``."""
 
-    def __init__(self, pg, desc, find):
+    def __init__(self, pg, desc, find, *, frame_sub=None, single=False):
         self.pg, self.desc, self._find = pg, desc, find
+        self._frame_sub = frame_sub
+        self._single = single
         self.matches = 0
         self.hit = None
         self.refound = False
+        self.page = pg
         self._pinned = None
+        self._pinned_page = None
 
-    def pin(self, bid):
+    def pin(self, bid, page=None):
         """The element has been acted on: stay with it while it is attached. Its own text
         or name may follow the new value, and must not make it look like another one."""
         self._pinned = bid
+        self._pinned_page = page or self.page
+
+    def _frames(self):
+        if self._single:
+            return [self.pg]
+        return self.pg.visible_frames(ttl=0.25, frame_sub=self._frame_sub)
 
     def find(self):
         if self._pinned is not None:
-            if _connected(self.pg, self._pinned):
+            page = self._pinned_page or self.pg
+            if _connected(page, self._pinned):
+                self.page = page
                 return self._pinned
-            res = self._find()            # replaced by a re-render; the counts stay
-            return res[0] if isinstance(res, tuple) else res
+            self._pinned = None
         self.matches = 0
         self.hit = None
         res = self._find()
         if isinstance(res, tuple):
-            bid, self.matches, self.hit = res
+            bid, self.matches, self.hit, page = res
+            if page is not None:
+                self.page = page
             return bid
         return res
 
 
-def by_selector(pg, sel):
-    import json as _j
-    def find():
-        remote = pg.eval(f"__cx.bySelector({_j.dumps(sel)})", by_value=False)
-        info = pg.eval("__cx.lastMatch") or {}
-        bid = pg.backend_of(remote)
-        return bid, int(info.get("matched") or 0), info.get("hit")
-    return Locator(pg, f"selector {sel!r}", find)
+def _find_multi(frames, query):
+    recs = []
+    for idx, f in enumerate(frames):
+        try:
+            bid, info = query(f)
+        except Exception:
+            continue
+        if not bid:
+            continue
+        info = info or {}
+        rank = int(info.get("rank") or 0)
+        vis = 0 if info.get("visible") else 1
+        recs.append((rank, vis, idx, bid, info, int(info.get("matched") or 0), f))
+    if not recs:
+        return None, 0, None, None
+    best = min(recs, key=lambda r: (r[0], r[1], r[2]))
+    rank, _vis, _idx, bid, info, _m, f = best
+    total = sum(r[5] for r in recs if r[0] == rank)
+    hit = info.get("hit")
+    if f.parent is not None and isinstance(hit, dict):
+        hit = dict(hit)
+        hit["frame"] = f.display_url()
+    return bid, total, hit, f
 
 
-def by_text(pg, text, exact=False):
+def by_selector(pg, sel, frame=None):
     import json as _j
+    def query(f):
+        remote = f.eval(f"__cx.bySelector({_j.dumps(sel)})", by_value=False)
+        info = f.eval("__cx.lastMatch") or {}
+        return (f.backend_of(remote) if remote else None), info
+
     def find():
-        remote = pg.eval(f"__cx.byText({_j.dumps(text)}, {'true' if exact else 'false'})",
-                         by_value=False)
-        info = pg.eval("__cx.lastMatch") or {}
-        bid = pg.backend_of(remote)
-        return bid, int(info.get("matched") or 0), info.get("hit")
-    return Locator(pg, f"text {text!r}", find)
+        try:
+            frames = pg.visible_frames(ttl=0.25, frame_sub=frame)
+        except Exception:
+            frames = [pg]
+        return _find_multi(frames, query)
+    return Locator(pg, f"selector {sel!r}", find, frame_sub=frame)
+
+
+def by_text(pg, text, exact=False, frame=None):
+    import json as _j
+    def query(f):
+        remote = f.eval(f"__cx.byText({_j.dumps(text)}, {'true' if exact else 'false'})",
+                        by_value=False)
+        info = f.eval("__cx.lastMatch") or {}
+        return (f.backend_of(remote) if remote else None), info
+
+    def find():
+        try:
+            frames = pg.visible_frames(ttl=0.25, frame_sub=frame)
+        except Exception:
+            frames = [pg]
+        return _find_multi(frames, query)
+    return Locator(pg, f"text {text!r}", find, frame_sub=frame)
 
 
 def _ws(s):
@@ -742,9 +1238,16 @@ def _rank(text, query, exact=False):
 def _role_nodes(pg, role):
     pg.enable("DOM")
     pg.enable("Accessibility")
-    root = pg.c.call("DOM.getDocument", {"depth": 0})["root"]["backendNodeId"]
-    nodes = pg.c.call("Accessibility.queryAXTree", {"backendNodeId": root, "role": role},
-                      timeout=30).get("nodes", [])
+    if pg.parent is None or pg.session_root is pg:
+        root = pg.c.call("DOM.getDocument", {"depth": 0},
+                         session_id=pg.session_id)["root"]["backendNodeId"]
+        target = {"backendNodeId": root}
+    else:
+        # a same-process child shares the session: its document needs an objectId
+        remote = pg.eval("document", by_value=False)
+        target = {"objectId": remote["objectId"]}
+    nodes = pg.c.call("Accessibility.queryAXTree", {**target, "role": role},
+                      session_id=pg.session_id, timeout=30).get("nodes", [])
     out = []
     for n in nodes:
         if n.get("ignored") or not n.get("backendDOMNodeId"):
@@ -783,32 +1286,48 @@ def _is_visible(pg, bid):
         return False
 
 
-def by_role(pg, role, name=None, exact=False, nth=None):
+def by_role(pg, role, name=None, exact=False, nth=None, frame=None):
     def find():
-        ranked = []
-        for bid, nm, props in _role_nodes(pg, role):
-            r = 0 if name is None else _rank(nm, name, exact)
-            if r is not None:
-                ranked.append((r, bid, nm, props))
-        if not ranked:
-            return None, 0, None
-        best = min(x[0] for x in ranked)
-        hits = [x for x in ranked if x[0] == best]
+        try:
+            frames = pg.visible_frames(ttl=0.25, frame_sub=frame)
+        except Exception:
+            frames = [pg]
+        entries = []
+        for fidx, f in enumerate(frames):
+            try:
+                nodes = _role_nodes(f, role)
+            except Exception:
+                continue
+            for order, (bid, nm, props) in enumerate(nodes):
+                r = 0 if name is None else _rank(nm, name, exact)
+                if r is not None:
+                    entries.append((r, fidx, order, f, bid, nm))
+        if not entries:
+            return None, 0, None, None
+        best = min(e[0] for e in entries)
+        hits = sorted([e for e in entries if e[0] == best], key=lambda e: (e[1], e[2]))
         n = len(hits)
         if nth is not None:
             if nth >= n:
-                return None, n, None
-            bid, nm = hits[nth][1], hits[nth][2]
-            return bid, n, {"role": role, "name": _ws(nm)}
+                return None, n, None, None
+            _, _, _, f, bid, nm = hits[nth]
+            hit = {"role": role, "name": _ws(nm)}
+            if f.parent is not None:
+                hit["frame"] = f.display_url()
+            return bid, n, hit, f
         chosen = None
-        for _, bid, nm, _ in hits:
-            if _is_visible(pg, bid):
-                chosen = (bid, nm)
+        for _, _, _, f, bid, nm in hits:
+            if _is_visible(f, bid):
+                chosen = (f, bid, nm)
                 break
         if chosen is None:
-            chosen = (hits[0][1], hits[0][2])
-        return chosen[0], n, {"role": role, "name": _ws(chosen[1])}
-    return Locator(pg, f"role={role} name={name!r}", find)
+            chosen = (hits[0][3], hits[0][4], hits[0][5])
+        f, bid, nm = chosen
+        hit = {"role": role, "name": _ws(nm)}
+        if f.parent is not None:
+            hit["frame"] = f.display_url()
+        return bid, n, hit, f
+    return Locator(pg, f"role={role} name={name!r}", find, frame_sub=frame)
 
 
 def by_backend(pg, bid, desc, hit=None):
@@ -816,11 +1335,14 @@ def by_backend(pg, bid, desc, hit=None):
         try:
             st = pg.call_on(bid, "function(){return this.isConnected}")
         except Exception:
-            return None, 0, None
+            return None, 0, None, pg
         if not st:
-            return None, 0, None
-        return bid, 1, hit
-    return Locator(pg, desc, find)
+            return None, 0, None, pg
+        h = dict(hit) if isinstance(hit, dict) else hit
+        if pg.parent is not None and isinstance(h, dict):
+            h.setdefault("frame", pg.display_url())
+        return bid, 1, h, pg
+    return Locator(pg, desc, find, single=True)
 
 
 # --------------------------------------------------------------------------
@@ -834,23 +1356,76 @@ def _viewport(pg):
         return None, None
 
 
-def _quad(pg, bid, clip=True):
-    """Centre (x, y) of the first non-empty content quad — clipped to the viewport, so an
-    element taller than the screen is clicked on its visible part — or None."""
-    quads = pg.c.call("DOM.getContentQuads", {"backendNodeId": bid}).get("quads", [])
-    vw, vh = _viewport(pg) if clip else (None, None)
+def _scroll_chain_into(frame, bid):
+    """Scroll the element into view in its own frame, then each iframe into view upwards."""
+    try:
+        frame.c.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": bid},
+                     session_id=frame.session_id)
+    except Exception:
+        pass
+    child = frame
+    while child.parent is not None:
+        parent = child.parent
+        if child.owner_bid:
+            try:
+                parent.c.call("DOM.scrollIntoViewIfNeeded",
+                              {"backendNodeId": child.owner_bid},
+                              session_id=parent.session_id)
+            except Exception:
+                pass
+        child = parent
+
+
+def _quad(frame, bid, clip=True):
+    """Centre (x, y) of the first non-empty content quad in main-viewport CSS px, clipped
+    to the visible part of the frame (and its ancestors) when `clip` is true, or None."""
+    frame.enable("DOM")
+    quads = frame.c.call("DOM.getContentQuads", {"backendNodeId": bid},
+                         session_id=frame.session_id).get("quads", [])
+    ox, oy = frame._session_offset(frame.session_id)
+    rect = frame.visible_clip_main() if clip else None
+    if clip and rect is None:
+        return None
     for q in quads:
-        xs, ys = q[0::2], q[1::2]
+        xs = [q[i] + ox for i in range(0, len(q), 2)]
+        ys = [q[i + 1] + oy for i in range(0, len(q), 2)]
         area = abs(sum(xs[i] * ys[(i + 1) % 4] - xs[(i + 1) % 4] * ys[i] for i in range(4))) / 2
         if area <= 0.5:
             continue
         x0, x1, y0, y1 = min(xs), max(xs), min(ys), max(ys)
-        if vw and vh:
-            x0, x1, y0, y1 = max(x0, 0), min(x1, vw), max(y0, 0), min(y1, vh)
+        if rect is not None:
+            x0, x1 = max(x0, rect[0]), min(x1, rect[2])
+            y0, y1 = max(y0, rect[1]), min(y1, rect[3])
             if x1 - x0 < 1 or y1 - y0 < 1:
                 continue
         return ((x0 + x1) / 2, (y0 + y1) / 2)
     return None
+
+
+def _hit_point(frame, bid, pt):
+    """Is the main-viewport point over the target element, inside its frame and with no
+    ancestor overlay covering the iframe? True, or the cover descriptor as a string."""
+    clip = frame.visible_clip_main()
+    if clip is None or not (clip[0] <= pt[0] <= clip[2] and clip[1] <= pt[1] <= clip[3]):
+        return "outside the frame"
+    ox, oy = frame.content_origin_main()
+    try:
+        hit = frame.call_on(bid, JS_HIT, pt[0] - ox, pt[1] - oy)
+    except Exception:
+        return "nothing"
+    if not hit or not hit.get("ok"):
+        return (hit or {}).get("cover") or "nothing"
+    child, anc = frame, frame.parent
+    while anc is not None:
+        ox, oy = anc.content_origin_main()
+        try:
+            hit = anc.call_on(child.owner_bid, JS_HIT, pt[0] - ox, pt[1] - oy)
+        except Exception:
+            return "nothing"
+        if not hit or not hit.get("ok"):
+            return (hit or {}).get("cover") or "nothing"
+        child, anc = anc, anc.parent
+    return True
 
 
 def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=False):
@@ -862,10 +1437,12 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
     while True:
         try:
             bid = loc.find()
+            frame = loc.page or pg
+            frame.enable("DOM")
             if bid is None:
                 why = "not found"
             else:
-                st = pg.call_on(bid, JS_STATE)
+                st = frame.call_on(bid, JS_STATE)
                 if not st or not st.get("connected"):
                     why = "detached"
                 elif not st["visible"]:
@@ -875,11 +1452,8 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
                 elif editable and not st["editable"]:
                     raise DomError(f"{loc.desc} is not editable (<{st['tag']}>)", "bad-args")
                 else:
-                    try:
-                        pg.c.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": bid})
-                    except Exception:
-                        pass
-                    pts = _row_points(pg, bid)
+                    _scroll_chain_into(frame, bid)
+                    pts = _row_points(pg, frame, bid)
                     if not pts:
                         why = "not visible"
                         last = None
@@ -893,11 +1467,11 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
                         else:
                             chosen, cover = None, None
                             for pt in pts:
-                                hit = pg.call_on(bid, JS_HIT, pt[0], pt[1])
-                                if hit.get("ok"):
+                                hit = _hit_point(frame, bid, pt)
+                                if hit is True:
                                     chosen = pt
                                     break
-                                cover = hit.get("cover") or "nothing"
+                                cover = hit if isinstance(hit, str) else "nothing"
                             if chosen is not None:
                                 return bid, chosen, st
                             # it stood still; keep `last` so the next poll re-tests the hit
@@ -917,18 +1491,27 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
         time.sleep(0.05 if why.startswith("not stable") else POLL)
 
 
-def _row_points(pg, bid):
-    """Candidate click points, best first: a treeitem/menuitem's own row label (not a
-    descendant item, checkbox or arrow), else the element's visible centre."""
+def _row_points(pg, frame, bid):
+    """Candidate click points in main-viewport CSS px, best first: a treeitem/menuitem's
+    own row label, else the element's visible centre."""
     try:
-        pts = pg.call_on(bid, JS_ROW_POINTS)
+        pts = frame.call_on(bid, JS_ROW_POINTS)
     except Exception:
         pts = None
     if pts:
-        out = [(float(p[0]), float(p[1])) for p in pts if isinstance(p, list) and len(p) == 2]
+        ox, oy = frame.content_origin_main()
+        clip = frame.visible_clip_main()
+        out = []
+        for p in pts:
+            if not (isinstance(p, list) and len(p) == 2):
+                continue
+            x, y = float(p[0]) + ox, float(p[1]) + oy
+            if clip is not None and not (clip[0] <= x <= clip[2] and clip[1] <= y <= clip[3]):
+                continue
+            out.append((x, y))
         if out:
             return out
-    pt = _quad(pg, bid)
+    pt = _quad(frame, bid)
     return [pt] if pt else []
 
 
@@ -968,24 +1551,55 @@ def _press_release(pg, x, y, *, button="left", count=1, modifiers=0):
     _mouse(pg, "mouseReleased", x, y, buttons=0, clickCount=count, **kw)
 
 
+def _guards(frame, bid):
+    out = [(frame, bid)]
+    child = frame
+    while child.parent is not None:
+        out.append((child.parent, child.owner_bid))
+        child = child.parent
+    return out
+
+
+def _end_guards(guards):
+    hits = []
+    for gpg, _gbid in guards:
+        try:
+            h = gpg.eval(JS_GUARD_END)
+        except Exception:
+            h = None
+        if h:
+            hits.append(h)
+    return hits
+
+
 def _press_on(pg, loc, timeout_ms, press, modifiers=0):
     """Aim at the element and call press(x, y), again if something got in its way."""
     deadline = time.time() + timeout_ms / 1000
     while True:
         bid, (x, y), _ = _actionable(pg, loc, deadline)
+        frame = loc.page or pg
         _mouse(pg, "mouseMoved", x, y, modifiers=modifiers)
-        try:
-            pg.call_on(bid, JS_GUARD)
-        except Exception:               # replaced as the mouse arrived: aim again
+        guards = _guards(frame, bid)
+        installed = []
+        ok = True
+        for gpg, gbid in guards:
+            try:
+                gpg.call_on(gbid, JS_GUARD)
+                installed.append((gpg, gbid))
+            except Exception:               # replaced as the mouse arrived: aim again
+                ok = False
+                break
+        if not ok:
+            _end_guards(installed)
             if time.time() >= deadline:
-                raise DomError("detached") from None
+                raise DomError("detached")
             continue
-        press(x, y)
         try:
-            hit = pg.eval(JS_GUARD_END)
-        except Exception:
-            hit = None                  # the press took the page away
-        if not hit or hit["ok"]:
+            press(x, y)
+        finally:
+            hits = _end_guards(installed)
+        hit = next((h for h in hits if not h.get("ok")), None)
+        if hit is None:
             return
         if time.time() >= deadline:
             raise DomError(f"obscured by <{hit['cover']}>")
@@ -1023,7 +1637,33 @@ def _check_point(pg, x, y):
 
 
 def hit_at(pg, x, y):
-    return pg.eval(f"__cx.hitAt({x!r}, {y!r})")
+    main = pg.main_pg or pg
+    try:
+        frames = main.frames(ttl=0.2)
+    except Exception:
+        frames = [main]
+    frame = main
+    while True:
+        ox, oy = frame.content_origin_main()
+        lx, ly = x - ox, y - oy
+        info = frame.eval(f"__cx.hitAt({lx!r}, {ly!r})")
+        child = None
+        if info and info.get("tag") in ("iframe", "frame"):
+            for f in frames:
+                if f.parent is frame:
+                    try:
+                        hit = f.parent.call_on(f.owner_bid, JS_HIT, lx, ly)
+                    except Exception:
+                        hit = None
+                    if hit and hit.get("ok"):
+                        child = f
+                        break
+        if child is None:
+            if info is not None and frame.parent is not None:
+                info = dict(info)
+                info["frame"] = frame.display_url()
+            return info
+        frame = child
 
 
 def click_at(pg, x, y, modifiers=0):
@@ -1113,32 +1753,35 @@ def _root_scroller_bid(pg):
 def _prepare_scroll(pg, loc, deadline):
     if loc is not None:
         _, pt, _ = _actionable(pg, loc, deadline, enabled=False, hit_test=False)
-        pg.enable("DOM")
-        remote = pg.eval(f"__cx.scrollAt({pt[0]!r}, {pt[1]!r})", by_value=False)
-        bid = pg.backend_of(remote) or _root_scroller_bid(pg)
+        frame = loc.page or pg
+        frame.enable("DOM")
+        ox, oy = frame.content_origin_main()
+        remote = frame.eval(f"__cx.scrollAt({pt[0] - ox!r}, {pt[1] - oy!r})", by_value=False)
+        bid = frame.backend_of(remote) or _root_scroller_bid(frame)
         point = pt
     else:
+        frame = pg
         bid = _root_scroller_bid(pg)
         vw, vh = _viewport(pg)
         if not vw or not vh:
             raise DomError("could not read the viewport size", "bad-args")
         point = (vw / 2, vh / 2)
-    desc = pg.call_on(bid, JS_DESC) or "page"
-    info = pg.call_on(bid, JS_SCROLL_INFO) or {}
-    return point, bid, info, desc
+    desc = frame.call_on(bid, JS_DESC) or "page"
+    info = frame.call_on(bid, JS_SCROLL_INFO) or {}
+    return point, bid, info, desc, frame
 
 
 def _wheel(pg, x, y, dx=0, dy=0, modifiers=0):
     _mouse(pg, "mouseWheel", x, y, deltaX=dx, deltaY=dy, modifiers=modifiers)
 
 
-def _settle(pg, bid, quiet=0.05, timeout=2.0, target=None):
+def _settle(frame, bid, quiet=0.05, timeout=2.0, target=None):
     end = time.time() + max(0.05, timeout)
     last, since = None, time.time()
     info = {}
     while True:
         try:
-            info = pg.call_on(bid, JS_SCROLL_INFO) or {}
+            info = frame.call_on(bid, JS_SCROLL_INFO) or {}
         except Exception:
             return info
         if target is not None:
@@ -1175,7 +1818,7 @@ def _scroll_result(desc, before, after, extra=None):
 
 def scroll_default(pg, loc, timeout_ms):
     deadline = time.time() + timeout_ms / 1000
-    point, bid, before, desc = _prepare_scroll(pg, loc, deadline)
+    point, bid, before, desc, frame = _prepare_scroll(pg, loc, deadline)
     if before.get("maxY", 0) > before.get("y", 0) + 0.5:
         dx, dy = 0, before.get("ch") or 0
     elif before.get("maxX", 0) > before.get("x", 0) + 0.5:
@@ -1183,21 +1826,23 @@ def scroll_default(pg, loc, timeout_ms):
     else:
         dx, dy = 0, before.get("ch") or 0
     _wheel(pg, point[0], point[1], dx=dx, dy=dy)
-    after = _settle(pg, bid, quiet=0.04, timeout=max(0.2, min(1.5, deadline - time.time())))
+    after = _settle(frame, bid, quiet=0.04,
+                    timeout=max(0.2, min(1.5, deadline - time.time())))
     return _scroll_result(desc, before, after)
 
 
 def scroll_by(pg, loc, dx, dy, timeout_ms):
     deadline = time.time() + timeout_ms / 1000
-    point, bid, before, desc = _prepare_scroll(pg, loc, deadline)
+    point, bid, before, desc, frame = _prepare_scroll(pg, loc, deadline)
     _wheel(pg, point[0], point[1], dx=dx, dy=dy)
-    after = _settle(pg, bid, quiet=0.04, timeout=max(0.2, min(1.5, deadline - time.time())))
+    after = _settle(frame, bid, quiet=0.04,
+                    timeout=max(0.2, min(1.5, deadline - time.time())))
     return _scroll_result(desc, before, after)
 
 
 def scroll_to(pg, loc, where, timeout_ms):
     deadline = time.time() + timeout_ms / 1000
-    point, bid, before, desc = _prepare_scroll(pg, loc, deadline)
+    point, bid, before, desc, frame = _prepare_scroll(pg, loc, deadline)
     x = y = None
     if where == "bottom":
         if before.get("maxY", 0) > 0:
@@ -1210,10 +1855,10 @@ def scroll_to(pg, loc, where, timeout_ms):
         elif before.get("maxX", 0) > 0:
             x = 0
     if x is not None or y is not None:
-        pg.call_on(bid, JS_SCROLL_TO, x, y)
+        frame.call_on(bid, JS_SCROLL_TO, x, y)
     target = (before.get("x", 0) if x is None else x,
               before.get("y", 0) if y is None else y)
-    after = _settle(pg, bid, quiet=0.15, timeout=max(0.3, min(4.0, deadline - time.time())),
+    after = _settle(frame, bid, quiet=0.15, timeout=max(0.3, min(4.0, deadline - time.time())),
                     target=target)
     return _scroll_result(desc, before, after)
 
@@ -1222,11 +1867,13 @@ def scroll_into(pg, loc, timeout_ms):
     deadline = time.time() + timeout_ms / 1000
     pg.enable("DOM")
     while True:
-        bid, why = None, "not found"
+        bid, frame, why = None, pg, "not found"
         try:
             bid = loc.find()
+            frame = loc.page or pg
+            frame.enable("DOM")
             if bid is not None:
-                st = pg.call_on(bid, JS_STATE)
+                st = frame.call_on(bid, JS_STATE)
                 if st and st.get("connected") and st.get("visible"):
                     break
                 why = "not visible" if st and st.get("connected") else "not found"
@@ -1238,22 +1885,19 @@ def scroll_into(pg, loc, timeout_ms):
         if time.time() >= deadline:
             raise DomError(why)
         time.sleep(POLL)
-    remote = pg.call_on_remote(bid, JS_SCROLL_PARENT)
-    scroller = pg.backend_of(remote) or _root_scroller_bid(pg)
-    desc = pg.call_on(scroller, JS_DESC) or "page"
-    before = pg.call_on(scroller, JS_SCROLL_INFO) or {}
-    try:
-        pg.c.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": bid})
-    except Exception:
-        pass
-    after = _settle(pg, scroller, quiet=0.2,
+    remote = frame.call_on_remote(bid, JS_SCROLL_PARENT)
+    scroller = frame.backend_of(remote) or _root_scroller_bid(frame)
+    desc = frame.call_on(scroller, JS_DESC) or "page"
+    before = frame.call_on(scroller, JS_SCROLL_INFO) or {}
+    _scroll_chain_into(frame, bid)
+    after = _settle(frame, scroller, quiet=0.2,
                     timeout=max(0.3, min(4.0, deadline - time.time())))
     if desc != "page":
-        root = _root_scroller_bid(pg)
+        root = _root_scroller_bid(frame)
         if root != scroller:
-            _settle(pg, root, quiet=0.2,
+            _settle(frame, root, quiet=0.2,
                     timeout=max(0.2, min(2.0, deadline - time.time())))
-            after = pg.call_on(scroller, JS_SCROLL_INFO) or after
+            after = frame.call_on(scroller, JS_SCROLL_INFO) or after
     return _scroll_result(desc, before, after,
                           {"into": loc.desc, "matched": loc.matches, "hit": loc.hit})
 
@@ -1261,12 +1905,12 @@ def scroll_into(pg, loc, timeout_ms):
 def scroll_until_text(pg, loc, text, timeout_ms):
     import json as _j
     deadline = time.time() + timeout_ms / 1000
-    point, bid, before, desc = _prepare_scroll(pg, loc, deadline)
+    point, bid, before, desc, frame = _prepare_scroll(pg, loc, deadline)
     expr = f"__cx.textInView({_j.dumps(text)})"
     while True:
         try:
-            if pg.eval(expr):
-                after = pg.call_on(bid, JS_SCROLL_INFO) or before
+            if frame.eval(expr):
+                after = frame.call_on(bid, JS_SCROLL_INFO) or before
                 return _scroll_result(desc, before, after,
                                       {"found": True, "untilText": text})
         except DomError:
@@ -1275,7 +1919,7 @@ def scroll_until_text(pg, loc, text, timeout_ms):
             pass
         if time.time() >= deadline:
             raise DomError(f"timeout: text {text!r} was not found after scrolling", "timeout")
-        info = pg.call_on(bid, JS_SCROLL_INFO) or before
+        info = frame.call_on(bid, JS_SCROLL_INFO) or before
         maxy, maxx = info.get("maxY", 0), info.get("maxX", 0)
         py, px = info.get("y", 0), info.get("x", 0)
         if maxy > py + 0.5:
@@ -1289,15 +1933,15 @@ def scroll_until_text(pg, loc, text, timeout_ms):
             while time.time() < end_wait:
                 time.sleep(0.03)
                 try:
-                    if pg.eval(expr):
-                        after = pg.call_on(bid, JS_SCROLL_INFO) or info
+                    if frame.eval(expr):
+                        after = frame.call_on(bid, JS_SCROLL_INFO) or info
                         return _scroll_result(desc, before, after,
                                               {"found": True, "untilText": text})
                 except DomError:
                     raise
                 except Exception:
                     pass
-                info2 = pg.call_on(bid, JS_SCROLL_INFO) or info
+                info2 = frame.call_on(bid, JS_SCROLL_INFO) or info
                 if (info2.get("maxY"), info2.get("maxX")) != (maxy, maxx):
                     info = info2
                     moved = True
@@ -1306,32 +1950,29 @@ def scroll_until_text(pg, loc, text, timeout_ms):
                 raise DomError(f"text {text!r} was not found (reached the end)", "not-found")
             continue
         _wheel(pg, point[0], point[1], dx=dx, dy=dy)
-        _settle(pg, bid, quiet=0.03, timeout=min(0.5, max(0.1, deadline - time.time())))
+        _settle(frame, bid, quiet=0.03,
+                timeout=min(0.5, max(0.1, deadline - time.time())))
 
 
 # --------------------------------------------------------------------------
 # dragging
 # --------------------------------------------------------------------------
-def _point_valid(pg, bid, pt):
+def _point_valid(pg, frame, bid, pt):
     try:
-        vw, vh = _viewport(pg)
-        x, y = pt
-        if not vw or not vh or not (0 <= x < vw and 0 <= y < vh):
-            return False
-        hit = pg.call_on(bid, JS_HIT, x, y)
-        return bool(hit and hit.get("ok"))
+        return _hit_point(frame, bid, pt) is True
     except Exception:
         return False
 
 
 def _resolve_drag(pg, src_loc, src_at, dst_loc, dst_at, dst_by, deadline):
-    src_hit = None
+    src_hit, src_bid, src_frame = None, None, pg
     if src_at is not None:
         _check_point(pg, src_at[0], src_at[1])
-        src_bid, src_pt = None, src_at
+        src_pt = src_at
         src_hit = hit_at(pg, src_at[0], src_at[1])
     else:
         src_bid, src_pt, _ = _actionable(pg, src_loc, deadline, enabled=False)
+        src_frame = src_loc.page or pg
     if dst_by is not None:
         tx, ty = src_pt[0] + dst_by[0], src_pt[1] + dst_by[1]
         try:
@@ -1343,22 +1984,24 @@ def _resolve_drag(pg, src_loc, src_at, dst_loc, dst_at, dst_by, deadline):
         return src_pt, (tx, ty)
     if dst_at is not None:
         _check_point(pg, dst_at[0], dst_at[1])
-        if src_bid is not None and not _point_valid(pg, src_bid, src_pt):
+        if src_bid is not None and not _point_valid(pg, src_frame, src_bid, src_pt):
             src_bid, src_pt, _ = _actionable(pg, src_loc, deadline, enabled=False)
         elif src_bid is None and hit_at(pg, src_pt[0], src_pt[1]) != src_hit:
             raise DomError("the source point no longer hits the same element; "
                            "use a locator source or scroll so both fit", "bad-args")
         return src_pt, dst_at
     dst_bid, dst_pt, _ = _actionable(pg, dst_loc, deadline, enabled=False)
+    dst_frame = dst_loc.page or pg
     if src_bid is not None:
-        if not _point_valid(pg, src_bid, src_pt):
+        if not _point_valid(pg, src_frame, src_bid, src_pt):
             try:
                 src_bid, src_pt, _ = _actionable(pg, src_loc, deadline, enabled=False)
+                src_frame = src_loc.page or pg
             except DomError:
                 raise DomError(
                     f"source {src_loc.desc} and target {dst_loc.desc} are not both visible "
                     f"in the viewport; scroll so both fit, or use --to/--by", "bad-args") from None
-            if not _point_valid(pg, dst_bid, dst_pt):
+            if not _point_valid(pg, dst_frame, dst_bid, dst_pt):
                 raise DomError(
                     f"source {src_loc.desc} and target {dst_loc.desc} are not both visible "
                     f"in the viewport; scroll so both fit, or use --to/--by", "bad-args")
@@ -1370,13 +2013,29 @@ def _resolve_drag(pg, src_loc, src_at, dst_loc, dst_at, dst_by, deadline):
 
 
 def _drain_drag_intercepted(pg, wait_s):
-    data = None
+    c = pg.c
+    def scan(m):
+        if isinstance(m, dict) and m.get("method") == "Input.dragIntercepted":
+            return (m.get("params") or {}).get("data")
+        return None
+    for m in list(c.buf):
+        d = scan(m)
+        if d is not None:
+            c.buf.remove(m)
+            return d
     end = time.time() + wait_s
-    for m in pg.events(end):
-        if m and m.get("method") == "Input.dragIntercepted":
-            data = (m.get("params") or {}).get("data")
+    while time.time() < end:
+        try:
+            m = c.q.get(timeout=max(0.0, min(0.03, end - time.time())))
+        except Exception:
             break
-    return data
+        if "__error__" in m:
+            raise ConnectionError(m["__error__"])
+        d = scan(m)
+        if d is not None:
+            return d
+        c.buf.append(m)
+    return None
 
 
 def _drag_dispatch(pg, src_pt, dst_pt, steps, modifiers=0):
@@ -1455,16 +2114,45 @@ VERIFY_POLL = 0.3
 
 def active_info(pg):
     """What has focus now, through open shadow roots: {desc, editable}."""
-    return pg.eval("(" + JS_ACTIVE_INFO + ")()") or {"desc": "nothing", "editable": False}
+    return pg.eval("(" + JS_ACTIVE_INFO + ")()") or {
+        "desc": "nothing", "editable": False, "has": False}
 
 
-def focus_selector(pg, selector):
-    """Focus the (visible) element a CSS selector names, also across open shadow roots.
-    Returns {notFound, target, took, active, editable}; raises NotFound when absent."""
-    import json as _j
-    info = pg.eval("(" + JS_FOCUS_SELECTOR + ")(" + _j.dumps(selector) + ")")
+def focused_page(pg):
+    """The frame that really has the focused element (the main one if none does)."""
+    main = pg.main_pg or pg
+    try:
+        frames = main.visible_frames(ttl=0.2)
+    except Exception:
+        frames = [main]
+    if len(frames) <= 1:
+        return frames[0] if frames else main
+    for f in reversed(frames):
+        try:
+            info = active_info(f)
+            if info.get("has"):
+                return f
+        except Exception:
+            continue
+    return frames[0]
+
+
+def focus_selector(pg, selector, frame=None):
+    """Focus the (visible) element a CSS selector names, also across frames and open
+    shadow roots. Returns {notFound, target, took, active, editable}; raises NotFound
+    when absent. The chosen frame Page is in `_page`."""
+    loc = by_selector(pg, selector, frame=frame)
+    bid = loc.find()
+    if bid is None:
+        raise NotFound(f"selector not found: {selector}")
+    fpg = loc.page or pg
+    try:
+        info = fpg.call_on(bid, JS_FOCUS_TARGET)
+    except Exception:
+        raise NotFound(f"selector not found: {selector}") from None
     if not info or info.get("notFound"):
         raise NotFound(f"selector not found: {selector}")
+    info["_page"] = fpg
     return info
 
 
@@ -1554,39 +2242,41 @@ def _read_back(pg, loc, expected):
 def fill(pg, loc, value, timeout_ms):
     deadline = time.time() + timeout_ms / 1000
     bid, _, st = _actionable(pg, loc, deadline, hit_test=False, editable=True)
+    fpg = loc.page or pg
+    fpg.enable("DOM")
     tag, typ = st["tag"], st["type"]
     if tag == "input" and typ in NON_TEXT_INPUT_TYPES:
         raise DomError(f"cannot fill an <input type={typ}> ({loc.desc})", "bad-args")
     try:
-        pg.c.call("DOM.focus", {"backendNodeId": bid})
+        fpg.c.call("DOM.focus", {"backendNodeId": bid}, session_id=fpg.session_id)
     except Exception:
         pass
-    fs = _focus_state(pg, bid)
+    fs = _focus_state(fpg, bid)
     if not fs or not fs.get("took"):
         raise _focus_failed(loc, fs, value)
-    loc.pin(bid)
+    loc.pin(bid, fpg)
     if tag == "select":
-        chosen = pg.call_on(bid, JS_SELECT_OPTION, value)
+        chosen = fpg.call_on(bid, JS_SELECT_OPTION, value)
         if chosen is None:
             raise DomError(f"no option {value!r} in {loc.desc}", "not-found")
-        return _read_back(pg, loc, chosen)
+        return _read_back(fpg, loc, chosen)
     if tag == "input" and typ in SPECIAL_INPUT_TYPES:
-        pg.call_on(bid, JS_SET_NATIVE, value)
-        return _read_back(pg, loc, value)
-    pg.call_on(bid, JS_SELECT_ALL)
-    if tag == "textarea" and (pg.call_on(bid, JS_READ_VALUE) or {}).get("hidden_editor"):
+        fpg.call_on(bid, JS_SET_NATIVE, value)
+        return _read_back(fpg, loc, value)
+    fpg.call_on(bid, JS_SELECT_ALL)
+    if tag == "textarea" and (fpg.call_on(bid, JS_READ_VALUE) or {}).get("hidden_editor"):
         # Monaco keeps the document outside its hidden textarea: a DOM selection only covers
         # the part in it. Not for other fields, where the page may use the shortcut itself.
-        key(pg, "Mod+A")
+        key(pg, "Mod+A", frame=fpg)
     if value:
         pg.c.call("Input.insertText", {"text": value})
     else:
-        key(pg, "Delete")
+        key(pg, "Delete", frame=fpg)
     try:
-        pg.call_on(bid, JS_CHANGE)
+        fpg.call_on(bid, JS_CHANGE)
     except Exception:
         pass
-    return _read_back(pg, loc, value)
+    return _read_back(fpg, loc, value)
 
 
 VALID_KEYS = ("single characters, F1-F12, Enter, Tab, Escape, Backspace, Delete, Insert, "
@@ -1679,9 +2369,11 @@ def _mac_commands(modset, name):
     return None
 
 
-def key(pg, spec):
+def key(pg, spec, frame=None):
     """Press one key or chord (`Shift+Tab`, `Mod+K`, `Ctrl+Shift+P`, `F2`, `+`, ...).
-    Raises DomError(`bad-args`) for an unknown name, listing the valid ones."""
+    Raises DomError(`bad-args`) for an unknown name, listing the valid ones.
+    Key events for a cross-origin frame go on that frame's session."""
+    session = frame.session_id if frame is not None else None
     mods, name = _parse_key(spec)
     modset = set(mods)
     derived_shift = False
@@ -1726,16 +2418,18 @@ def key(pg, spec):
         down["text"] = text
     if commands:
         down["commands"] = commands
-    pg.c.call("Input.dispatchKeyEvent", down)
+    pg.c.call("Input.dispatchKeyEvent", down, session_id=session)
     up = {"type": "keyUp", "key": key_name, "code": code,
           "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": bits}
-    pg.c.call("Input.dispatchKeyEvent", up)
+    pg.c.call("Input.dispatchKeyEvent", up, session_id=session)
 
 
 def press_enter(pg, loc, timeout_ms=5000):
     bid, _, _ = _actionable(pg, loc, time.time() + timeout_ms / 1000, enabled=False, hit_test=False)
-    pg.c.call("DOM.focus", {"backendNodeId": bid})
-    key(pg, "Enter")
+    fpg = loc.page or pg
+    fpg.enable("DOM")
+    fpg.c.call("DOM.focus", {"backendNodeId": bid}, session_id=fpg.session_id)
+    key(pg, "Enter", frame=fpg)
 
 
 # --------------------------------------------------------------------------
@@ -1756,17 +2450,31 @@ def _poll(pred, timeout_ms, what):
         time.sleep(POLL)
 
 
-def wait_selector(pg, sel, gone, timeout_ms):
+def _any_frame(pg, expr, frame_sub=None):
+    try:
+        frames = pg.visible_frames(ttl=0, frame_sub=frame_sub)
+    except Exception:
+        frames = [pg]
+    for f in frames:
+        try:
+            if f.eval(expr):
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def wait_selector(pg, sel, gone, timeout_ms, frame=None):
     import json as _j
     expr = f"__cx.anyVisibleSelector({_j.dumps(sel)})"
-    _poll(lambda: bool(pg.eval(expr)) != gone, timeout_ms,
+    _poll(lambda: _any_frame(pg, expr, frame) != gone, timeout_ms,
           f"selector {sel!r}" + (" gone" if gone else ""))
 
 
-def wait_text(pg, text, gone, timeout_ms):
+def wait_text(pg, text, gone, timeout_ms, frame=None):
     import json as _j
     expr = f"__cx.anyVisibleText({_j.dumps(text)})"
-    _poll(lambda: bool(pg.eval(expr)) != gone, timeout_ms,
+    _poll(lambda: _any_frame(pg, expr, frame) != gone, timeout_ms,
           f"text {text!r}" + (" gone" if gone else ""))
 
 
@@ -1910,7 +2618,7 @@ def _must_cover(docs):
 
 
 def _ax_nodes(pg, must=(), settle_s=3.0):
-    """Non-ignored AX nodes of the main frame and its same-process child frames.
+    """Non-ignored AX nodes of one frame.
 
     The first Accessibility.enable on a renderer serves a stale tree for up to ~1s while
     Chrome builds its AX cache, so poll until every id in `must` is present — or Chrome
@@ -1939,7 +2647,8 @@ def _is_ignored(pg, backend_id):
     for it made every snapshot of such a page 3 s slower."""
     try:
         nodes = pg.c.call("Accessibility.getPartialAXTree",
-                          {"backendNodeId": backend_id, "fetchRelatives": False}).get("nodes", [])
+                          {"backendNodeId": backend_id, "fetchRelatives": False},
+                          session_id=pg.session_id).get("nodes", [])
     except (ConnectionError, TimeoutError):
         raise
     except Exception:
@@ -1948,28 +2657,17 @@ def _is_ignored(pg, backend_id):
 
 
 def _ax_fetch(pg):
+    pg.ensure_frame_id()
     pg.enable("Accessibility")
-    nodes = list(pg.c.call("Accessibility.getFullAXTree", timeout=60).get("nodes", []))
-    try:
-        tree = pg.c.call("Page.getFrameTree")["frameTree"]
-        stack = list(tree.get("childFrames", []))
-        while stack:
-            f = stack.pop()
-            stack.extend(f.get("childFrames", []))
-            try:
-                nodes += pg.c.call("Accessibility.getFullAXTree", {"frameId": f["frame"]["id"]},
-                                   timeout=30).get("nodes", [])
-            except Exception:
-                pass                    # out-of-process frame: needs its own session
-    except Exception:
-        pass
-    return nodes
+    return list(pg.c.call("Accessibility.getFullAXTree", {"frameId": pg.frame_id},
+                          session_id=pg.session_id, timeout=60).get("nodes", []))
 
 
 def _dom_snapshot(pg):
-    """One DOMSnapshot call → per-backend-id layout info plus the tree to walk."""
+    """One DOMSnapshot call for this frame's session → per-backend-id layout info."""
     r = pg.c.call("DOMSnapshot.captureSnapshot",
-                  {"computedStyles": ["cursor", "visibility", "display"]}, timeout=60)
+                  {"computedStyles": ["cursor", "visibility", "display"]},
+                  session_id=pg.session_id, timeout=60)
     strings = r["strings"]
     S = lambda i: strings[i] if isinstance(i, int) and i >= 0 else ""
     docs = []
@@ -1988,6 +2686,8 @@ def _dom_snapshot(pg):
         attrs = []
         for a in n.get("attributes", [[]] * count):
             attrs.append({S(a[i]): S(a[i + 1]) for i in range(0, len(a) - 1, 2)})
+        fid = d.get("frameId")
+        fid = S(fid) if isinstance(fid, int) else (fid or "")
         docs.append({
             "i": di, "count": count, "parent": n["parentIndex"], "type": n["nodeType"],
             "name": [S(x) for x in n["nodeName"]], "value": n.get("nodeValue", []),
@@ -1995,8 +2695,16 @@ def _dom_snapshot(pg):
             "box": box, "cursor": cursor, "vis": vis, "S": S,
             "framed": set(n.get("contentDocumentIndex", {}).get("index", [])),
             "scroll": (d.get("scrollOffsetX", 0), d.get("scrollOffsetY", 0)),
+            "frame": fid,
         })
     return docs
+
+
+def _session_docs(pg, cache):
+    key = pg.session_id
+    if key not in cache:
+        cache[key] = _dom_snapshot(pg)
+    return cache[key]
 
 
 def _css_escape(ident):
@@ -2040,7 +2748,8 @@ def _selector_map(pg):
     duplicate ids are never used as anchors."""
     try:
         pg.enable("DOM")
-        root = pg.c.call("DOM.getDocument", {"depth": -1, "pierce": True}, timeout=60)["root"]
+        root = pg.c.call("DOM.getDocument", {"depth": -1, "pierce": True},
+                         session_id=pg.session_id, timeout=60)["root"]
     except Exception:
         return {}
     out = {}
@@ -2077,7 +2786,8 @@ def _selector_map(pg):
             for n in sibs:
                 tag = (n.get("nodeName") or "").lower()
                 seen[tag] = seen.get(tag, 0) + 1
-                walk_elem(n, tag, f":nth-of-type({seen[tag]})" if total[tag] > 1 else "", parent_chain)
+                walk_elem(n, tag, f":nth-of-type({seen[tag]})" if total[tag] > 1 else "",
+                          parent_chain)
 
         def walk_elem(node, tag, nth, parent_chain):
             a = attrs_of(node)
@@ -2096,11 +2806,13 @@ def _selector_map(pg):
 
         if is_doc:
             html = next((c for c in container.get("children", [])
-                         if c.get("nodeType") == 1 and (c.get("nodeName") or "").lower() == "html"), None)
+                         if c.get("nodeType") == 1 and (c.get("nodeName") or "").lower() == "html"),
+                        None)
             body = None
             if html:
                 body = next((c for c in html.get("children", [])
-                             if c.get("nodeType") == 1 and (c.get("nodeName") or "").lower() == "body"), None)
+                             if c.get("nodeType") == 1
+                             and (c.get("nodeName") or "").lower() == "body"), None)
             if body is not None:
                 walk_elem(body, "body", "", [])
                 return
@@ -2111,73 +2823,84 @@ def _selector_map(pg):
 
 
 CANVAS_MIN_AREA = 100_000               # CSS px²; a sparkline or an icon is not worth a warning
-FRAME_MIN = (20, 10)                    # smaller is a tracking pixel, not content
+FRAME_MIN_WARN = (20, 10)
 
 
 def _unreadable(pg, docs):
-    """What the page shows that a snapshot cannot list: `[{kind, width, height, …}]`.
-
-    A canvas is pixels. A frame without its document in the DOM snapshot runs in another
-    process; its `frameId` is also its id in `list`, where it can be driven as a target."""
+    """Canvas pixels a snapshot cannot list: `[{kind: 'canvas', width, height}]`."""
     out = []
     for d in docs:
         for i, b in d["box"].items():
             name = d["name"][i]
-            if name not in ("CANVAS", "IFRAME", "FRAME") or d["vis"].get(i) in ("hidden", "collapse"):
+            if name != "CANVAS" or d["vis"].get(i) in ("hidden", "collapse"):
                 continue
             size = {"width": round(b[2]), "height": round(b[3])}
-            if name == "CANVAS":
+            if b[2] * b[3] >= CANVAS_MIN_AREA:
                 item = {"kind": "canvas", **size}
-                if b[2] * b[3] >= CANVAS_MIN_AREA and item not in out:   # layers of one drawing
+                if item not in out:
                     out.append(item)
-            elif i not in d["framed"] and b[2] >= FRAME_MIN[0] and b[3] >= FRAME_MIN[1]:
-                try:
-                    node = pg.c.call("DOM.describeNode", {"backendNodeId": d["backend"][i]})["node"]
-                except (ConnectionError, TimeoutError):
-                    raise
-                except Exception:
-                    continue            # removed since the DOM snapshot
-                out.append({"kind": "frame", **size, "frameId": node.get("frameId"),
-                            "url": d["attrs"][i].get("src", "")})
     return out
 
 
-def snapshot(pg, max_n=200):
+def snapshot(pg, max_n=200, frame_sub=None):
     """(elements, total, unreadable). Elements: from the AX tree, plus pointer/click-listener
-    elements with no interactive role, in document order, at most `max_n` of `total`. Each:
-    role, name, value, states, backendNodeId, selector (informational), inViewport, nth
-    (among equal role+name in the AX tree). For `unreadable` see _unreadable."""
-    docs = _dom_snapshot(pg)
-    ax = _ax_nodes(pg, _must_cover(docs))
-    sel_map = _selector_map(pg)
-    by_backend = {}
-    nth_count = {}
-    for n in ax:
-        bid = n.get("backendDOMNodeId")
-        if not bid:
-            continue
-        role = _ax_val(n.get("role")) or ""
-        name = " ".join((_ax_val(n.get("name")) or "").split())
-        props = {p["name"]: _ax_val(p.get("value")) for p in n.get("properties", [])}
-        key = (role, name)
-        nth = nth_count.get(key, 0)
-        nth_count[key] = nth + 1
-        by_backend[bid] = {"role": role, "name": name, "value": _ax_val(n.get("value")),
-                           "props": props, "nth": nth}
+    elements with no interactive role, in document order (main frame first, then each
+    descendant frame), at most `max_n` of `total`. Entries of a frame carry `frame` (its
+    URL) and `frameId`. For `unreadable` see _unreadable and the frame warnings."""
+    main = pg.main_pg or pg
+    frames = main.frames(refresh=True, frame_sub=frame_sub)
+    frames = [f for f in frames if f.usable()]
     try:
-        vp = pg.c.call("Page.getLayoutMetrics").get("cssLayoutViewport", {})
-        vw, vh = vp.get("clientWidth", 0), vp.get("clientHeight", 0)
+        vw, vh = _main_viewport(main)
     except Exception:
         vw = vh = 0
-
+    doc_cache = {}
+    nth_count = {}
     picked = []
-    for doc in docs:
+    unreadable = []
+    for frame in frames:
+        try:
+            docs = _session_docs(frame, doc_cache)
+        except Exception:
+            continue
+        doc = next((d for d in docs if d.get("frame") == frame.frame_id), None)
+        if doc is None and len(docs) == 1:
+            doc = docs[0]
+        if doc is None:
+            continue
+        try:
+            ax = _ax_nodes(frame, _must_cover([doc]))
+        except Exception:
+            ax = []
+        try:
+            sel_map = _selector_map(frame)
+        except Exception:
+            sel_map = {}
+        by_backend = {}
+        for n in ax:
+            bid = n.get("backendDOMNodeId")
+            if not bid:
+                continue
+            role = _ax_val(n.get("role")) or ""
+            name = " ".join((_ax_val(n.get("name")) or "").split())
+            props = {p["name"]: _ax_val(p.get("value")) for p in n.get("properties", [])}
+            key = (role, name)
+            nth = nth_count.get(key, 0)
+            nth_count[key] = nth + 1
+            by_backend[bid] = {"role": role, "name": name, "value": _ax_val(n.get("value")),
+                               "props": props, "nth": nth}
         children = {}
         for i, p in enumerate(doc["parent"]):
             children.setdefault(p, []).append(i)
         doc["children"] = children
-        main_doc = doc["i"] == 0
-        cand = {}          # node index -> source ("ax" | "click")
+        try:
+            ox, oy = frame.content_origin_main()
+            clip = frame.visible_clip_main()
+        except Exception:
+            ox = oy = 0.0
+            clip = None
+        frame_url = frame.display_url() if frame.parent is not None else None
+        cand = {}
         for i in range(doc["count"]):
             if doc["type"][i] != 1 or i not in doc["box"]:
                 continue
@@ -2196,10 +2919,6 @@ def snapshot(pg, max_n=200):
             pointer = doc["cursor"].get(i) == "pointer" and doc["cursor"].get(p) != "pointer"
             if pointer or i in doc["clickable"]:
                 cand[i] = "click-pointer" if pointer else "click"
-        # an element that holds other candidates is a container (a delegating React root,
-        # a tree whose items are listed): keep the items, drop the container — unless it is
-        # a real AX widget. Likewise drop click-only nodes inside an AX widget (MUI's
-        # div.MuiTreeItem-content inside li[role=treeitem]).
         has_desc, in_ax = set(), set()
         for i in cand:
             p = doc["parent"][i]
@@ -2232,9 +2951,12 @@ def snapshot(pg, max_n=200):
                 if v in ("true", "false"):
                     v = v == "true"
                 states[k] = v
-            in_vp = bool(main_doc and vw and b[1] + b[3] > sy and b[1] < sy + vh
-                         and b[0] + b[2] > sx and b[0] < sx + vw)
-            in_main = _under(doc, i, lambda j: doc["name"][j] == "MAIN" or doc["attrs"][j].get("role") == "main")
+            fx, fy = ox + b[0] - sx, oy + b[1] - sy
+            in_vp = bool(vw and vh and clip
+                         and fx + b[2] > clip[0] and fx < clip[2]
+                         and fy + b[3] > clip[1] and fy < clip[3])
+            in_main = _under(doc, i, lambda j: doc["name"][j] == "MAIN"
+                             or doc["attrs"][j].get("role") == "main")
             entry = {"role": role, "name": (name or "")[:70], "value": value, "states": states,
                      "backendNodeId": bid,
                      "selector": sel_map.get(bid) or _css_path(doc, i),
@@ -2244,21 +2966,31 @@ def snapshot(pg, max_n=200):
             if click_text is not None:
                 entry["text"] = click_text
             if name and len(name) > 70:
-                entry["nameFull"] = name          # the ref fallback matches the whole name
-            if not main_doc:
-                entry["frame"] = True             # inside an iframe: not actionable by ref
-            picked.append(((doc["i"], i), entry))
-    picked.sort(key=lambda x: x[0])
+                entry["nameFull"] = name
+            if frame.parent is not None:
+                entry["frame"] = frame_url
+                entry["frameId"] = frame.frame_id
+            picked.append(entry)
+        unreadable.extend(_unreadable(frame, [doc]))
+        if frame.parent is not None and frame.session_root is frame:
+            try:
+                rect = frame.content_rect_main()
+                fw, fh = round(rect[2]), round(rect[3])
+            except Exception:
+                fw = fh = 0
+            unreadable.append({"kind": "frame", "width": fw, "height": fh,
+                               "frameId": frame.frame_id,
+                               "url": frame.display_url(), "included": True})
     counts = {}
-    for _, e in picked:
+    for e in picked:
         key = ((CLICKABLE, e.get("tag"), e.get("text")) if e["role"] == CLICKABLE
                else (e["role"], e.get("nameFull") or e["name"]))
         counts[key] = counts.get(key, 0) + 1
-    for _, e in picked:
+    for e in picked:
         key = ((CLICKABLE, e.get("tag"), e.get("text")) if e["role"] == CLICKABLE
                else (e["role"], e.get("nameFull") or e["name"]))
         e["unique"] = counts[key] == 1
-    els = [e for _, e in picked]
+    els = picked
     total = len(els)
     if max_n and total > max_n:
         rank = lambda e: 0 if e["inViewport"] else (1 if e["_main"] else 2)
@@ -2267,7 +2999,7 @@ def snapshot(pg, max_n=200):
     for k, e in enumerate(els):
         e.pop("_main", None)
         e["ref"] = k
-    return els, total, _unreadable(pg, docs)
+    return els, total, unreadable
 
 
 def _under(doc, i, pred):
@@ -2312,7 +3044,8 @@ def _current_ref_identity(pg, bid, role):
     try:
         pg.enable("Accessibility")
         nodes = pg.c.call("Accessibility.getPartialAXTree",
-                          {"backendNodeId": bid, "fetchRelatives": False}).get("nodes", [])
+                          {"backendNodeId": bid, "fetchRelatives": False},
+                          session_id=pg.session_id).get("nodes", [])
     except Exception:
         return None
     if not nodes:
@@ -2347,14 +3080,17 @@ def ref_locator(pg, entry, label):
     """A Locator for a saved snapshot entry: the original node while it is connected and
     still has the same role and full name (tag and text for generic-clickable); otherwise
     a unique role+exact-name match, only if the pair was unique in the snapshot too.
-    Raises NotFound with a message that says what the element is called now."""
-    if entry.get("frame"):
-        raise DomError(f"{label} is inside an iframe — chromectl acts on the main frame only; "
-                       f"open the frame's URL in its own tab to act on it", "bad-args")
+    `pg` is the frame the entry belongs to. Raises NotFound saying what it is called now."""
     bid0 = entry.get("backendNodeId")
     role = entry.get("role")
     expected_name = _ref_expected_name(entry)
     unique = bool(entry.get("unique"))
+
+    def hit_with_frame(hit):
+        if pg.parent is not None and isinstance(hit, dict):
+            hit = dict(hit)
+            hit["frame"] = pg.display_url()
+        return hit
 
     def find():
         loc.refound = False
@@ -2362,7 +3098,7 @@ def ref_locator(pg, entry, label):
         if cur and _same_identity(entry, cur):
             hit = ({"tag": cur.get("tag", ""), "name": cur.get("text", "")}
                    if role == CLICKABLE else {"role": role, "name": cur.get("name", expected_name)})
-            return bid0, 1, hit
+            return bid0, 1, hit_with_frame(hit), pg
         # Stale: refind only when the snapshot's pair was unique and is still unique now.
         if unique:
             if role == CLICKABLE:
@@ -2376,12 +3112,13 @@ def ref_locator(pg, entry, label):
                         bid2 = pg.backend_of(remote)
                         if bid2:
                             loc.refound = True
-                            return bid2, 1, {"tag": tag, "name": text}
+                            return bid2, 1, hit_with_frame({"tag": tag, "name": text}), pg
             elif role:
                 hits = role_matches(pg, role, expected_name, exact=True)
                 if len(hits) == 1:
                     loc.refound = True
-                    return hits[0][0], 1, {"role": role, "name": _ws(hits[0][1])}
+                    return hits[0][0], 1, hit_with_frame(
+                        {"role": role, "name": _ws(hits[0][1])}), pg
         if cur and cur.get("ignored"):
             now = "its element is no longer in the accessibility tree"
         elif cur:
@@ -2395,7 +3132,7 @@ def ref_locator(pg, entry, label):
             raise NotFound(f"{label} is stale — {now}; run `snapshot` again")
         raise NotFound(f"{label} is gone — the page changed; run `snapshot` again")
 
-    loc = Locator(pg, label, find)
+    loc = Locator(pg, label, find, single=True)
     return loc, False
 
 
@@ -2608,24 +3345,37 @@ class _ItemScope:
         return self.bid
 
 
-def _segment_match(pg, seg, scope_bid):
+def _segment_match(main_pg, seg, scope=None, frame_sub=None):
     """Best AX node for one path segment: an exact (folded) name beats a substring even
     across roles, and with a scope only nodes inside that item's tree branch count."""
-    exact, sub = {}, {}
-    for role in EXPAND_ROLES:
-        for bid, name, props in role_matches(pg, role, seg):
-            if bid == scope_bid or not _has_box(pg, bid):
-                continue
-            if scope_bid is not None and not _in_scope(pg, scope_bid, bid):
-                continue
-            group = exact if _fold(name) == _fold(seg) else sub
-            group.setdefault(role, []).append((bid, name, props))
-    for group in (exact, sub):
+    if scope is not None:
+        frames = [scope.pg]
+    else:
+        frames = main_pg.visible_frames(ttl=0.25, frame_sub=frame_sub)
+    groups = ({r: [] for r in EXPAND_ROLES}, {r: [] for r in EXPAND_ROLES})
+    scope_bid = scope.resolve() if scope is not None else None
+    for f in frames:
         for role in EXPAND_ROLES:
-            hits = group.get(role)
+            try:
+                matches = role_matches(f, role, seg)
+            except Exception:
+                continue
+            for bid, name, props in matches:
+                if scope is not None:
+                    if scope_bid is None or bid == scope_bid:
+                        continue
+                    if not _in_scope(f, scope_bid, bid):
+                        continue
+                if not _has_box(f, bid):
+                    continue
+                grp = groups[0] if _fold(name) == _fold(seg) else groups[1]
+                grp[role].append((bid, name, props, f))
+    for src, grp in zip((0, 1), groups):
+        for role in EXPAND_ROLES:
+            hits = grp[role]
             if hits:
-                return role, hits[0]
-    return None, None
+                return role, hits[0][:3], hits[0][3]
+    return None, None, None
 
 
 def _expand_scroller(pg, scope_bid):
@@ -2643,12 +3393,17 @@ def _expand_scroller(pg, scope_bid):
 def _scroller_point(pg, bid):
     try:
         if (pg.call_on(bid, JS_DESC) or "") == "page":
+            if pg.parent is not None:
+                clip = pg.visible_clip_main()
+                if clip:
+                    return ((clip[0] + clip[2]) / 2, (clip[1] + clip[3]) / 2)
             vw, vh = _viewport(pg)
             return (vw / 2, vh / 2) if vw and vh else None
         pt = _quad(pg, bid)
         if pt is None:
             try:
-                pg.c.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": bid})
+                pg.c.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": bid},
+                          session_id=pg.session_id)
             except Exception:
                 pass
             pt = _quad(pg, bid)
@@ -2676,6 +3431,7 @@ def _wait_item_open(pg, scope, had_children, deadline):
     """Did the item open? A short wait, for one that needs another gesture; as long as the
     level has, for one that shows it is loading: a second gesture would close it again."""
     end = min(deadline, time.time() + OPEN_WAIT)
+    bid = None
     while True:
         bid = scope.resolve()
         if bid is not None:
@@ -2693,7 +3449,7 @@ def _remaining_ms(deadline):
     return int(max(1.0, (deadline - time.time()) * 1000))
 
 
-def expand_path(pg, segments, timeout_ms):
+def expand_path(pg, segments, timeout_ms, frame=None):
     """Open a menu tree level by level: each segment is found under the previous one;
     a collapsed item is opened (click, then its toggle child, then ArrowRight), an open
     one left alone, the last one clicked once on its own row. Returns the steps taken.
@@ -2702,64 +3458,72 @@ def expand_path(pg, segments, timeout_ms):
     for k, seg in enumerate(segments):
         last = k == len(segments) - 1
         deadline = time.time() + timeout_ms / 1000
-        role = hit = None
-        scroller_bid, scroll_done = None, False
+        role = hit = hit_frame = None
+        scrollers = {}
         while True:
-            scope_bid = scope.resolve() if scope is not None else None
-            if scope is None or scope_bid is not None:
-                role, hit = _segment_match(pg, seg, scope_bid)
+            role, hit, hit_frame = _segment_match(pg, seg, scope, frame)
             if hit:
                 break
             if time.time() >= deadline:
                 break
-            if not scroll_done:
-                if scroller_bid is None:
-                    scroller_bid = _expand_scroller(pg, scope_bid)
-                moved = False
-                info = {}
-                if scroller_bid is not None:
-                    try:
-                        info = pg.call_on(scroller_bid, JS_SCROLL_INFO) or {}
-                    except Exception:
-                        scroller_bid, info = None, {}
-                if info:
-                    maxy, maxx = info.get("maxY", 0), info.get("maxX", 0)
-                    py, px = info.get("y", 0), info.get("x", 0)
-                    dx = dy = 0
-                    if maxy > py + 0.5:
-                        dy = max(30, min((info.get("ch") or 300) * 0.85, maxy - py))
-                    elif maxx > px + 0.5:
-                        dx = max(30, min((info.get("cw") or 300) * 0.85, maxx - px))
-                    else:
-                        scroll_done = True
-                    if dx or dy:
-                        pt = _scroller_point(pg, scroller_bid)
-                        if pt is not None:
-                            _wheel(pg, pt[0], pt[1], dx=dx, dy=dy)
-                            _settle(pg, scroller_bid, quiet=0.04, timeout=0.5)
-                            moved = True
-                        else:
-                            scroll_done = True
-                if moved:
+            frames = [scope.pg] if scope is not None else pg.visible_frames(
+                ttl=0.25, frame_sub=frame)
+            moved_any = False
+            all_done = bool(frames)
+            for f in frames:
+                state = scrollers.setdefault((f.session_id, f.frame_id), [None, False])
+                if state[1]:
                     continue
-            time.sleep(POLL)
+                all_done = False
+                try:
+                    scope_bid = scope.resolve() if (scope is not None and scope.pg is f) else None
+                    sb = state[0] or _expand_scroller(f, scope_bid)
+                    state[0] = sb
+                    info = f.call_on(sb, JS_SCROLL_INFO) if sb is not None else {}
+                except Exception:
+                    info, sb = {}, None
+                if not info:
+                    state[1] = True
+                    continue
+                maxy, maxx = info.get("maxY", 0), info.get("maxX", 0)
+                py, px = info.get("y", 0), info.get("x", 0)
+                dx = dy = 0
+                if maxy > py + 0.5:
+                    dy = max(30, min((info.get("ch") or 300) * 0.85, maxy - py))
+                elif maxx > px + 0.5:
+                    dx = max(30, min((info.get("cw") or 300) * 0.85, maxx - px))
+                else:
+                    state[1] = True
+                    continue
+                pt = _scroller_point(f, sb)
+                if pt is None:
+                    state[1] = True
+                    continue
+                _wheel(pg, pt[0], pt[1], dx=dx, dy=dy)
+                _settle(f, sb, quiet=0.04, timeout=0.5)
+                moved_any = True
+            if not moved_any:
+                if all_done:
+                    # every scroller is at its end already
+                    pass
+                time.sleep(POLL)
         if not hit:
             where = f" under {segments[k - 1]!r}" if k else ""
             raise NotFound(f"no tree/menu item named {seg!r}{where}")
         bid, name, props = hit
         level = props.get("level")
         try:
-            level = int(level) if level is not None else _scope_level(pg, bid)
+            level = int(level) if level is not None else _scope_level(hit_frame, bid)
         except (TypeError, ValueError):
-            level = _scope_level(pg, bid)
+            level = _scope_level(hit_frame, bid)
         expanded = props.get("expanded")
         if isinstance(expanded, str):
             expanded = expanded == "true"
-        exp_attr = _aria_expanded(pg, bid)
+        exp_attr = _aria_expanded(hit_frame, bid)
         if exp_attr is not None:
             expanded = exp_attr
-        loc = by_backend(pg, bid, f"{role} {name!r}")
-        cur_scope = _ItemScope(pg, bid, role, name, parent=scope, level=level)
+        loc = by_backend(hit_frame, bid, f"{role} {name!r}")
+        cur_scope = _ItemScope(hit_frame, bid, role, name, parent=scope, level=level)
         if last:
             click(pg, loc, _remaining_ms(deadline))
             steps.append({"segment": seg, "role": role, "name": name,
@@ -2770,19 +3534,19 @@ def expand_path(pg, segments, timeout_ms):
         else:
             action, via = "clicked", "click"
             if expanded is False:
-                had = _has_children(pg, bid)
+                had = _has_children(hit_frame, bid)
                 click(pg, loc, _remaining_ms(deadline))
-                ok, new_bid = _wait_item_open(pg, cur_scope, had, deadline)
+                ok, new_bid = _wait_item_open(hit_frame, cur_scope, had, deadline)
                 if ok:
                     action, via = "expanded", "click"
                     if new_bid:
                         cur_scope.bid = new_bid
                 else:
-                    tb = _find_toggle_bid(pg, cur_scope.resolve() or bid)
+                    tb = _find_toggle_bid(hit_frame, cur_scope.resolve() or bid)
                     if tb is not None:
-                        tloc = by_backend(pg, tb, f"toggle for {name!r}")
+                        tloc = by_backend(hit_frame, tb, f"toggle for {name!r}")
                         click(pg, tloc, _remaining_ms(deadline))
-                        ok, new_bid = _wait_item_open(pg, cur_scope, had, deadline)
+                        ok, new_bid = _wait_item_open(hit_frame, cur_scope, had, deadline)
                         if ok:
                             action, via = "expanded", "toggle"
                             if new_bid:
@@ -2790,11 +3554,12 @@ def expand_path(pg, segments, timeout_ms):
                     if action != "expanded":
                         cur = cur_scope.resolve() or bid
                         try:
-                            pg.c.call("DOM.focus", {"backendNodeId": cur})
+                            hit_frame.c.call("DOM.focus", {"backendNodeId": cur},
+                                             session_id=hit_frame.session_id)
                         except Exception:
                             pass
-                        key(pg, "ArrowRight")
-                        ok, new_bid = _wait_item_open(pg, cur_scope, had, deadline)
+                        key(pg, "ArrowRight", frame=hit_frame)
+                        ok, new_bid = _wait_item_open(hit_frame, cur_scope, had, deadline)
                         if ok:
                             action, via = "expanded", "key"
                             if new_bid:

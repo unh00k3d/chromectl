@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>cross-origin frame host</title>
+<style>body { margin: 12px; font-family: sans-serif; } iframe { border: 5px solid #888; padding: 6px; }</style></head>
+<body>
+  <h1>Cross Host</h1>
+  <p>Cross-host-only paragraph text that belongs to the main document.</p>
+  <button id="mbtn" type="button" onclick="document.getElementById('mres').textContent = 'main clicked'">Main</button>
+  <div id="mres">idle</div>
+  <input id="minput" type="text" aria-label="Main field">
+  <span id="shared">main shared</span>
+  <div id="msrc" draggable="true" style="width:90px;height:24px;border:1px solid #999" onmousedown="0" ondragstart="event.dataTransfer.setData('text/plain', 'from-main')">drag source</div>
+  <a id="mlink" href="https://example.com/cross">Main link</a>
+  <iframe id="xf" name="innerframe" title="cross" width="420" height="220"></iframe>
+  <script>
+    document.getElementById('xf').src = location.href
+      .replace('127.0.0.1', 'localhost')
+      .replace('frame_cross.html', 'frame_inner.html');
+  </script>
+</body>
+</html>

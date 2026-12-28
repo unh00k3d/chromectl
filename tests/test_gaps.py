@@ -288,7 +288,6 @@ def test_c2_an_alert_does_not_wedge_the_tab(jcli, tab, repros):
     assert jcli("eval", tid, "1 + 1", timeout=8) == (2, 0)
 
 
-@gap("C3", 3)
 def test_c3_an_element_in_a_same_origin_frame_can_be_clicked(jcli, tab, repros):
     tid = tab(f"{repros}/same-origin-frame.html")
     snap, _ = jcli("snapshot", tid)
@@ -310,7 +309,6 @@ def test_c3_snapshot_discloses_a_frame_it_cannot_read(jcli, tab, repros):
     assert rc == 0 and any(e["name"] == "Alert" for e in inner["elements"]), inner
 
 
-@gap("C4", 3)
 def test_c4_wait_gone_sees_text_inside_a_frame(jcli, tab, repros):
     tid = tab(f"{repros}/same-origin-frame.html")
     got, rc = jcli("wait", tid, "--text", "Agree", "--gone", "--timeout", "1000")

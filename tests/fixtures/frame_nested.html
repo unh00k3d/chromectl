@@ -1,0 +1,17 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>nested frame host</title>
+<style>
+  body { margin: 12px; font-family: sans-serif; }
+  iframe { border: 10px solid #a63; padding: 14px; display: block; }
+  .spacer { height: 900px; }
+</style></head>
+<body>
+  <h1>Nested Host</h1>
+  <p>Nested host paragraph text.</p>
+  <button id="topbtn" type="button" onclick="document.getElementById('topres').textContent = 'top clicked'">Top</button>
+  <div id="topres">idle</div>
+  <div class="spacer">top spacer</div>
+  <iframe id="mf" title="middle same-origin" src="frame_mid.html" width="520" height="360"></iframe>
+</body>
+</html>

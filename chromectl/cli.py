@@ -1722,8 +1722,10 @@ def cmd_html(a):
 def cmd_text(a):
     pg, t = _dom_page(a)
     try:
-        txt = reading.text(pg)
+        txt, frame_infos = reading.text_frames(pg, getattr(a, "frame", None))
         out = {"ok": True, "chars": len(txt), "text": txt}
+        if frame_infos is not None:
+            out["frames"] = frame_infos
         if len(txt.strip()) < 100:
             if pg.eval(BUSY_JS):
                 out["hint"] = UNRENDERED_HINT
@@ -1995,14 +1997,17 @@ def cmd_press(a):
     pg, t = _dom_page(a)
     pg.c.start_network()
     try:
+        frame = None
         if a.selector:
             try:
-                dom.focus_selector(pg, a.selector)
+                info = dom.focus_selector(pg, a.selector, frame=getattr(a, "frame", None))
+                frame = info.get("_page")
             except dom.DomError as e:
                 raise _dom_error(e) from None
         try:
             for key in a.keys:
-                dom.key(pg, key)
+                f = frame or dom.focused_page(pg)
+                dom.key(pg, key, frame=f)
         except dom.DomError as e:
             raise _dom_error(e) from None
         out = {"ok": True, "pressed": list(a.keys)}
@@ -2024,12 +2029,15 @@ def cmd_type(a):
     try:
         try:
             if a.selector:
-                info = dom.focus_selector(pg, a.selector)
+                info = dom.focus_selector(pg, a.selector, frame=getattr(a, "frame", None))
                 if not info.get("took"):
                     raise dom.DomError(
                         f"selector {a.selector!r} did not take the focus "
                         f"({info.get('active') or 'nothing'} has it)", "bad-args")
-            act = dom.active_info(pg)
+                fpg = info.get("_page") or pg
+            else:
+                fpg = dom.focused_page(pg)
+            act = dom.active_info(fpg)
         except dom.DomError as e:
             raise _dom_error(e) from None
         if not act.get("editable"):
@@ -2038,7 +2046,7 @@ def cmd_type(a):
         pg.c.call("Input.insertText", {"text": text})
         if a.enter:
             try:
-                dom.key(pg, "Enter")
+                dom.key(pg, "Enter", frame=dom.focused_page(pg) if not a.selector else fpg)
             except dom.DomError as e:
                 raise _dom_error(e) from None
         out = {"ok": True, "chars": len(text), "enter": bool(a.enter), "focused": act.get("desc")}
@@ -2061,17 +2069,21 @@ def cmd_upload(a):
         if not os.path.exists(f):
             raise UserError(f"no such file: {f}", "bad-args")
     c, t = connect(a.host, a.port, a.target)
+    pg = dom.Page(c)
     try:
-        c.call("DOM.enable")
-        r = c.call("Runtime.evaluate", {"expression": f"document.querySelector({json.dumps(a.selector)})"})
-        obj = r["result"].get("objectId")
-        if not obj:
+        pg.enable("DOM")
+        loc = dom.by_selector(pg, a.selector, frame=getattr(a, "frame", None))
+        bid = loc.find()
+        if bid is None:
             raise UserError(f"selector not found (or not an element): {a.selector}", "not-found")
-        c.call("DOM.setFileInputFiles", {"files": files, "objectId": obj})
+        fpg = loc.page or pg
+        fpg.enable("DOM")
+        fpg.c.call("DOM.setFileInputFiles", {"files": files, "backendNodeId": bid},
+                   session_id=fpg.session_id)
         return emit(a, {"ok": True, "files": files, "selector": a.selector},
                     lambda: console.print(f"[green]set[/green] {len(files)} file(s) on {esc(a.selector)}"))
     finally:
-        c.close()
+        _dom_close(pg)
 
 
 def cmd_dialog(a):
@@ -2150,7 +2162,7 @@ def cmd_heapsnapshot(a):
 def cmd_links(a):
     pg, t = _dom_page(a)
     try:
-        r = reading.links(pg)
+        r = reading.links(pg, getattr(a, "frame", None))
     finally:
         _dom_close(pg)
     host, links = r.get("host", ""), r.get("links", [])
@@ -2191,7 +2203,7 @@ def cmd_extract(a):
     pg, t = _dom_page(a)
     try:
         try:
-            r = reading.extract(pg, specs)
+            r = reading.extract(pg, specs, getattr(a, "frame", None))
         except dom.JSError as e:
             raise UserError(f"extract failed: {str(e).splitlines()[0]}", "bad-args")
     finally:
@@ -2218,42 +2230,93 @@ def cmd_read(a):
     def words(s):
         return Counter(re.findall(r"[^\W_]+", s.casefold()))
 
+    def article(part):
+        html = part.get("html") or ""
+        url = part.get("url") or ""
+        doc = Document(html)
+        title = doc.short_title()
+        summary = doc.summary(html_partial=True)
+        md = to_md(summary)
+        if part.get("hasMain"):
+            baseline = part.get("mainText") or ""
+            fallback_html = part.get("mainHtml") or ""
+            fallback_source = "main"
+        else:
+            baseline = part.get("cleanText") or ""
+            fallback_html = part.get("bodyHtml") or html
+            fallback_source = "page"
+        page_text = (part.get("pageText") or "").strip()
+        main_words = words(baseline)
+        result_text = plain(summary)
+        total = sum(main_words.values())
+        kept = sum((main_words & words(result_text)).values())
+        coverage = (kept / total) if total else (1.0 if result_text else 0.0)
+        source, hint = "article", None
+        if (total and coverage < 0.6) or (not md.strip() and page_text):
+            source = fallback_source
+            fallback_md = to_md(fallback_html)
+            md = fallback_md if fallback_md.strip() else (page_text or md)
+            if total and coverage < 0.6:
+                pct = int(coverage * 100)
+                hint = (f"readability kept only {pct}% of the main text; "
+                        f"showing the {source} content instead.")
+            else:
+                hint = f"readability found no article text; showing the {source} content instead."
+        return {"url": url, "title": title, "markdown": md, "source": source,
+                "hint": hint, "pageText": page_text}
+
+    def frame_size(frame):
+        try:
+            _, _, w, h = frame.content_rect_main()
+            return w, h
+        except Exception:
+            return 0, 0
+
     pg, t = _dom_page(a)
     try:
-        page = reading.read_page(pg)
+        parts = reading.read_parts(pg, getattr(a, "frame", None))
+        sized = [(f, p, *frame_size(f)) for f, p in parts]
     finally:
         _dom_close(pg)
-    html = page.get("html") or ""
-    url = page.get("url") or ""
-    doc = Document(html)
-    title = doc.short_title()
-    summary = doc.summary(html_partial=True)
-    md = to_md(summary)
-    if page.get("hasMain"):
-        baseline = page.get("mainText") or ""
-        fallback_html = page.get("mainHtml") or ""
-        fallback_source = "main"
+    main_frame, main_part, _, _ = sized[0]
+    extra = [(f, p, w, h) for f, p, w, h in sized[1:] if p]
+    main_text = (main_part.get("pageText") or "").strip()
+    chosen = None
+    if extra and len(main_text) < 120:
+        for f, p, w, h in extra:
+            ft = (p.get("pageText") or "").strip()
+            if len(ft) < 100 or len(ft) < len(main_text) * 2:
+                continue
+            if w < 300 or h < 200 or w * h < 100_000:
+                continue
+            if chosen is None or w * h > chosen[2]:
+                chosen = (f, p, w * h)
+    appended = []
+    if chosen is not None:
+        f, p, _ = chosen
+        res = article(p)
+        title = res["title"] or f.url()
+        url = res["url"] or f.url()
+        md = res["markdown"]
+        source = "frame"
+        hint = (f"the main page has little content of its own; "
+                f"showing the large frame {url} instead.")
+        if res["hint"]:
+            hint += " " + res["hint"][0].upper() + res["hint"][1:]
     else:
-        baseline = page.get("cleanText") or ""
-        fallback_html = page.get("bodyHtml") or html
-        fallback_source = "page"
-    page_text = (page.get("pageText") or "").strip()
-    main_words = words(baseline)
-    result_text = plain(summary)
-    total = sum(main_words.values())
-    kept = sum((main_words & words(result_text)).values())
-    coverage = (kept / total) if total else (1.0 if result_text else 0.0)
-    source, hint = "article", None
-    if (total and coverage < 0.6) or (not md.strip() and page_text):
-        source = fallback_source
-        fallback_md = to_md(fallback_html)
-        md = fallback_md if fallback_md.strip() else (page_text or md)
-        if total and coverage < 0.6:
-            pct = int(coverage * 100)
-            hint = (f"readability kept only {pct}% of the main text; "
-                    f"showing the {source} content instead.")
-        else:
-            hint = f"readability found no article text; showing the {source} content instead."
+        res = article(main_part)
+        title, url, md, source, hint = (res["title"], res["url"], res["markdown"],
+                                        res["source"], res["hint"])
+        for f, p, _w, _h in extra:
+            ft = (p.get("pageText") or "").strip()
+            if len(ft) < 80:
+                continue
+            r = article(p)
+            fmd = (r["markdown"] or "").strip() or ft
+            furl = r["url"] or f.url()
+            appended.append(f"## Frame: {furl}\n\n{fmd}")
+        if appended:
+            md = md.rstrip() + "\n\n" + "\n\n".join(appended)
     payload = {"url": url, "title": title, "markdown": md, "chars": len(md), "source": source}
     if hint:
         payload["hint"] = hint
@@ -2285,10 +2348,10 @@ def cmd_wait(a):
         try:
             if a.selector:
                 what = f"selector {a.selector!r}" + (" gone" if a.gone else "")
-                dom.wait_selector(pg, a.selector, a.gone, timeout_ms)
+                dom.wait_selector(pg, a.selector, a.gone, timeout_ms, frame=getattr(a, "frame", None))
             elif a.text:
                 what = f"text {a.text!r}" + (" gone" if a.gone else "")
-                dom.wait_text(pg, a.text, a.gone, timeout_ms)
+                dom.wait_text(pg, a.text, a.gone, timeout_ms, frame=getattr(a, "frame", None))
             elif a.url:
                 what = f"url ~ {a.url!r}"
                 dom.wait_url(pg, a.url, timeout_ms)
@@ -2372,15 +2435,16 @@ def cmd_fillform(a):
     _limit(c, a.timeout)
     timeout_ms = a.timeout * 1000
     report, obs = {}, {"dialogs": [], "opened": [], "navigated": False}
+    frame_sub = getattr(a, "frame", None)
     try:
         for sel, val in fields:
             results.append(attempt({"selector": sel},
-                                   lambda: dom.fill(pg, dom.by_selector(pg, sel), val,
+                                   lambda: dom.fill(pg, dom.by_selector(pg, sel, frame=frame_sub), val,
                                                     timeout_ms)))
         # never submit a form we could not fill: a half-filled one may well be accepted
         if not failure and (a.submit or a.enter):
             sel = a.submit or fields[-1][0]
-            loc = dom.by_selector(pg, sel)
+            loc = dom.by_selector(pg, sel, frame=frame_sub)
             act = dom.click if a.submit else dom.press_enter
             done = attempt({"submit": sel}, lambda: act(pg, loc, timeout_ms))
             submitted = done["ok"]
@@ -2983,16 +3047,33 @@ def _locate(pg, a, t):
         if data.get("url") and now and now != data["url"] and not getattr(a, "json", False):
             err.print(f"[yellow]warning:[/yellow] the page changed since the snapshot "
                       f"({esc(data['url'])} → {esc(now)})")
+        frame = pg
+        frame_url = e.get("frame") if isinstance(e.get("frame"), str) else None
+        if e.get("frameId") or frame_url:
+            frames = pg.frames(refresh=True)
+            match = None
+            if e.get("frameId"):
+                match = next((f for f in frames if f.frame_id == e["frameId"]), None)
+            if match is None and frame_url:
+                match = next((f for f in frames if f.url() == frame_url), None)
+            if match is None and frame_url:
+                raise UserError(f"ref {a.ref} is in frame {frame_url}, which is gone — "
+                                f"run `snapshot` again", "not-found")
+            if match is not None:
+                frame = match
         try:
-            return dom.ref_locator(pg, e, f"ref {a.ref} ({e['role']} {e['name']!r})")
+            return dom.ref_locator(frame, e, f"ref {a.ref} ({e['role']} {e['name']!r})")
         except dom.DomError as ex:
             raise UserError(str(ex), ex.kind)
+    frame_sub = getattr(a, "frame", None)
     if getattr(a, "selector", None):
-        return dom.by_selector(pg, a.selector), False
+        return dom.by_selector(pg, a.selector, frame=frame_sub), False
     if getattr(a, "role", None):
-        return dom.by_role(pg, a.role, getattr(a, "name", None), exact=getattr(a, "exact", False)), False
+        return dom.by_role(pg, a.role, getattr(a, "name", None),
+                           exact=getattr(a, "exact", False), frame=frame_sub), False
     if getattr(a, "text", None):
-        return dom.by_text(pg, a.text, exact=getattr(a, "exact", False)), False
+        return dom.by_text(pg, a.text, exact=getattr(a, "exact", False),
+                           frame=frame_sub), False
     raise UserError("specify a target element: --ref N | --selector CSS | --text STR | "
                     "--role ROLE [--name STR]", "bad-args")
 
@@ -3029,6 +3110,7 @@ def _locate_opts(pg, t, a, *, ref=None, selector=None, text=None, role=None, nam
                  exact=False):
     ns = argparse.Namespace(
         ref=ref, selector=selector, text=text, role=role, name=name, exact=exact,
+        frame=getattr(a, "frame", None),
         json=getattr(a, "json", False), instance=getattr(a, "instance", None),
         host=getattr(a, "host", None), port=getattr(a, "port", None))
     return _locate(pg, ns, t)
@@ -3106,7 +3188,16 @@ def _snapshot_warnings(a, unreadable):
             out.append({"kind": "canvas", "message": f"canvas {size} not readable, use `screenshot`"})
             continue
         target = frames.get(u["frameId"])
-        w = {"kind": "frame", "url": target["url"] if target else u["url"]}
+        w = {"kind": "frame", "url": target["url"] if target else u.get("url", "")}
+        if u.get("included"):
+            w["included"] = True
+            w["message"] = (f"iframe {size} included from its own session "
+                            f"({w['url'][:80] or 'no url'})")
+            if target:
+                w["target"] = target["id"]
+                w["message"] += f"; also drivable as `snapshot {target['id']}`"
+            out.append(w)
+            continue
         w["message"] = f"iframe {size} not included ({w['url'][:80] or 'no url'})"
         if target:
             w["target"] = target["id"]
@@ -3119,7 +3210,7 @@ def cmd_snapshot(a):
     pg, t = _dom_page(a)
     try:
         try:
-            els, total, unreadable = dom.snapshot(pg, a.max)
+            els, total, unreadable = dom.snapshot(pg, a.max, frame_sub=getattr(a, "frame", None))
         except dom.DomError as e:
             raise UserError(str(e), e.kind)
         url = pg.url() or t.get("url", "")
@@ -3281,7 +3372,7 @@ def cmd_expand(a):
     _limit(c, a.timeout * len(segments))       # --timeout is per level
     try:
         try:
-            steps = dom.expand_path(pg, segments, a.timeout * 1000)
+            steps = dom.expand_path(pg, segments, a.timeout * 1000, frame=getattr(a, "frame", None))
         except dom.DomError as e:
             raise UserError(str(e), e.kind)
         time.sleep(0.15)
@@ -5970,7 +6061,9 @@ def build_parser():
     sp.set_defaults(fn=cmd_html)
 
     sp = sub.add_parser("text", parents=[jsonopt], help="dump a tab's visible text")
-    target_arg(sp); sp.set_defaults(fn=cmd_text)
+    target_arg(sp)
+    sp.add_argument("--frame", metavar="SUBSTRING", help="only this frame (URL, name or id)")
+    sp.set_defaults(fn=cmd_text)
 
     sp = sub.add_parser("cookies", parents=[jsonopt], help="list, set, delete or clear cookies")
     sp.add_argument("--set", action="append", default=[], metavar="NAME=VALUE",
@@ -5997,6 +6090,8 @@ def build_parser():
         sp.add_argument("--role", help="ARIA role (with optional --name)")
         sp.add_argument("--name", help="accessible name (with --role; case-insensitive substring)")
         sp.add_argument("--exact", action="store_true", help="--name/--text must match exactly")
+        sp.add_argument("--frame", metavar="SUBSTRING",
+                        help="restrict the search to frames whose URL, name or id matches")
         if at:
             sp.add_argument("--at", metavar="X,Y",
                             help="viewport CSS px point to click/hover instead of a locator")
@@ -6006,16 +6101,19 @@ def build_parser():
     sp = sub.add_parser("read", parents=[jsonopt], help="extract main content as clean Markdown")
     target_arg(sp); sp.add_argument("--out", help="save Markdown to file")
     sp.add_argument("--max", type=int, default=6000, help="max chars to print (default 6000)")
+    sp.add_argument("--frame", metavar="SUBSTRING", help="only this frame (URL, name or id)")
     sp.set_defaults(fn=cmd_read)
 
     sp = sub.add_parser("extract", parents=[jsonopt], help="scrape fields to JSON: --field name=selector[@attr][]")
     target_arg(sp)
     sp.add_argument("--field", action="append", required=True, metavar="name=sel",
                     help="repeatable; @attr for an attribute, [] suffix for all matches")
+    sp.add_argument("--frame", metavar="SUBSTRING", help="only this frame (URL, name or id)")
     sp.set_defaults(fn=cmd_extract)
 
     sp = sub.add_parser("links", parents=[jsonopt], help="list page links (text + href)")
     target_arg(sp)
+    sp.add_argument("--frame", metavar="SUBSTRING", help="only this frame (URL, name or id)")
     g = sp.add_mutually_exclusive_group()
     g.add_argument("--internal", action="store_true", help="only same-host links")
     g.add_argument("--external", action="store_true", help="only off-host links")
@@ -6026,6 +6124,7 @@ def build_parser():
     sp.add_argument("--selector"); sp.add_argument("--text"); sp.add_argument("--url")
     sp.add_argument("--network-idle", dest="network_idle", action="store_true")
     sp.add_argument("--gone", action="store_true", help="wait for it to DISAPPEAR (selector/text)")
+    sp.add_argument("--frame", metavar="SUBSTRING", help="only this frame (URL, name or id)")
     sp.add_argument("--timeout", type=_timeout_arg("ms"), default=10.0,
                     help="ms (default 10000); 5s / 800ms also work")
     dialog_args(sp)
@@ -6033,6 +6132,7 @@ def build_parser():
 
     sp = sub.add_parser("fill-form", parents=[jsonopt], help="fill multiple fields, optionally submit")
     target_arg(sp, required=True)
+    sp.add_argument("--frame", metavar="SUBSTRING", help="only this frame (URL, name or id)")
     sp.add_argument("--set", action="append", required=True, metavar="sel=value",
                     help="repeatable: CSS selector = value")
     sp.add_argument("--submit", metavar="SELECTOR", help="click this selector after filling")
@@ -6063,12 +6163,14 @@ def build_parser():
                     help="list only; leave the saved refs alone (for monitors and loggers)")
     sp.add_argument("--max", type=int, default=200,
                     help="cap the list (default 200); viewport and <main> elements are kept first")
+    sp.add_argument("--frame", metavar="SUBSTRING", help="only this frame (URL, name or id)")
     sp.set_defaults(fn=cmd_snapshot)
 
     sp = sub.add_parser("expand", parents=[jsonopt],
                         help='open a tree/menu by names, level by level: --path "A > B > C"')
     target_arg(sp)
     sp.add_argument("--path", required=True, metavar='"A > B > C"', help="item names separated by >")
+    sp.add_argument("--frame", metavar="SUBSTRING", help="only this frame (URL, name or id)")
     sp.add_argument("--timeout", type=_timeout_arg("ms"), default=10.0,
                     help="ms per level (default 10000); 5s / 800ms also work")
     dialog_args(sp)
@@ -6158,18 +6260,21 @@ def build_parser():
     sp = sub.add_parser("press", parents=[jsonopt], help="press key(s): Enter, Tab, ArrowDown, a, …")
     target_arg(sp, required=True); sp.add_argument("keys", nargs="+")
     sp.add_argument("--selector", help="focus this CSS selector first")
+    sp.add_argument("--frame", metavar="SUBSTRING", help="with --selector: only this frame")
     dialog_args(sp)
     sp.set_defaults(fn=cmd_press)
 
     sp = sub.add_parser("type", parents=[jsonopt], help="type text into the focused (or --selector) element")
     target_arg(sp, required=True); sp.add_argument("text", nargs="+")
     sp.add_argument("--selector", help="focus this CSS selector first")
+    sp.add_argument("--frame", metavar="SUBSTRING", help="with --selector: only this frame")
     sp.add_argument("--enter", action="store_true", help="press Enter after")
     dialog_args(sp)
     sp.set_defaults(fn=cmd_type)
 
     sp = sub.add_parser("upload", parents=[jsonopt], help="set files on a file <input>")
     target_arg(sp, required=True); sp.add_argument("--selector", required=True, help="CSS selector of the file input")
+    sp.add_argument("--frame", metavar="SUBSTRING", help="only this frame (URL, name or id)")
     sp.add_argument("files", nargs="+", help="local file path(s)")
     sp.set_defaults(fn=cmd_upload)
 

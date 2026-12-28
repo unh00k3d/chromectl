@@ -1,0 +1,16 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>rank cross host</title></head>
+<body>
+  <h1>Rank Cross Host</h1>
+  <button id="sub" type="button" onclick="document.getElementById('rres').textContent = 'main-sub'">Save changes</button>
+  <button id="hid" type="button" style="display:none" onclick="document.getElementById('rres').textContent = 'main-hidden'">Same</button>
+  <div id="rres">idle</div>
+  <iframe id="rf" width="420" height="260"></iframe>
+  <script>
+    document.getElementById('rf').src = location.href
+      .replace('127.0.0.1', 'localhost')
+      .replace('frame_rank_cross.html', 'frame_inner.html');
+  </script>
+</body>
+</html>
