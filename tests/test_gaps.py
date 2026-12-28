@@ -1,9 +1,10 @@
-"""One test per verified finding of the 2026-12-27 gap analysis.
+"""Every verified finding of the 2026-12-27 gap analysis, as at least one test.
 
 IDs (A1, B1, …) are those of docs/superpowers/specs/2026-12-27-cross-stack-gap-analysis.md;
 pages live in 2026-12-27-gap-repros/ next to it. A finding whose phase has not landed
 yet is marked with `gap(ID, phase)`: a strict xfail, so the marker has to go the moment
-the finding is fixed. `pytest --runxfail tests/test_gaps.py` shows how each one fails.
+the finding is fixed. A9 (Monaco 0.52) and D5 (`capture` misses WebSocket, SSE, worker
+and frame traffic) were seen on live sites only and have no test yet. `pytest --runxfail tests/test_gaps.py` shows how each one fails.
 """
 import contextlib
 import json
@@ -141,6 +142,34 @@ def test_a8_press_space_toggles_a_checkbox(jcli, tab, repros):
     assert 'keydown " " Space 32' in value(jcli, tid, "document.getElementById('log').textContent")
 
 
+@pytest.mark.parametrize("command", ["open", "goto"])
+def test_a7_an_http_error_without_a_body_still_has_its_status(jcli, tab, repros, tmp_path, command):
+    """Chrome shows its own error page for these, as it does when the network failed."""
+    from .conftest import ReproHandler, serving
+
+    class Empty(ReproHandler):
+        def do_GET(self):
+            self.send_response(503)
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+    tid = tab(f"{repros}/press-keys.html")
+    with serving(tmp_path, Empty) as base:
+        got, rc = jcli(command, *([tid] if command == "goto" else []), f"{base}/x")
+    if command == "open" and rc == 0:
+        jcli("close", got["id"])
+    assert rc == 0 and got["ok"] is True and got["status"] == 503 and got["loaded"] is True, got
+
+
+@pytest.mark.parametrize("command", ["open", "goto"])
+@pytest.mark.parametrize("url,hint", [("localhost:3000/a", "http://localhost:3000/a"),
+                                      ("example.com:8443", "https://example.com:8443")])
+def test_a7_a_host_and_port_is_not_a_scheme(jcli, tab, repros, command, url, hint):
+    tid = tab(f"{repros}/press-keys.html")
+    got, rc = jcli(command, *([tid] if command == "goto" else []), url)
+    assert rc == 1 and got["error"]["kind"] == "bad-args" and hint in got["error"]["message"], got
+
+
 def test_a7_open_rejects_something_that_is_not_a_url(jcli):
     """Chrome opens a blank tab for `example.com`; that used to be ok:true after 10 s."""
     before = _pages(jcli)
@@ -220,6 +249,19 @@ def test_b5_a_tree_click_hits_the_items_own_row(jcli, tab, repros):
     assert value(jcli, tid, "LOG") == ["p"]
 
 
+@gap("B6", 2)
+def test_b6_a_snapshot_selector_finds_its_own_element(jcli, page):
+    with page("/selectors.html") as tid:
+        snap, _ = jcli("snapshot", tid)
+        assert len(snap["elements"]) == 5, snap
+        for n, e in enumerate(snap["elements"]):
+            jcli("eval", tid, "window.HIT = ''; addEventListener('mousedown', "
+                              "e => { const t = e.composedPath()[0]; "
+                              "HIT = t.ariaLabel || t.textContent }, true)")
+            got, rc = jcli("click", tid, "--selector", e["selector"], "--timeout", "1500")
+            assert rc == 0 and value(jcli, tid, "HIT") == e["name"], (e, got)
+
+
 # --- C. only one visible tab and one frame are modelled -----------------------------
 @pytest.mark.parametrize("how", [["--role", "button", "--name", "Same"], ["--selector", "button:nth-of-type(3)"]],
                          ids=["role", "selector"])
@@ -231,6 +273,22 @@ def test_c1_a_background_tab_can_be_driven(jcli, tab, repros, how):
     assert rc == 0, got
     assert time.time() - started < 4, "a background tab must not be slower"
     assert value(jcli, tid, "document.title") == "first"
+
+
+def test_c1_a_background_tab_can_be_driven_through_the_daemon(chrome, state_env, tab, repros, short_tmp):
+    tid = tab(f"{repros}/form-fields-alert-popup.html")
+    tab(f"{repros}/press-keys.html")
+    env = dict(state_env, HOME=str(short_tmp))
+    cx = lambda *a: subprocess.run([sys.executable, "-m", "chromectl", "--port", str(chrome), *a],
+                                   capture_output=True, text=True, timeout=60, env=env)
+    assert cx("daemon", "start").returncode == 0
+    try:
+        started = time.time()
+        p = cx("--daemon", "click", tid, "--role", "button", "--name", "Same", "--timeout", "5000", "--json")
+        assert p.returncode == 0 and time.time() - started < 4, p.stdout + p.stderr
+        assert cx("--daemon", "eval", tid, "document.title", "--json").stdout.strip() == '"first"'
+    finally:
+        cx("daemon", "stop")
 
 
 @gap("C2", 3)
@@ -396,17 +454,17 @@ def test_e3_no_command_reads_page_data_as_markup(cli, tab, repros, command, expe
     "hover {t} --text 'use [/b]'", "fill {t} [/b] --selector input", "type {t} [/b] --selector input",
     "emulate {t} --ua [/b]", "watch {t} --max 0.5", "console {t} --max 0.5", "intercept {t} --block '*[/b]*' --max 0.5",
     "capture --attach {t} --reload --max 2 --quiet 0.3", "perf --attach {t} --wait 0.5",
-    "download {t} --wait 0.3", "storage {t}", "cookies {t}", "raw {t} Page.getFrameTree",
+    "download {t} --wait 0.3 --dir {tmp}", "storage {t}", "cookies {t}", "raw {t} Page.getFrameTree",
     "run --target {t} --step 'eval document.title'",
 ])
-def test_e3_a_url_and_title_with_brackets_break_no_command(cli, tab, repros, command):
+def test_e3_a_url_and_title_with_brackets_break_no_command(cli, tab, repros, tmp_path, command):
     """Every one of these prints the tab's URL, its title, or a word of the user's."""
     import shlex
     url = f"{repros}/markup-crash.html?q=[/b]"
     tid = tab(url)
     cli("eval", tid, "document.title = 'title [/b]'; history.pushState(1, '', '#a'); "
                      "document.body.append(document.createElement('input'))", "--json")
-    p = cli(*[w.format(t=tid, u=url) if "{" in w else w for w in shlex.split(command)])
+    p = cli(*[w.format(t=tid, u=url, tmp=tmp_path) if "{" in w else w for w in shlex.split(command)])
     assert "Traceback" not in p.stderr and "MarkupError" not in p.stderr, p.stderr[-500:]
     assert p.returncode == 0 or command.startswith("download"), p.stdout + p.stderr
 
@@ -645,6 +703,26 @@ def test_a4_a_profile_chromectl_creates_has_no_leak_dialog(manage, tmp_path):
     manage("stop", name)
     assert p.returncode == 0, p.stderr
     assert _leak_pref(prof) is False
+
+
+def test_a4_restarting_by_name_does_not_change_the_users_profile_either(manage, tmp_path):
+    """`start --name X` takes the directory from the registry when the last run was not stopped."""
+    name, prof = "leak-again", tmp_path / "prof"
+    prof.mkdir()
+    try:
+        for extra in (["--profile", prof], []):
+            port = free_port()
+            p = manage("start", "--name", name, "--port", port, *extra,
+                       f"--chrome-arg={MOCK_KEYCHAIN}", "--json")
+            assert p.returncode == 0, p.stderr
+            inst = next(i for i in json.loads(manage("instances", "--json").stdout) if i["name"] == name)
+            assert inst["profile"] == str(prof), "the premise: the second start reuses it"
+            if extra:
+                os.kill(inst["pid"], 9)                  # it died; nobody ran `stop`
+                time.sleep(1)
+    finally:
+        manage("stop", name)
+    assert _leak_pref(prof) is None
 
 
 def test_a4_a_profile_the_user_already_had_is_not_changed(manage, tmp_path):

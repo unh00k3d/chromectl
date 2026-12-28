@@ -1,0 +1,15 @@
+<!doctype html>
+<!-- Controls whose ids make a naive selector invalid (JSF), ambiguous, or blind to a shadow root. -->
+<title>selectors</title>
+<button id="form:save.1">Jsf</button>
+<div><a href="#1" id="title">First</a></div>
+<div><a href="#2" id="title">Second</a></div>
+<x-field></x-field><x-field></x-field>
+<script>
+customElements.define('x-field', class extends HTMLElement {
+  connectedCallback() {
+    this.attachShadow({mode: 'open'}).innerHTML =
+      `<input id="input" aria-label="Field ${[...document.querySelectorAll('x-field')].indexOf(this) + 1}">`;
+  }
+});
+</script>

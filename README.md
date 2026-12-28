@@ -441,7 +441,7 @@ The integration tests start and stop their own headless Chrome on a free port wi
 throwaway profile, and serve fixtures from `tests/fixtures` over a local HTTP server —
 they never touch your own instances. They look for Chrome on PATH and in the usual
 macOS and Windows locations, and **fail** when there is none; set `CHROMECTL_SKIP_BROWSER=1`
-to skip them on purpose. `tests/test_gaps.py` holds one test per finding of
+to skip them on purpose. `tests/test_gaps.py` holds the findings of
 `docs/superpowers/specs/2026-12-27-cross-stack-gap-analysis.md`; the open ones are strict
 `xfail`s, so remove the `@gap` marker when you fix one.
 

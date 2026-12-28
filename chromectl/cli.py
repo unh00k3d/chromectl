@@ -254,7 +254,9 @@ def _target_ws(t):
     return ws
 
 
-NAV_STATE_JS = """[location.href, document.readyState, location.protocol.startsWith('http') &&
+# Chrome's own error page has a status too when the server answered, with a 404 and an empty
+# body for one. It is 0 when no answer came.
+NAV_STATE_JS = """[location.href, document.readyState, /^(http|chrome-error)/.test(location.protocol) &&
   (performance.getEntriesByType('navigation')[0] || {}).responseStatus || null]"""
 
 
@@ -284,7 +286,7 @@ def _await_load(host, port, t, want, timeout=10):
                 r = c.call("Runtime.evaluate", {"expression": NAV_STATE_JS, "returnByValue": True})
                 href, ready, status = r["result"]["value"]
                 if ready == "complete" and (blank or not href.startswith("about:")):
-                    failed = href.startswith("chrome-error:")
+                    failed = href.startswith("chrome-error:") and not status
                     state = {"loaded": not failed, "status": status, "failed": failed}
                     break
             except (CDPError, KeyError, TypeError, ValueError):
@@ -298,14 +300,24 @@ def _await_load(host, port, t, want, timeout=10):
     return t, state
 
 
+def _require_url(url):
+    """Chrome takes `example.com` for no URL at all, and `localhost:3000` for one with the
+    scheme `localhost`. Both end in a blank tab, so refuse them and name the likely URL."""
+    import re
+    host_port = re.match(r"([^/?#:]+):\d+([/?#]|$)", url)
+    if re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", url) and not host_port:
+        return
+    host = host_port[1] if host_port else re.split(r"[/?#]", url)[0]
+    scheme = "http" if host == "localhost" or re.fullmatch(r"[\d.]+", host) else "https"
+    raise UserError(f"{url!r} is not a URL — did you mean {scheme}://{url} ?", "bad-args")
+
+
 def open_tab(host, port, url):
     """Open a tab and wait for its page. Returns (target, state) as _await_load does.
 
     Raises `navigation-failed` when the browser could not reach the site, and then
     leaves no tab behind."""
-    import re
-    if not re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", url):
-        raise UserError(f"{url!r} is not a URL — did you mean https://{url} ?", "bad-args")
+    _require_url(url)
     t = new_target(host, port, url)
     done = False
     try:
@@ -903,6 +915,17 @@ def _launch_flags(a, port, profile):
     return _merge_chrome_flags(flags, _extra_chrome_args(a))
 
 
+def _is_our_profile(path):
+    """Is this a profile directory chromectl makes (or is about to), not one of the user's?
+
+    Asked about the path alone: `start --name X` can take a directory of the user's from
+    the registry, where nothing says whose it was."""
+    path = os.path.abspath(path)
+    ours = os.path.abspath(os.path.expanduser(os.path.join("~", ".chromectl", "profiles")))
+    return (path.startswith(ours + os.sep) or path.startswith("/tmp/chromectl-profile-")
+            or not os.path.isdir(path))
+
+
 def _disable_leak_detection(user_data_dir, profile_dir="Default"):
     """Turn off the "change your password" dialog in a Chrome profile.
 
@@ -986,8 +1009,6 @@ def cmd_start(a):
         profile = existing["profile"]
     else:                                          # stable, persistent per name (logins survive restarts)
         profile = os.path.expanduser(os.path.join("~", ".chromectl", "profiles", label))
-    # An existing directory the user named is theirs; everything else is ours to set up.
-    theirs = a.profile and os.path.isdir(profile) and not (a.copy_profile or a.from_profile)
 
     if a.copy_profile or a.from_profile:
         src = a.from_profile or _default_profile_dir()
@@ -1017,13 +1038,12 @@ def cmd_start(a):
                         "bad-args")
     flags = _launch_flags(a, port, profile)            # user flags override ours
     port = int(_switch_value(flags, "--remote-debugging-port") or port)
-    named = _switch_value(flags, "--user-data-dir")
-    if named and named != profile:                      # passed by hand, after `--`
-        profile, theirs = named, os.path.isdir(named)
+    copied_to = profile if a.copy_profile or a.from_profile else None
+    profile = _switch_value(flags, "--user-data-dir") or profile
     if _port_alive(a.host, port):
         raise UserError(f"port {port} already has a live browser — drive it with "
                         f"`chromectl adopt {port}`, or pick another --port / --auto-port", "exists")
-    if profile and not a.app and not theirs:
+    if profile and not a.app and (profile == copied_to or _is_our_profile(profile)):
         _disable_leak_detection(profile, _switch_value(flags, "--profile-directory") or "Default")
     if needs_auth:
         proxy_flags.append(_start_relay(needs_auth, proxy_info, port, quiet=a.json))
@@ -1370,6 +1390,7 @@ GOTO_EVENTS = {"load": "Page.loadEventFired", "networkidle": "Page.loadEventFire
 
 
 def cmd_goto(a):
+    _require_url(a.url)
     c, t = connect(a.host, a.port, a.target)
     pg = dom.Page(c)
     try:
@@ -1378,8 +1399,10 @@ def cmd_goto(a):
         remaining_ms = lambda: max(0.0, (deadline - time.time()) * 1000)
         tracker = dom.NetworkTracker(pg) if a.wait == "networkidle" else None   # before navigating
         nav = c.call("Page.navigate", {"url": a.url})
-        # ERR_ABORTED is not a broken site: the response was a download, or a 204.
         why = nav.get("errorText")
+        if why == "net::ERR_HTTP_RESPONSE_CODE_FAILURE":
+            why = None                     # the server answered: an error status, no body
+        # ERR_ABORTED is not a broken site: the response was a download, or a 204.
         if why and why != "net::ERR_ABORTED":
             raise UserError(f"{a.url} did not load: {why}", "navigation-failed",
                             url=a.url, **{"from": t.get("url", "")})

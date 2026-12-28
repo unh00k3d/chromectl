@@ -37,7 +37,7 @@ chromectl -i work open https://site && chromectl -i work read --json
 ```
 
 A headless window is 1440x900 unless you pass `-- --window-size=W,H` (or `--stealth`, 1920x1080).
-In profiles it creates, chromectl turns off Chrome's "this password was in a breach" dialog,
+In profiles it creates or copies, chromectl turns off Chrome's "this password was in a breach" dialog,
 which would block all input to the tab. A directory of your own passed as `--profile` is left
 as it is.
 

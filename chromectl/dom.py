@@ -687,7 +687,7 @@ def _ax_nodes(pg, must=(), settle_s=3.0):
 
     The first Accessibility.enable on a renderer serves a stale tree for up to ~1s while
     Chrome builds its AX cache, so poll until every id in `must` is present — or Chrome
-    says it never will be (see _never_in_tree)."""
+    says it is ignored (see _is_ignored)."""
     deadline = time.time() + settle_s
     waiting = set(must)
     while True:
@@ -695,7 +695,7 @@ def _ax_nodes(pg, must=(), settle_s=3.0):
         waiting -= {n.get("backendDOMNodeId") for n in nodes}
         while waiting and time.time() < deadline:
             bid = next(iter(waiting))
-            if not _never_in_tree(pg, bid):
+            if not _is_ignored(pg, bid):
                 break
             waiting.discard(bid)
         if not waiting or time.time() >= deadline:
@@ -703,12 +703,13 @@ def _ax_nodes(pg, must=(), settle_s=3.0):
         time.sleep(0.1)
 
 
-def _never_in_tree(pg, backend_id):
-    """Does Chrome keep this element out of the accessibility tree on purpose?
+def _is_ignored(pg, backend_id):
+    """Is this element out of the accessibility tree as the page stands now?
 
     The full tree leaves these out without a word: inert, aria-hidden, a presentational
     role, content-visibility, an <a> without href. Asked about the one node, Chrome
-    answers `ignored`. Waiting for them made every snapshot of such a page 3 s slower."""
+    answers `ignored`. The page may change that later, as it may change anything; waiting
+    for it made every snapshot of such a page 3 s slower."""
     try:
         nodes = pg.c.call("Accessibility.getPartialAXTree",
                           {"backendNodeId": backend_id, "fetchRelatives": False}).get("nodes", [])

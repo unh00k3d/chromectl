@@ -199,12 +199,13 @@ them. `expand` also fails on items below the fold (V), flat `aria-level` trees, 
 Size: S = a few lines, M = one focused change, L = a design change. Items with a page in `2026-12-27-gap-repros/` are done
 when that repro passes as a test. A4, A9, B6 and E7 have no local page yet and need one, or a check on the live site.
 
-**Status, 2026-12-28:** Phases 0 and 1 are done. Every finding has a test in `tests/test_gaps.py`; the ones still open
-are strict `xfail`s. Checked on live sites instead of a local page: A4 (saucedemo.com, 6 of 6 clicks arrive with the
-fix, 0 of 6 without, twice each). E6, remaining triggers: `inert`, focusable `aria-hidden`, presentational roles,
-`content-visibility` and `<a>` without `href`. Chrome reports each as `ignored`, so `snapshot` asks instead of waiting
-(GitHub 3.7 s to 0.7 s, MUI 3.7 s to 0.8 s, BBC 3.5 s to 0.8 s). Ant Design stays at 4 to 7 s because the page itself
-is busy.
+**Status, 2026-12-28:** Phases 0 and 1 are done. Every finding marked V has a test in `tests/test_gaps.py`, and so do
+B6 and E7; the ones still open are strict `xfail`s. A9 and D5 (both L) have no test yet; they need one before their
+fix. Checked on live sites instead of a local page: A4 (saucedemo.com, 6 of 6 clicks arrive with the fix, 0 of 6
+without, twice each). E6, remaining triggers: `inert`, focusable `aria-hidden`, presentational roles,
+`content-visibility` and `<a>` without `href`. Chrome reports each as `ignored`, so `snapshot` asks about the missing
+ones instead of waiting (GitHub 3.7 s to 0.7 s, MUI 3.7 s to 0.8 s, BBC 3.5 s to 0.8 s). Ant Design stays at 4 to 7 s
+because the page itself is busy.
 
 ### Phase 0: make the tests honest (do first)
 
