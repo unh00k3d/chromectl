@@ -617,7 +617,7 @@ def _run_command(cli, argv):
     code = 0
     with contextlib.redirect_stdout(out), contextlib.redirect_stderr(errbuf):
         try:
-            args = _parser(cli).parse_args(argv)
+            args = cli.parse_argv(argv, _parser(cli))
         except SystemExit as e:             # argparse rejected the args
             code = e.code if isinstance(e.code, int) else (0 if e.code is None else 2)
             return {"ok": code == 0, "code": code,

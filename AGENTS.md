@@ -365,8 +365,8 @@ Release downloads are verified against the SHA256SUMS.
 | `links` | `[target] --json --internal --external` | list page links (text + href) |
 | `wait` | `[target] --json --selector SELECTOR --text TEXT --url URL --network-idle --gone --timeout TIMEOUT` | wait for a selector/text/url/network-idle |
 | `fill-form` | `<target> --json --set sel=value --submit SELECTOR --enter --timeout TIMEOUT` | fill multiple fields, optionally submit |
-| `perf` | `[url] --attach TARGET --reload --wait WAIT --out OUT` | measure Core Web Vitals (+ optional trace) |
-| `lighthouse (lh)` | `<url> --categories CATEGORIES --preset {desktop,mobile} --out OUT` | run a Lighthouse audit (needs `npm i -g lighthouse`) |
+| `perf` | `[url] --json --attach TARGET --reload --wait WAIT --out OUT` | measure Core Web Vitals (+ optional trace) |
+| `lighthouse (lh)` | `<url> --json --categories CATEGORIES --preset {desktop,mobile} --out OUT` | run a Lighthouse audit (needs `npm i -g lighthouse`) |
 | `snapshot (snap)` | `[target] --json --out OUT --no-save --max MAX` | list interactive elements; saves refs |
 | `expand` | `[target] --json --path "A > B > C" --timeout TIMEOUT` | open a tree/menu by names, level by level: --path "A > B > C" |
 | `click` | `[target] --json --ref REF --selector SELECTOR --text TEXT --role ROLE --name NAME --exact --timeout TIMEOUT` | click an element (auto-waits until actionable) |
@@ -377,7 +377,7 @@ Release downloads are verified against the SHA256SUMS.
 | `press` | `<target> keys... --json --selector SELECTOR` | press key(s): Enter, Tab, ArrowDown, a, … |
 | `type` | `<target> text... --json --selector SELECTOR --enter` | type text into the focused (or --selector) element |
 | `upload` | `<target> files... --json --selector SELECTOR` | set files on a file <input> |
-| `dialog` | `[target] --accept --dismiss --text TEXT --max MAX` | auto-accept/dismiss JS dialogs (holds session) |
+| `dialog` | `[target] --json --accept --dismiss --text TEXT --max MAX` | auto-accept/dismiss JS dialogs (holds session) |
 | `heapsnapshot (heap)` | `[target] --json --out OUT` | capture a V8 heap snapshot |
 | `run` | `[file] --json --step CMD --target TARGET --keep-going` | run a sequence of steps in one process (script/batch) |
 | `back` | `[target] --json` | go back in history |
@@ -389,9 +389,9 @@ Release downloads are verified against the SHA256SUMS.
 | `intercept` | `[target] --json --block PATTERN --stub PATTERN=FILE --header 'Name: value' --status STATUS --content-type CONTENT_TYPE --max MAX` | block, stub or rewrite requests (holds session) |
 | `download` | `[target] --json --dir DIR --url URL --wait WAIT --all` | arm downloads to a directory and wait |
 | `skill` | `[{print,install}] --json --dir DIR --force` | print or install the agent skill for this CLI |
-| `raw (cmd)` | `[target] <method> [params]` | send a raw CDP command |
+| `raw (cmd)` | `[target] <method> [params] --json` | send a raw CDP command |
 | `repl` | `[target]` | interactive CDP prompt for a target |
-| `proto` | `[query]` | look up protocol domains/commands/events |
+| `proto` | `[query] --json` | look up protocol domains/commands/events |
 | `watch` | `[target] --json --max MAX` | live-tail network requests of a tab |
 | `console (logs)` | `[target] --json --max MAX` | tail console messages + JS errors |
 | `seo` | `[target] --json` | on-page SEO audit of a tab or URL |

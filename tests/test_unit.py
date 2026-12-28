@@ -39,6 +39,11 @@ def test_read_and_action_commands_accept_json(command):
     assert "--json" in row["options"], f"{command} is missing --json"
 
 
+def test_every_command_but_the_interactive_one_accepts_json():
+    without = {r["command"] for r in cli._surface() if "--json" not in r["options"]}
+    assert without == {"repl"}
+
+
 def test_watch_is_bounded():
     """An unbounded tail hangs an agent; --max is what makes it callable."""
     row = next(r for r in cli._surface() if r["command"] == "watch")
@@ -87,6 +92,26 @@ def test_parse_field(spec, expected):
 def test_parse_field_rejects_a_missing_equals():
     with pytest.raises(cli.CDPError):
         cli._parse_field("justaselector")
+
+
+@pytest.mark.parametrize("spec,expected", [
+    ("#user=ada", ("#user", "ada")),
+    ("input[name=pass]=s3cret", ("input[name=pass]", "s3cret")),
+    ("input[name=q]=a=b", ("input[name=q]", "a=b")),
+    ("""input[data-k="]="]=v""", ("""input[data-k="]="]""", "v")),
+    ("input[data-k='a\\'=b']=v", ("input[data-k='a\\'=b']", "v")),
+    ("form:has([type=file]) input=v", ("form:has([type=file]) input", "v")),
+    ("#empty=", ("#empty", "")),
+])
+def test_split_set(spec, expected):
+    assert cli._split_set(spec) == expected
+
+
+@pytest.mark.parametrize("spec", ["#user", "input[name=user]", "=value"])
+def test_split_set_rejects_a_spec_without_a_value(spec):
+    with pytest.raises(cli.UserError) as e:
+        cli._split_set(spec)
+    assert e.value.kind == "bad-args"
 
 
 # --- chrome flag merging --------------------------------------------------
@@ -617,3 +642,17 @@ def test_client_install_from_dir_finds_the_platform_asset(tmp_path, monkeypatch)
     result = cli.cmd_client(parser.parse_args(
         ["client", "install", "--from", str(dist), "--json"]))
     assert result["ok"] and (tmp_path / "bin" / "chromectl").exists()
+
+
+def test_relay_port_stays_in_range_for_a_high_debug_port(monkeypatch):
+    # port + 1000 used to overflow bind() for a debug port above 64535.
+    seen = {}
+
+    def stop(host, start=9222, span=200):
+        seen["last"] = start + span
+        raise cli.CDPError("enough")
+
+    monkeypatch.setattr(cli, "_free_port", stop)
+    with pytest.raises(cli.CDPError, match="enough"):
+        cli._start_relay({}, None, 65400)
+    assert seen["last"] <= 65535

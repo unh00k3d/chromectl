@@ -10,7 +10,9 @@ import json
 import os
 import subprocess
 import sys
+import threading
 import time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
 
@@ -71,7 +73,6 @@ def test_a3_type_fails_when_the_selector_cannot_take_focus(jcli, tab, repros):
     assert value(jcli, tid, "document.getElementById('card').value") == "4111"
 
 
-@gap("A5", 1)
 def test_a5_fill_form_splits_after_the_selector(jcli, tab, repros):
     tid = tab(f"{repros}/fill-form-equals.html")
     got, rc = jcli("fill-form", tid, "--set", "input[name=user]=ada",
@@ -80,7 +81,6 @@ def test_a5_fill_form_splits_after_the_selector(jcli, tab, repros):
     assert value(jcli, tid, "[u.value, p.value, q.value]") == ["ada", "s3cret", "x=y"]
 
 
-@gap("A6", 1)
 def test_a6_fill_form_does_not_submit_after_a_failed_field(jcli, tab, repros):
     tid = tab(f"{repros}/fill-form-equals.html")
     got, rc = jcli("fill-form", tid, "--set", "#nope=1", "--submit", "#u", "--timeout", "800")
@@ -90,25 +90,27 @@ def test_a6_fill_form_does_not_submit_after_a_failed_field(jcli, tab, repros):
     assert value(jcli, tid, "document.activeElement.id") != "u", "the submit element was clicked"
 
 
-@gap("A6", 1)
 def test_a6_fill_form_reports_ok_when_everything_worked(jcli, tab, repros):
     tid = tab(f"{repros}/fill-form-equals.html")
     got, rc = jcli("fill-form", tid, "--set", "#u=ada")
     assert rc == 0 and got.get("ok") is True, got
 
 
-@gap("A7", 1)
+def _pages(jcli):
+    """Ids of the open tabs. Pages only: Chrome's own extension workers come and go."""
+    return {t["id"] for t in jcli("list")[0] if t["type"] == "page"}
+
+
 def test_a7_open_fails_on_a_dns_error_and_leaves_no_tab(jcli, repros, tab):
     tab(f"{repros}/press-keys.html")
-    before = {t["id"] for t in jcli("list")[0]}
+    before = _pages(jcli)
     got, rc = jcli("open", "https://no-such-host.invalid/")
     assert rc == 1 and got["ok"] is False, got
     assert got["error"]["kind"] == "navigation-failed"
     assert "ERR_NAME_NOT_RESOLVED" in got["error"]["message"]
-    assert {t["id"] for t in jcli("list")[0]} == before
+    assert _pages(jcli) == before
 
 
-@gap("A7", 1)
 def test_a7_goto_fails_on_a_refused_connection(jcli, repros, tab):
     tid = tab(f"{repros}/press-keys.html")
     got, rc = jcli("goto", tid, f"http://127.0.0.1:{free_port()}/")
@@ -116,7 +118,6 @@ def test_a7_goto_fails_on_a_refused_connection(jcli, repros, tab):
     assert "ERR_CONNECTION_REFUSED" in got["error"]["message"]
 
 
-@gap("A7", 1)
 def test_a7_an_http_error_is_ok_with_its_status(jcli, repros, tab):
     tid = tab(f"{repros}/press-keys.html")
     got, rc = jcli("goto", tid, f"{repros}/missing.html")
@@ -126,20 +127,50 @@ def test_a7_an_http_error_is_ok_with_its_status(jcli, repros, tab):
     assert rc == 0 and got["ok"] is True and got.get("status") == 404 and got["loaded"] is True, got
 
 
-@gap("A7", 1)
 def test_a7_a_good_page_reports_200(jcli, repros, tab):
     tid = tab(f"{repros}/press-keys.html")
     got, rc = jcli("goto", tid, f"{repros}/worker.html")
     assert rc == 0 and got.get("status") == 200 and got["loaded"] is True, got
 
 
-@gap("A8", 1)
 def test_a8_press_space_toggles_a_checkbox(jcli, tab, repros):
     tid = tab(f"{repros}/press-keys.html")
     got, rc = jcli("press", tid, "Space", "--selector", "#c")
     assert rc == 0, got
     assert value(jcli, tid, "document.getElementById('c').checked") is True
     assert 'keydown " " Space 32' in value(jcli, tid, "document.getElementById('log').textContent")
+
+
+def test_a7_open_rejects_something_that_is_not_a_url(jcli):
+    """Chrome opens a blank tab for `example.com`; that used to be ok:true after 10 s."""
+    before = _pages(jcli)
+    got, rc = jcli("open", "example.com/page")
+    assert rc == 1 and got["error"]["kind"] == "bad-args", got
+    assert "https://example.com/page" in got["error"]["message"]
+    assert _pages(jcli) == before
+
+
+def test_a7_a_page_still_loading_is_not_reported_as_loaded(jcli, cli, slow_page):
+    got, rc = jcli("open", slow_page)
+    cli("close", got["id"])
+    assert rc == 0 and got["loaded"] is False, got
+
+
+@pytest.fixture
+def slow_page():
+    """A page whose first byte comes after `open` has given up waiting (10 s)."""
+    port = free_port()
+    folder = os.path.join(REPROS, "auth-load-race")
+    with script_server(os.path.join(folder, "server.py"), "13", port, port=port):
+        yield f"http://127.0.0.1:{port}/"
+
+
+def test_a7_a_navigation_that_becomes_a_download_is_not_an_error(jcli, tab, server):
+    tid = tab(f"{server}/index.html")
+    started = time.time()
+    got, rc = jcli("goto", tid, f"{server}/payload.bin")
+    assert rc == 0 and got["loaded"] is False and "ERR_ABORTED" in got["error"], got
+    assert time.time() - started < 5, "there is no load event to wait for"
 
 
 # --- B. the wrong element is used, silently -----------------------------------------
@@ -244,9 +275,9 @@ def test_c4_wait_gone_sees_text_inside_a_frame(jcli, tab, repros):
 @gap("C5", 3)
 def test_c5_a_click_reports_the_tab_it_opened(jcli, cli, tab, repros):
     tid = tab(f"{repros}/form-fields-alert-popup.html")
-    before = {t["id"] for t in jcli("list")[0]}
+    before = _pages(jcli)
     got, _ = jcli("click", tid, "--selector", "#dl")
-    new = {t["id"] for t in jcli("list")[0]} - before
+    new = _pages(jcli) - before
     for popup in new:
         cli("close", popup)
     assert new and any(popup in json.dumps(got) for popup in new), got
@@ -269,7 +300,6 @@ def test_c7_a_checkbox_covered_by_its_own_label_is_clickable(jcli, tab, repros):
 
 
 # --- D. page and network events are lost --------------------------------------------
-@gap("D1", 1)
 @pytest.mark.parametrize("seconds", [6, 3], ids=["during", "at-exit"])
 def test_d1_intercept_blocks_every_concurrent_request(jcli, chrome, tab, traffic, seconds):
     tid = tab(f"{traffic.base}/burst")
@@ -423,15 +453,13 @@ def test_e7_snapshot_warns_about_a_large_canvas(jcli, cli, page):
 
 
 # --- F. the CLI contract is inconsistent --------------------------------------------
-@gap("F1", 1)
 def test_f1_close_succeeds(jcli, tab, repros):
     tid = tab(f"{repros}/press-keys.html")
     got, rc = jcli("close", tid)
     assert rc == 0 and got["ok"] is True and got["id"] == tid, got
-    assert tid not in {t["id"] for t in jcli("list")[0]}
+    assert tid not in _pages(jcli)
 
 
-@gap("F1", 1)
 def test_f1_close_does_not_abort_a_run(jcli, repros):
     got, rc = jcli("run", "--step", f"open {repros}/press-keys.html",
                    "--step", "close", "--step", "version")
@@ -451,7 +479,6 @@ def other(state_env):
     run("stop", "other", "--purge", "--force")
 
 
-@gap("F2", 1)
 def test_f2_a_run_step_goes_to_the_instance_it_names(jcli, other, repros):
     url = f"{repros}/press-keys.html?f2"
     got, rc = jcli("run", "--step", f"-i other open {url}", "--step", f"--port {other} eval location.href")
@@ -461,7 +488,6 @@ def test_f2_a_run_step_goes_to_the_instance_it_names(jcli, other, repros):
     assert got["results"][1]["result"] == url
 
 
-@gap("F2", 1)
 def test_f2_each_instance_keeps_its_own_current_tab(jcli, cli, other, repros):
     got, rc = jcli("run", "--step", f"open {repros}/press-keys.html?here",
                    "--step", f"-i other open {repros}/press-keys.html?there",
@@ -471,13 +497,11 @@ def test_f2_each_instance_keeps_its_own_current_tab(jcli, cli, other, repros):
     assert [r["result"] for r in got["results"][2:]] == ["?here", "?there"]
 
 
-@gap("F2", 1)
 def test_f2_an_unknown_instance_in_a_step_is_an_error(jcli):
     got, rc = jcli("run", "--step", "-i nosuch version")
     assert rc == 1 and got["results"][0]["error"]["kind"] == "no-instance", got
 
 
-@gap("F3", 1)
 def test_f3_every_step_uses_the_current_tab(jcli, tab, repros):
     old = tab(f"{repros}/press-keys.html")
     tab(f"{repros}/polling.html")                       # now first in the list
@@ -488,7 +512,6 @@ def test_f3_every_step_uses_the_current_tab(jcli, tab, repros):
     assert got["results"][1]["result"] == "keys1"
 
 
-@gap("F3", 1)
 @pytest.mark.parametrize("step,expected", [
     ("fill --selector #i main page text", "main page text"),
     ("type --selector #i main page text", "main page text"),
@@ -510,13 +533,30 @@ def test_f3_a_step_can_still_name_its_tab_by_id(jcli, tab, repros):
     assert value(jcli, tid, "document.getElementById('i').value") == "hello"
 
 
-@gap("F4", 1)
+def test_f3_a_step_that_needs_a_tab_never_picks_one_by_itself(jcli, tab, repros):
+    tid = tab(f"{repros}/press-keys.html")
+    got, rc = jcli("run", "--step", "close")
+    assert rc == 1 and got["results"][0]["error"]["kind"] == "bad-args", got
+    assert tid in _pages(jcli)
+
+
+def test_f2_a_step_uses_the_refs_of_the_runs_own_instance(state_env, other, repros):
+    """Refs are filed per instance name; a run started with -i must look under that name."""
+    def cx(*args):
+        p = subprocess.run([sys.executable, "-m", "chromectl", "-i", "other", *args, "--json"],
+                           capture_output=True, text=True, timeout=60, env=state_env)
+        return json.loads(p.stdout)
+    tid = cx("open", f"{repros}/text-exact-ignored.html")["id"]
+    assert cx("snapshot", tid)["count"] == 2
+    got = cx("run", "--target", tid, "--step", "click --ref 1", "--step", "eval document.title")
+    assert got["ok"] is True and got["results"][1]["result"] == "SAVE", got
+
+
 def test_f4_seo_json_is_valid(jcli, tab, repros):
     got, rc = jcli("seo", tab(f"{repros}/seo-long-description.html"))
     assert rc == 0 and got["desc"].startswith("Long description, with words and [brackets] inside.")
 
 
-@gap("F4", 1)
 @pytest.mark.parametrize("args", [
     ["raw", "TAB", "Runtime.evaluate", '{"expression":"\'x\'.repeat(400)"}'],
     ["perf", "--attach", "TAB", "--reload", "--wait", "0.2"],
@@ -534,7 +574,6 @@ def test_f4_every_command_prints_one_json_value(jcli, tab, repros, args):
     assert rc == 0 and got, got
 
 
-@gap("F4", 1)
 @pytest.mark.parametrize("args,kind", [
     (["click", "--no-such-flag"], "bad-args"),
     (["no-such-command"], "bad-args"),
@@ -551,7 +590,19 @@ def test_f4_every_failure_is_json_too(jcli, tab, repros, args, kind):
     assert rc != 0 and got["ok"] is False and got["error"]["kind"] == kind, got
 
 
-@gap("F4", 1)
+@pytest.mark.parametrize("extra", [["--proxy", "u:p@127.0.0.1:9"], ["--from-profile", "SRC"]],
+                         ids=["proxy", "from-profile"])
+def test_f4_start_prints_nothing_but_json(manage, tmp_path, extra):
+    (tmp_path / "SRC").mkdir()
+    port, name = free_port(), "json-start"
+    p = manage("start", "--name", name, "--port", port, "--profile", tmp_path / "prof",
+               f"--chrome-arg={MOCK_KEYCHAIN}", "--json",
+               *[str(tmp_path / "SRC") if x == "SRC" else x for x in extra])
+    manage("stop", name, "--purge", "--force")
+    assert p.returncode == 0, p.stderr
+    assert json.loads(p.stdout)["ok"] is True
+
+
 def test_f4_auth_load_of_a_file_that_is_not_json(jcli, tmp_path):
     bad = tmp_path / "state.json"
     bad.write_text("not json")
@@ -559,7 +610,6 @@ def test_f4_auth_load_of_a_file_that_is_not_json(jcli, tmp_path):
     assert rc == 1 and got["error"]["kind"] == "bad-args", got
 
 
-@gap("F4", 1)
 def test_f4_a_failing_step_never_loses_the_batch(jcli, tab, repros):
     tid = tab(f"{repros}/press-keys.html")
     got, rc = jcli("run", "--keep-going", "--target", tid, "--step", "proto Nope",
@@ -568,7 +618,6 @@ def test_f4_a_failing_step_never_loses_the_batch(jcli, tab, repros):
     assert [r["ok"] for r in got["results"]] == [False, False, True]
 
 
-@gap("F5", 1)
 def test_f5_a_stuck_page_is_a_timeout_not_a_connection_problem(jcli, tab, repros):
     tid = tab(f"{repros}/press-keys.html")
     jcli("eval", tid, "setTimeout(() => { const t = Date.now(); while (Date.now() - t < 36000); }, 50)")
@@ -589,25 +638,69 @@ def slow_site(tmp_path):
         yield f"http://localhost:{port}", state
 
 
-@gap("F6", 1)
-def test_f6_auth_load_waits_for_the_page(jcli, tab, slow_site):
+def test_f6_auth_load_waits_for_the_page(jcli, cli, tab, slow_site):
     origin, state = slow_site
     got, rc = jcli("auth", "load", state)
-    assert got["origins"] == [origin], got
+    assert rc == 0 and got["origins"] == [origin], got
+    for kept in got["tabs"]:
+        cli("close", kept["id"])
     assert jcli("storage", tab(f"{origin}/other"), "--get", "tok")[0]["value"] == "L1"
 
 
-@gap("F6", 1)
-def test_f6_auth_load_says_session_storage_was_not_kept(jcli, slow_site):
-    """It lives and dies with a tab, and the one that held it has been closed."""
+def test_f6_auth_load_keeps_the_tab_that_holds_session_storage(jcli, cli, slow_site):
+    """sessionStorage lives and dies with its tab, so closing that tab would throw it away
+    right after reporting it restored."""
     origin, state = slow_site
     got, rc = jcli("auth", "load", state)
-    assert rc == 1 and got["ok"] is False, got
-    skipped = next(s for s in got["skipped"] if s["origin"] == origin)
-    assert "sessionStorage" in skipped["reason"] and "--keep-tabs" in skipped["reason"]
+    assert rc == 0 and got["ok"] is True, got
+    assert [t["origin"] for t in got["tabs"]] == [origin]
+    tid = got["tabs"][0]["id"]
+    assert jcli("storage", tid, "--session", "--get", "s")[0]["value"] == "S1"
+    cli("close", tid)
 
 
-@gap("F6", 1)
+def test_f6_auth_load_leaves_no_tab_behind_for_local_storage(jcli, server, tmp_path):
+    state = tmp_path / "state.json"
+    state.write_text(json.dumps({"version": 1, "cookies": [], "origins": [
+        {"origin": server, "localStorage": {"only": "local"}, "sessionStorage": {}}]}))
+    before = _pages(jcli)
+    got, rc = jcli("auth", "load", state)
+    assert rc == 0 and got["origins"] == [server] and got["tabs"] == [], got
+    assert _pages(jcli) == before
+
+
+def test_f6_auth_load_never_writes_a_login_into_another_origin(jcli, server, tmp_path):
+    """A site that redirects to its login host is on another origin by the time it loads."""
+    with _redirecting_to(server) as origin:
+        state = tmp_path / "state.json"
+        state.write_text(json.dumps({"version": 1, "cookies": [], "origins": [
+            {"origin": origin, "localStorage": {"secret": "x"}, "sessionStorage": {}}]}))
+        got, rc = jcli("auth", "load", state)
+    assert rc == 1 and got["skipped"][0]["origin"] == origin, got
+    assert server in got["skipped"][0]["reason"]
+
+
+@contextlib.contextmanager
+def _redirecting_to(url):
+    class Redirect(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(302)
+            self.send_header("Location", url + "/index.html")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+
+        def log_message(self, *args):
+            pass
+
+    httpd = ThreadingHTTPServer(("127.0.0.1", free_port()), Redirect)
+    threading.Thread(target=httpd.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{httpd.server_port}"
+    finally:
+        httpd.shutdown()
+        httpd.server_close()
+
+
 def test_f6_auth_load_with_keep_tabs_restores_everything(jcli, cli, slow_site):
     origin, state = slow_site
     got, rc = jcli("auth", "load", state, "--keep-tabs")
@@ -617,7 +710,6 @@ def test_f6_auth_load_with_keep_tabs_restores_everything(jcli, cli, slow_site):
     assert rc == 0 and got["ok"] is True and kept["value"] == "S1", got
 
 
-@gap("F6", 1)
 def test_f6_an_unreachable_origin_fails_the_command(jcli, tmp_path):
     origin = f"http://127.0.0.1:{free_port()}"
     state = tmp_path / "state.json"
@@ -664,7 +756,6 @@ def _burp(tmp_path, traffic, *headers, body="abc"):
     return f
 
 
-@gap("I", 1)
 @pytest.mark.parametrize("body", ["abcdefghij", "a"], ids=["longer", "shorter"])
 def test_i_replay_sends_the_whole_new_body(jcli, traffic, tmp_path, body):
     req = _burp(tmp_path, traffic, "Content-Length: 3")

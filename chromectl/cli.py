@@ -52,8 +52,9 @@ class _LazyConsole:
         return getattr(self._real, name)
 
 
-console = _LazyConsole()
-err = _LazyConsole(stderr=True, style="red")
+# emoji=False: `:x:` in a page's text is text
+console = _LazyConsole(emoji=False)
+err = _LazyConsole(stderr=True, style="red", emoji=False)
 
 
 def _rich_shim(name, module):
@@ -72,6 +73,15 @@ Rule = _rich_shim("Rule", "rich.rule")
 Syntax = _rich_shim("Syntax", "rich.syntax")
 
 
+def esc(text):
+    """Text from a page, a URL or the user, made safe to put inside rich markup.
+
+    Rich reads `[pdf]` as a style tag and drops it, and `[/b]` is a crash. Every string
+    we did not write ourselves goes through here before it is interpolated."""
+    from rich.markup import escape
+    return escape(str(text))
+
+
 def out_json(obj):
     """Print plain (pipeable) JSON to stdout."""
     print(json.dumps(obj, indent=2, default=str))
@@ -82,11 +92,22 @@ class UserError(RuntimeError):
 
     Carries a machine-readable `kind` so --json callers can branch on it instead
     of scraping prose. Raised instead of exiting so a `run` step can fail alone.
+    `extra` is what a partly successful command still has to report; it goes next
+    to `error` in the JSON.
     """
 
-    def __init__(self, message, kind="error"):
+    def __init__(self, message, kind="error", **extra):
         super().__init__(message)
         self.kind = kind
+        self.extra = extra
+
+
+class UsageError(UserError):
+    """The command line itself could not be parsed."""
+
+    def __init__(self, message, usage=""):
+        super().__init__(message, "bad-args")
+        self.usage = usage
 
 
 # The whole `error.kind` vocabulary, in one place. It used to live in three
@@ -106,6 +127,7 @@ ERROR_KINDS = {
     "no-history": "nothing to go back/forward to",
     "no-storage": "the target has no accessible web storage",
     "close-failed": "the browser refused to close that target",
+    "navigation-failed": "the page never loaded: DNS, refused connection, TLS (an HTTP 4xx/5xx is not this)",
     "launch-failed": "the process we started never opened the debug port",
     "missing-dep": "an external tool this command needs is not installed",
     "tool-failed": "an external tool ran but failed",
@@ -130,7 +152,7 @@ def emit(a, payload, render=None):
 # --------------------------------------------------------------------------
 # HTTP discovery endpoints
 # --------------------------------------------------------------------------
-def _http(host, port, path, method="GET"):
+def _http(host, port, path, method="GET", parse=True):
     # The debug endpoints are plain HTTP on localhost returning tiny JSON, so we
     # speak the protocol over a raw socket rather than importing urllib.request
     # — which drags in ssl+email+http.client and costs ~40ms at import, the
@@ -189,6 +211,8 @@ def _http(host, port, path, method="GET"):
     if code >= 400:
         detail = text.strip()[:400]
         raise CDPError(f"{code} {reason}".strip() + (f": {detail}" if detail else ""))
+    if not parse:                       # /json/close answers in prose: "Target is closing"
+        return text
     return json.loads(text) if text.strip() else {}
 
 
@@ -230,6 +254,10 @@ def _target_ws(t):
     return ws
 
 
+NAV_STATE_JS = """[location.href, document.readyState, location.protocol.startsWith('http') &&
+  (performance.getEntriesByType('navigation')[0] || {}).responseStatus || null]"""
+
+
 def _await_load(host, port, t, want, timeout=10):
     """Wait for a freshly created target to actually be the page that was asked for.
 
@@ -239,22 +267,25 @@ def _await_load(host, port, t, want, timeout=10):
     --step 'read'` pattern — could read the blank page instead. So settle first,
     then re-read the target so the caller gets the real url and title.
 
-    A page that never finishes loading is not an error; we return what we have.
+    Returns (target, state): state has `loaded`, the HTTP `status` (None when there is
+    none) and `failed`, True when Chrome shows its own error page instead of the site.
+    A page that never finishes loading is not a failure; it is `loaded: False`.
     """
+    state = {"loaded": False, "status": None, "failed": False}
     ws = t.get("webSocketDebuggerUrl")
     if not ws:
-        return t
+        return t, state
     blank = want.startswith("about:")
     c = CDP(ws)
     try:
         deadline = time.time() + timeout
         while time.time() < deadline:
             try:
-                r = c.call("Runtime.evaluate",
-                           {"expression": "[location.href, document.readyState]",
-                            "returnByValue": True})
-                href, state = r["result"]["value"]
-                if state == "complete" and (blank or not href.startswith("about:")):
+                r = c.call("Runtime.evaluate", {"expression": NAV_STATE_JS, "returnByValue": True})
+                href, ready, status = r["result"]["value"]
+                if ready == "complete" and (blank or not href.startswith("about:")):
+                    failed = href.startswith("chrome-error:")
+                    state = {"loaded": not failed, "status": status, "failed": failed}
                     break
             except (CDPError, KeyError, TypeError, ValueError):
                 pass                       # mid-navigation: the context can go away
@@ -263,11 +294,43 @@ def _await_load(host, port, t, want, timeout=10):
         c.close()
     for cand in list_targets(host, port):  # url and title are populated now
         if cand["id"] == t["id"]:
-            return cand
-    return t
+            return cand, state
+    return t, state
 
 
-def new_target(host, port, url, wait_load=False):
+def open_tab(host, port, url):
+    """Open a tab and wait for its page. Returns (target, state) as _await_load does.
+
+    Raises `navigation-failed` when the browser could not reach the site, and then
+    leaves no tab behind."""
+    import re
+    if not re.match(r"[A-Za-z][A-Za-z0-9+.-]*:", url):
+        raise UserError(f"{url!r} is not a URL — did you mean https://{url} ?", "bad-args")
+    t = new_target(host, port, url)
+    done = False
+    try:
+        t, state = _await_load(host, port, t, url)
+        if state["failed"]:
+            # The error page does not carry the network error, so ask for it. This is also
+            # a second attempt: if it gets through, the failure was a passing one.
+            c = CDP(_target_ws(t))
+            try:
+                why = c.call("Page.navigate", {"url": url}).get("errorText")
+            finally:
+                c.close()
+            if not why:
+                t, state = _await_load(host, port, t, url)
+            if why or state["failed"]:
+                raise UserError(f"{url} did not load: {why or 'the browser shows an error page'}",
+                                "navigation-failed", url=url)
+        done = True
+        return t, state
+    finally:
+        if not done:
+            close_target(host, port, t["id"])
+
+
+def new_target(host, port, url):
     # Use CDP Target.createTarget (url is a JSON string) instead of /json/new?<url>,
     # which would put a raw, space-containing URL into the HTTP request path.
     c = CDP(browser_ws(host, port))
@@ -285,7 +348,7 @@ def new_target(host, port, url, wait_load=False):
     for _ in range(30):                       # resolve full target info (incl. its WS url)
         for t in list_targets(host, port):
             if t["id"] == tid:
-                return _await_load(host, port, t, url) if wait_load else t
+                return t
         time.sleep(0.1)
     raise UserError(f"created target {tid} but it never appeared in /json/list", "no-target")
 
@@ -293,7 +356,10 @@ def new_target(host, port, url, wait_load=False):
 def _close_target(host, port, tid):
     """Close a target; return (ok, why) so the caller can report the real reason."""
     try:
-        _http(host, port, f"/json/close/{tid}")
+        _http(host, port, f"/json/close/{tid}", parse=False)
+        deadline = time.time() + 2      # the reply only says that it is closing
+        while time.time() < deadline and any(t["id"] == tid for t in list_targets(host, port)):
+            time.sleep(0.02)
         return True, ""
     except Exception as e:
         return False, str(e)
@@ -324,6 +390,13 @@ def get_protocol(host, port):
 # --------------------------------------------------------------------------
 class CDPError(RuntimeError):
     pass
+
+
+class CDPTimeout(TimeoutError):
+    """The browser took a command and never answered it.
+
+    Its own class because a socket that cannot connect raises TimeoutError too, and
+    that one means "nothing is there" while this one means "the page is stuck"."""
 
 
 class CDP:
@@ -383,7 +456,20 @@ class CDP:
                     raise CDPError(m["error"].get("message", str(m["error"])))
                 return m.get("result", {})
             self.buf.append(m)          # keep events for later consumers
-        raise TimeoutError(f"{method} timed out after {timeout}s")
+        raise CDPTimeout(f"{method} timed out after {timeout}s — the page may be busy, or "
+                         f"blocked by a JavaScript dialog")
+
+    def next(self, timeout):
+        """The next event, or None after `timeout` seconds.
+
+        call() sets aside whatever arrives while it waits for its reply, so a loop that
+        makes calls and reads only `q` never sees those events. Read through here."""
+        if self.buf:
+            return self.buf.pop(0)
+        try:
+            return self.q.get(timeout=timeout)
+        except queue.Empty:
+            return None
 
     def close(self):
         if getattr(self, "_pooled", False):
@@ -725,11 +811,11 @@ def _proxy_plan(a):
     return flags, up, info
 
 
-def _start_relay(up, info, port_hint):
+def _start_relay(up, info, port_hint, quiet=False):
     """Run the authenticating relay for `up`; returns the Chrome flag pointing at it."""
     import socket as _socket
     import subprocess
-    relay_port = _free_port("127.0.0.1", start=max(port_hint + 1000, 9500))
+    relay_port = _free_port("127.0.0.1", start=min(max(port_hint + 1000, 9500), 65000))
     # credentials go through the environment, never argv — argv is world-readable in `ps`
     env = dict(os.environ, CHROMECTL_PROXY_USER=up["user"],
                CHROMECTL_PROXY_PASSWORD=up["password"] or "")
@@ -750,8 +836,9 @@ def _start_relay(up, info, port_hint):
         relay.kill()
         raise UserError(f"proxy relay did not come up on 127.0.0.1:{relay_port}",
                         "launch-failed")
-    console.print(f"[cyan]proxy[/cyan] {info['proxy']} "
-                  f"[dim](authenticating relay on 127.0.0.1:{relay_port}, pid {relay.pid})[/dim]")
+    if not quiet:
+        console.print(f"[cyan]proxy[/cyan] {esc(info['proxy'])} "
+                      f"[dim](authenticating relay on 127.0.0.1:{relay_port}, pid {relay.pid})[/dim]")
     info["relay_pid"], info["relay_port"] = relay.pid, relay_port
     return f"--proxy-server=http://127.0.0.1:{relay_port}"
 
@@ -870,14 +957,17 @@ def cmd_start(a):
             "Cache", "Code Cache", "GPUCache", "ShaderCache", "GraphiteDawnCache",
             "DawnGraphiteCache", "DawnWebGPUCache", "Service Worker", "CacheStorage",
             "Crashpad", "*.log", "Singleton*", "component_crx_cache", "optimization_guide*")
-        console.print(f"[cyan]copying profile[/cyan] {src} → {profile}  [dim](skipping caches; may take a moment)[/dim]")
+        if not a.json:
+            console.print(f"[cyan]copying profile[/cyan] {esc(src)} → {esc(profile)}  "
+                          f"[dim](skipping caches; may take a moment)[/dim]")
         try:
             shutil.copytree(src, profile, ignore=ignore, dirs_exist_ok=True, symlinks=True)
         except Exception as e:
             raise UserError(f"copy failed: {e} (close Chrome using that profile first, "
                             f"or point --from-profile at a copy)", "bad-args") from None
-        console.print("[yellow]note:[/yellow] this profile carries your real cookies/logins — "
-                      "anyone who reaches the debug port can act as you. Keep it local; delete when done.")
+        if not a.json:
+            console.print("[yellow]note:[/yellow] this profile carries your real cookies/logins — anyone "
+                          "who reaches the debug port can act as you. Keep it local; delete when done.")
     extra = _extra_chrome_args(a)
     if a.proxy and any(_switch_name(f) == "--proxy-server" for f in extra):
         raise UserError("--proxy and a hand-passed --proxy-server do the same job — keep one",
@@ -889,7 +979,7 @@ def cmd_start(a):
         raise UserError(f"port {port} already has a live browser — drive it with "
                         f"`chromectl adopt {port}`, or pick another --port / --auto-port", "exists")
     if needs_auth:
-        proxy_flags.append(_start_relay(needs_auth, proxy_info, port))
+        proxy_flags.append(_start_relay(needs_auth, proxy_info, port, quiet=a.json))
     flags = _merge_chrome_flags(flags, proxy_flags)
     argv = [binary] + flags
     # An app's own stdout/stderr is the only account we'll get of a launch that
@@ -1172,18 +1262,25 @@ def cmd_version(a):
         Panel(JSON(json.dumps(v)), title="Browser", border_style="cyan")))
 
 
+def _http_note(status):
+    """` HTTP 404` for the human output; nothing when the status is unremarkable."""
+    return f" [yellow]HTTP {status}[/yellow]" if status and status >= 400 else ""
+
+
 def cmd_open(a):
     # wait for it to land: the tab we hand back is immediately readable, and the
     # url/title we report are the page's, not the blank one it started as
-    t = new_target(a.host, a.port, a.url, wait_load=True)
+    t, state = open_tab(a.host, a.port, a.url)
 
     def render():
-        console.print(f"[green]opened[/green] {t.get('url') or a.url}")
+        note = "" if state["loaded"] else " [yellow](still loading)[/yellow]"
+        console.print(f"[green]opened[/green] {esc(t.get('url') or a.url)}"
+                      f"{_http_note(state['status'])}{note}")
         console.print(f"  id:  [dim]{t['id']}[/dim]")
 
-    emit(a, {"ok": True, "id": t["id"], "url": t.get("url") or a.url,
-             "title": t.get("title", "")}, render)
-    return t
+    return emit(a, {"ok": True, "id": t["id"], "url": t.get("url") or a.url,
+                    "title": t.get("title", ""), "loaded": state["loaded"],
+                    "status": state["status"]}, render)
 
 
 def cmd_close(a):
@@ -1234,10 +1331,16 @@ def cmd_goto(a):
         remaining_ms = lambda: max(0.0, (deadline - time.time()) * 1000)
         tracker = dom.NetworkTracker(pg) if a.wait == "networkidle" else None   # before navigating
         nav = c.call("Page.navigate", {"url": a.url})
+        # ERR_ABORTED is not a broken site: the response was a download, or a 204.
+        why = nav.get("errorText")
+        if why and why != "net::ERR_ABORTED":
+            raise UserError(f"{a.url} did not load: {why}", "navigation-failed",
+                            url=a.url, **{"from": t.get("url", "")})
         # A same-document navigation (a hash route) has no loader and fires no load event.
-        same_doc = not nav.get("loaderId") and not nav.get("errorText")
+        same_doc = not nav.get("loaderId") and not why
         loaded = same_doc
-        if not same_doc and a.wait != "none":
+        status = None
+        if not same_doc and not why and a.wait != "none":
             want = GOTO_EVENTS[a.wait]
             for m in pg.events(deadline):
                 if m is None:
@@ -1247,10 +1350,13 @@ def cmd_goto(a):
                 if m.get("method") == want:
                     loaded = True
                     break
+            if loaded:
+                with contextlib.suppress(Exception):     # a page already navigating away
+                    status = pg.eval(NAV_STATE_JS)[2]
         out = {"ok": True, "url": a.url, "from": t.get("url", ""), "loaded": loaded,
-               "sameDocument": same_doc}
-        if nav.get("errorText"):
-            out["error"] = nav["errorText"]
+               "status": status, "sameDocument": same_doc}
+        if why:
+            out["error"] = why
         if tracker and loaded:
             try:
                 dom.wait_network_idle(pg, remaining_ms(), tracker=tracker)
@@ -1274,7 +1380,8 @@ def cmd_goto(a):
         def render():
             state = ("(same document)" if same_doc else
                      "(loaded)" if loaded else "(load not confirmed)")
-            console.print(f"[green]navigated[/green] {t.get('url','')} → {a.url} {state}")
+            console.print(f"[green]navigated[/green] {esc(t.get('url', ''))} → {esc(a.url)} "
+                          f"{state}{_http_note(status)}")
             if out.get("hint"):
                 console.print(f"[dim]{out['hint']}[/dim]")
 
@@ -1503,13 +1610,17 @@ THROTTLE = {
 
 
 def _press_key(c, key):
+    if key == " ":
+        key = "Space"
     if key in KEYMAP:
         vk, text = KEYMAP[key]
-        down = {"type": "keyDown", "key": key, "code": key, "windowsVirtualKeyCode": vk}
+        # "Space" is the name of the physical key (`code`); the DOM's `key` for it is " "
+        name = " " if key == "Space" else key
+        down = {"type": "keyDown", "key": name, "code": key, "windowsVirtualKeyCode": vk}
         if text:
             down["text"] = text
         c.call("Input.dispatchKeyEvent", down)
-        c.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": key, "code": key,
+        c.call("Input.dispatchKeyEvent", {"type": "keyUp", "key": name, "code": key,
                                           "windowsVirtualKeyCode": vk})
     elif len(key) == 1:
         c.call("Input.dispatchKeyEvent", {"type": "keyDown", "key": key, "text": key})
@@ -1541,16 +1652,19 @@ def cmd_emulate(a):
             c.call("Network.enable")
             c.call("Network.emulateNetworkConditions",
                    {"offline": False, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1})
-            console.print("[green]cleared overrides[/green] "
-                          "[dim](note: reverts anyway once a session closes)[/dim]")
-            return
+            return emit(a, {"ok": True, "cleared": True},
+                        lambda: console.print("[green]cleared overrides[/green] [dim](note: reverts "
+                                              "anyway once a session closes)[/dim]"))
         if a.width and a.height:
             c.call("Emulation.setDeviceMetricsOverride",
                    {"width": a.width, "height": a.height,
                     "deviceScaleFactor": a.scale, "mobile": a.mobile})
             applied.append(f"viewport {a.width}x{a.height}{' mobile' if a.mobile else ''}")
         if getattr(a, "geo", None):
-            lat, lon = (float(x) for x in a.geo.split(","))
+            try:
+                lat, lon = (float(x) for x in a.geo.split(","))
+            except ValueError:
+                raise UserError(f"bad --geo {a.geo!r} — use LAT,LON", "bad-args") from None
             c.call("Emulation.setGeolocationOverride",
                    {"latitude": lat, "longitude": lon, "accuracy": 1})
             applied.append(f"geo {lat},{lon}")
@@ -1665,37 +1779,36 @@ def cmd_upload(a):
 def cmd_dialog(a):
     c, t = connect(a.host, a.port, a.target)
     verb = "accept" if a.accept else "dismiss"
-    console.print(Panel(f"auto-{verb} JS dialogs on {t.get('url', t['id'])}  —  Ctrl-C to stop",
-                        border_style="cyan"))
-
-    def handle(m):
-        if m.get("method") == "Page.javascriptDialogOpening":
-            p = m["params"]
-            console.print(f"[yellow]dialog[/yellow] {p.get('type')}: {p.get('message','')!r} "
-                          f"→ [green]{verb}[/green]")
-            c.call("Page.handleJavaScriptDialog",
-                   {"accept": a.accept, "promptText": a.text or ""})
-
+    quiet = getattr(a, "json", False)
+    seen = []
+    if not quiet:
+        console.print(Panel(f"auto-{verb} JS dialogs on {esc(t.get('url', t['id']))}  —  Ctrl-C to stop",
+                            border_style="cyan"))
     try:
         c.call("Page.enable")
-        for m in list(c.buf):
-            handle(m)
-        c.buf.clear()
         start = time.time()
-        while True:
-            if a.max and time.time() - start > a.max:
-                break
-            try:
-                m = c.q.get(timeout=0.5)
-            except queue.Empty:
+        while not a.max or time.time() - start <= a.max:
+            m = c.next(0.5)
+            if m is None:
                 continue
             if "__error__" in m:
                 break
-            handle(m)
+            if m.get("method") != "Page.javascriptDialogOpening":
+                continue
+            p = m["params"]
+            seen.append({"type": p.get("type"), "message": p.get("message", ""), "action": verb})
+            if not quiet:
+                console.print(f"[yellow]dialog[/yellow] {p.get('type')}: {esc(repr(p.get('message', '')))} "
+                              f"→ [green]{verb}[/green]")
+            c.call("Page.handleJavaScriptDialog", {"accept": a.accept, "promptText": a.text or ""})
     except KeyboardInterrupt:
-        console.print("\n[dim]stopped[/dim]")
+        if not quiet:
+            console.print("\n[dim]stopped[/dim]")
     finally:
         c.close()
+    if quiet:
+        out_json({"ok": True, "count": len(seen), "dialogs": seen})
+    return seen
 
 
 def cmd_heapsnapshot(a):
@@ -1791,7 +1904,11 @@ def cmd_extract(a):
       } return out; })()""").replace("__SPECS__", json.dumps(specs))
     c, t = connect(a.host, a.port, a.target)
     try:
-        r = c.call("Runtime.evaluate", {"expression": js, "returnByValue": True})["result"]["value"]
+        r = c.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
+        if "exceptionDetails" in r:
+            why = r["exceptionDetails"].get("exception", {}).get("description", "").splitlines()
+            raise UserError(f"extract failed: {why[0] if why else 'javascript error'}", "bad-args")
+        r = r["result"]["value"]
     finally:
         c.close()
     out_json(r)          # extract is structured data → always JSON
@@ -1859,46 +1976,77 @@ def cmd_wait(a):
         console.print(f"[green]ready[/green] {what}  [dim]({url})[/dim]")
 
 
+def _split_set(spec):
+    """`SELECTOR=VALUE` → (selector, value), at the first `=` that is not part of the
+    selector itself: `input[name=pass]=x` is about `input[name=pass]`."""
+    depth, quote, i = 0, "", 0
+    while i < len(spec):
+        ch = spec[i]
+        if ch == "\\":
+            i += 1                       # an escaped character is never syntax
+        elif quote:
+            quote = "" if ch == quote else quote
+        elif ch in "\"'":
+            quote = ch
+        elif ch in "[(":
+            depth += 1
+        elif ch in "])":
+            depth -= 1
+        elif ch == "=" and depth <= 0 and spec[:i].strip():
+            return spec[:i].strip(), spec[i + 1:]
+        i += 1
+    raise UserError(f"bad --set {spec!r} — use selector=value", "bad-args")
+
+
 def cmd_fillform(a):
-    fields = []
-    for s_ in a.set:
-        if "=" not in s_:
-            raise UserError(f"bad --set {s_!r} — use selector=value", "bad-args")
-        sel, val = s_.split("=", 1)
-        fields.append((sel, val))
-    results, submitted, url = [], False, ""
+    fields = [_split_set(spec) for spec in a.set]
+    results, submitted, url, failure = [], False, "", None
+
+    def attempt(what, fn):
+        """Run one step of the form; record how it went and remember the first failure."""
+        nonlocal failure
+        try:
+            fn()
+            return {**what, "ok": True}
+        except dom.DomError as e:
+            reason = f"{next(iter(what.values()))}: {e}"
+            failure = failure or UserError(reason, e.kind)
+            return {**what, "ok": False, "error": {"kind": e.kind, "message": str(e)}}
+
     pg, t = _dom_page(a)
     try:
         for sel, val in fields:
-            try:
-                dom.fill(pg, dom.by_selector(pg, sel), val, a.timeout)
-                results.append({"selector": sel, "ok": True})
-            except dom.DomError:
-                results.append({"selector": sel, "ok": False})
-        if a.submit:
-            try:
-                dom.click(pg, dom.by_selector(pg, a.submit), a.timeout)
-                submitted = True
-            except dom.DomError:
-                results.append({"submit": a.submit, "ok": False})
-        elif a.enter and fields:
-            loc = dom.by_selector(pg, fields[-1][0])
-            _act("press Enter", lambda: dom.press_enter(pg, loc, a.timeout), loc)
-            submitted = True
+            results.append(attempt({"selector": sel},
+                                   lambda: dom.fill(pg, dom.by_selector(pg, sel), val, a.timeout)))
+        # never submit a form we could not fill: a half-filled one may well be accepted
+        if not failure and (a.submit or a.enter):
+            sel = a.submit or fields[-1][0]
+            loc = dom.by_selector(pg, sel)
+            act = dom.click if a.submit else dom.press_enter
+            done = attempt({"submit": sel}, lambda: act(pg, loc, a.timeout))
+            submitted = done["ok"]
+            if not submitted:
+                results.append(done)
         time.sleep(0.15)
         url = pg.url()
     finally:
         _dom_close(pg)
-    if a.json:
-        out_json({"fields": results, "submitted": submitted, "url": url})
-        return
-    for r in results:
-        if "selector" in r:
-            console.print(f"{'[green]✓[/green]' if r['ok'] else '[red]✗[/red]'} {r['selector']}")
-        else:
-            console.print(f"[red]✗ submit {r['submit']}[/red]")
-    if submitted:
-        console.print(f"[green]submitted[/green] → {url}")
+
+    def render():
+        for r in results:
+            mark = "[green]✓[/green]" if r["ok"] else "[red]✗[/red]"
+            console.print(f"{mark} {'' if 'selector' in r else 'submit '}"
+                          f"{esc(r.get('selector') or r.get('submit'))}")
+        if submitted:
+            console.print(f"[green]submitted[/green] → {esc(url)}")
+
+    report = {"fields": results, "submitted": submitted, "url": url}
+    if failure:
+        if not a.json:
+            render()
+        note = "" if submitted or not (a.submit or a.enter) else " (the form was not submitted)"
+        raise UserError(f"{failure}{note}", failure.kind, **report)
+    return emit(a, {"ok": True, **report}, render)
 
 
 # ---- Tier 3: performance (Core Web Vitals + trace) and Lighthouse ----
@@ -2118,23 +2266,31 @@ def cmd_perf(a):
             close_target(a.host, a.port, t["id"])
         c.close()
 
-    console.print(Rule(f"[bold]Core Web Vitals[/bold] · {url}"))
-    tbl = Table(header_style="bold cyan")
-    tbl.add_column("metric"); tbl.add_column("value", justify="right"); tbl.add_column("rating")
-    rows = [("LCP", v.get("lcp", 0)), ("CLS", v.get("cls", 0)), ("INP", v.get("inp", 0)),
-            ("FCP", v.get("fcp", 0)), ("TTFB", v.get("ttfb", 0))]
-    for metric, val in rows:
-        color, label = _rate(metric, val)
-        unit = VITAL_THRESH[metric][2]
-        shown = f"{val:.3f}" if metric == "CLS" else f"{val:.0f}{unit}"
-        note = "  [dim](needs interaction)[/dim]" if metric == "INP" and val == 0 else ""
-        tbl.add_row(metric, shown, f"[{color}]{label}[/{color}]{note}")
-    console.print(tbl)
+    values = [("LCP", v.get("lcp", 0)), ("CLS", v.get("cls", 0)), ("INP", v.get("inp", 0)),
+              ("FCP", v.get("fcp", 0)), ("TTFB", v.get("ttfb", 0))]
     if do_trace:
         with open(a.out, "w") as f:
             json.dump({"traceEvents": trace_events}, f)
-        console.print(f"[green]trace[/green] ({len(trace_events):,} events) → {a.out}  "
-                      f"[dim](DevTools ▸ Performance ▸ Load profile)[/dim]")
+
+    def render():
+        console.print(Rule(f"[bold]Core Web Vitals[/bold] · {esc(url)}"))
+        tbl = Table(header_style="bold cyan")
+        tbl.add_column("metric"); tbl.add_column("value", justify="right"); tbl.add_column("rating")
+        for metric, val in values:
+            color, label = _rate(metric, val)
+            unit = VITAL_THRESH[metric][2]
+            shown = f"{val:.3f}" if metric == "CLS" else f"{val:.0f}{unit}"
+            note = "  [dim](needs interaction)[/dim]" if metric == "INP" and val == 0 else ""
+            tbl.add_row(metric, shown, f"[{color}]{label}[/{color}]{note}")
+        console.print(tbl)
+        if do_trace:
+            console.print(f"[green]trace[/green] ({len(trace_events):,} events) → {esc(a.out)}  "
+                          f"[dim](DevTools ▸ Performance ▸ Load profile)[/dim]")
+
+    return emit(a, {"ok": True, "url": url,
+                    "metrics": {m: {"value": val, "unit": VITAL_THRESH[m][2], "rating": _rate(m, val)[1]}
+                                for m, val in values},
+                    "trace": os.path.abspath(a.out) if do_trace else None}, render)
 
 
 def cmd_lighthouse(a):
@@ -2170,32 +2326,36 @@ def cmd_lighthouse(a):
         with open(a.out, "w") as f:
             f.write(p.stdout)
 
-    console.print(Rule(f"[bold]Lighthouse[/bold] · {report.get('finalUrl', a.url)}"))
-    tbl = Table(header_style="bold cyan")
-    tbl.add_column("category"); tbl.add_column("score", justify="right")
-    for key, cat in report.get("categories", {}).items():
-        score = cat.get("score")
-        if score is None:
-            pct, color = "n/a", "dim"
-        else:
-            pct = f"{round(score*100)}"
-            color = "green" if score >= 0.9 else "yellow" if score >= 0.5 else "red"
-        tbl.add_row(cat.get("title", key), f"[{color}]{pct}[/{color}]")
-    console.print(tbl)
-
+    url = report.get("finalUrl", a.url)
+    scores = {key: {"title": cat.get("title", key),
+                    "score": None if cat.get("score") is None else round(cat["score"] * 100)}
+              for key, cat in report.get("categories", {}).items()}
     audits = report.get("audits", {})
-    metrics = [("first-contentful-paint", "FCP"), ("largest-contentful-paint", "LCP"),
-               ("cumulative-layout-shift", "CLS"), ("total-blocking-time", "TBT"),
-               ("speed-index", "Speed Index"), ("interactive", "TTI")]
-    mt = Table(header_style="bold cyan", title="key metrics")
-    mt.add_column("metric"); mt.add_column("value", justify="right")
-    for key, label in metrics:
-        au = audits.get(key)
-        if au and au.get("displayValue"):
-            mt.add_row(label, au["displayValue"])
-    console.print(mt)
-    if a.out:
-        console.print(f"[green]full report[/green] → {a.out}")
+    metrics = {label: audits[key]["displayValue"] for key, label in (
+        ("first-contentful-paint", "FCP"), ("largest-contentful-paint", "LCP"),
+        ("cumulative-layout-shift", "CLS"), ("total-blocking-time", "TBT"),
+        ("speed-index", "Speed Index"), ("interactive", "TTI"))
+        if (audits.get(key) or {}).get("displayValue")}
+
+    def render():
+        console.print(Rule(f"[bold]Lighthouse[/bold] · {esc(url)}"))
+        tbl = Table(header_style="bold cyan")
+        tbl.add_column("category"); tbl.add_column("score", justify="right")
+        for cat in scores.values():
+            pct = cat["score"]
+            color = ("dim" if pct is None else "green" if pct >= 90 else "yellow" if pct >= 50 else "red")
+            tbl.add_row(esc(cat["title"]), f"[{color}]{'n/a' if pct is None else pct}[/{color}]")
+        console.print(tbl)
+        mt = Table(header_style="bold cyan", title="key metrics")
+        mt.add_column("metric"); mt.add_column("value", justify="right")
+        for label, shown in metrics.items():
+            mt.add_row(label, shown)
+        console.print(mt)
+        if a.out:
+            console.print(f"[green]full report[/green] → {esc(a.out)}")
+
+    return emit(a, {"ok": True, "url": url, "scores": {k: x["score"] for k, x in scores.items()},
+                    "metrics": metrics, "out": os.path.abspath(a.out) if a.out else None}, render)
 
 
 # ---- Tier 2: element interaction (native CDP engine, chromectl/dom.py) ----
@@ -2406,11 +2566,82 @@ def cmd_hover(a):
         _dom_close(pg)
 
 
+# Commands whose optional tab is followed by free words. argparse can only hand the
+# first word to `target`, so `fill --selector #q main page` would look for a tab "main".
+WORD_ARGS = {"fill": "value", "type": "text", "press": "keys", "upload": "files",
+             "eval": "js", "js": "js"}
+
+
+def _command_index(tokens):
+    """Where the subcommand sits in a step: after any global options such as `-i NAME`."""
+    i = 0
+    while i < len(tokens) and tokens[i].startswith("-"):
+        i += 2 if tokens[i] in ("-i", "--instance", "--port", "--host") else 1
+    return i
+
+
+def _names_a_tab(host, port, word):
+    """Is this word unmistakably a tab: 8 or more leading characters of an open tab's id?"""
+    if len(word) < 8 or any(ch not in "0123456789ABCDEF" for ch in word):
+        return False
+    return any(t["id"].startswith(word) for t in list_targets(host, port))
+
+
+def _parse_step(parser, line, run, current):
+    """One `run` step → its parsed args, aimed at the right browser and the right tab.
+
+    `current` maps (host, port) to that browser's current tab. The parser must default
+    --host/--port to None, which is how a step that names its own browser is told apart
+    from one that inherits the run's."""
+    import shlex
+    try:
+        tokens = shlex.split(line)
+    except ValueError as e:
+        raise UserError(f"could not parse {line!r}: {e}", "bad-args") from None
+    where = _command_index(tokens)
+    missing = None
+    try:
+        sa = parser.parse_args(tokens)
+    except UsageError as e:
+        # maybe only a required target is missing — retry with a placeholder in its place
+        missing = UserError(f"could not parse {line!r}: {e}", "bad-args")
+        try:
+            sa = parser.parse_args(tokens[:where + 1] + [""] + tokens[where + 1:])
+            if sa.target != "":
+                raise e
+        except (UsageError, AttributeError):
+            raise missing from None
+    if sa.instance:
+        inst = _find_instance(sa.instance)
+        if not inst:
+            raise UserError(f"no managed instance {sa.instance!r} (see: chromectl instances)",
+                            "no-instance")
+        sa.host, sa.port = inst.get("host", run.host), inst["port"]
+    elif sa.host is None and sa.port is None:
+        sa.host, sa.port, sa.instance = run.host, run.port, run.instance
+    else:
+        sa.host, sa.port = sa.host or run.host, sa.port or run.port
+    tab = current.get((sa.host, sa.port), "")
+    if missing and not tab:              # no tab to fill the gap with: never guess one
+        raise missing
+    words = WORD_ARGS.get(sa.cmd)
+    if words and tab and sa.target and not getattr(sa, "file", None) \
+            and not _names_a_tab(sa.host, sa.port, sa.target):
+        setattr(sa, words, [sa.target] + list(getattr(sa, words)))
+        sa.target = ""
+    if hasattr(sa, "method") and sa.cmd in ("raw", "cmd"):
+        _shift_raw(sa)
+    if hasattr(sa, "target") and not sa.target:
+        sa.target = tab
+    return sa
+
+
 def cmd_run(a):
     """Run a sequence of chromectl steps in ONE process over pooled connections.
 
     Steps come from --step (repeatable), a FILE, or stdin. One opened tab becomes
-    the implicit target for later steps. State persists across steps.
+    the implicit target for later steps. State persists across steps. A step may name
+    its own browser (`-i NAME …`, `--port N …`); each browser has its own current tab.
 
     With --json every step runs in its own --json mode and the whole batch comes
     back as one array, so a caller can read what each step actually returned
@@ -2426,62 +2657,45 @@ def cmd_run(a):
     if not steps:
         raise UserError("no steps given (use --step, a FILE, or stdin)", "bad-args")
 
-    import shlex
     agent = getattr(a, "json", False)
     parser = build_parser()
+    parser.set_defaults(host=None, port=None)
     _RUN_ACTIVE = True
-    current = a.target or ""
+    current = {(a.host, a.port): a.target or ""}
     results, failed = [], 0
     try:
         for i, line in enumerate(steps, 1):
             if not agent:
-                console.print(Rule(f"[dim]step {i}/{len(steps)}[/dim] [cyan]{escape_rule(line)}[/cyan]",
+                console.print(Rule(f"[dim]step {i}/{len(steps)}[/dim] [cyan]{esc(line[:100])}[/cyan]",
                                    align="left"))
-            tokens = shlex.split(line)
-            sa = None
-            with contextlib.redirect_stderr(io.StringIO()):   # hush argparse's tentative errors
-                try:
-                    sa = parser.parse_args(tokens)
-                except SystemExit:
-                    # maybe a required target is missing — retry with the current tab injected
-                    if current and tokens:
-                        try:
-                            sa = parser.parse_args([tokens[0], current] + tokens[1:])
-                        except SystemExit:
-                            sa = None
-            if sa is None:
-                msg = f"could not parse {line!r}"
-                results.append({"step": i, "cmd": line, "ok": False,
-                                "error": {"kind": "bad-args", "message": msg}})
-                failed += 1
-                if not agent:
-                    err.print(f"step {i}: {msg}")
-                if not a.keep_going:
-                    break
-                continue
-            sa.host, sa.port = a.host, a.port
-            if hasattr(sa, "target") and not getattr(sa, "target") and current:
-                sa.target = current          # implicit current tab (optional-target commands)
-            if agent and hasattr(sa, "json"):
-                sa.json = True               # every step speaks JSON inside a --json run
+            buf = io.StringIO()
             try:
-                buf = io.StringIO()
+                sa = _parse_step(parser, line, a, current)
+                if agent and hasattr(sa, "json"):
+                    sa.json = True               # every step speaks JSON inside a --json run
                 # a step's own rendering is captured, never interleaved with the batch JSON
                 with contextlib.redirect_stdout(buf) if agent else contextlib.nullcontext():
                     res = sa.fn(sa)
                 if sa.fn is cmd_open and isinstance(res, dict):
-                    current = res.get("id", current)   # opened tab → implicit target
-                if agent:
-                    results.append({"step": i, "cmd": line, "ok": True,
-                                    "result": _step_payload(buf.getvalue(), res)})
-            except (UserError, dom.DomError, CDPError, TimeoutError, ConnectionError, OSError,
-                    ValueError) as e:
-                kind = getattr(e, "kind", type(e).__name__.lower().replace("error", "") or "error")
-                results.append({"step": i, "cmd": line, "ok": False,
-                                "error": {"kind": kind, "message": str(e)}})
+                    # opened tab → implicit target
+                    current[(sa.host, sa.port)] = res.get("id", current.get((sa.host, sa.port), ""))
+                results.append({"step": i, "cmd": line, "ok": True,
+                                "result": _step_payload(buf.getvalue(), res) if agent else None})
+            except KeyboardInterrupt:
+                raise
+            except (Exception, SystemExit) as e:     # a step can fail; the batch must survive it
+                if isinstance(e, SystemExit):        # a nested `run`, `--help`
+                    if not e.code:
+                        results.append({"step": i, "cmd": line, "ok": True,
+                                        "result": _step_payload(buf.getvalue(), None)})
+                        continue
+                    e = UserError(f"exited with code {e.code}")
+                results.append({"step": i, "cmd": line,
+                                **_error_payload(_error_kind(e), _error_text(e),
+                                                 getattr(e, "extra", None))})
                 failed += 1
                 if not agent:
-                    err.print(f"step {i} failed: {e}")
+                    err.print(esc(f"step {i} failed: {_error_text(e)}"))
                 if not a.keep_going:
                     break
     finally:
@@ -2515,20 +2729,25 @@ def _step_payload(captured, returned):
     return {"output": str(returned)}
 
 
-def escape_rule(s):
-    from rich.markup import escape
-    return escape(s[:100])
+def _shift_raw(a):
+    """`raw Page.navigate '{…}'`: argparse gives the first of two words to `target`, but
+    something shaped like Domain.method is the method, and what follows its params."""
+    import re
+    if a.params is None and re.fullmatch(r"[A-Z][A-Za-z]*\.[a-z][A-Za-z]*", a.target or "") \
+            and a.method.lstrip().startswith("{"):
+        a.target, a.method, a.params = "", a.target, a.method
 
 
 def cmd_raw(a):
-    is_browser = a.target == "browser"
-    c, t = connect(a.host, a.port, a.target, require_page=not is_browser)
+    _shift_raw(a)
     try:
         params = json.loads(a.params) if a.params else {}
-        r = c.call(a.method, params)
-        console.print(JSON(json.dumps(r)))
     except json.JSONDecodeError as e:
-        raise UserError(f"bad JSON params: {e}", "bad-args")
+        raise UserError(f"bad JSON params: {e}", "bad-args") from None
+    c, t = connect(a.host, a.port, a.target, require_page=a.target != "browser")
+    try:
+        r = c.call(a.method, params)
+        return emit(a, r, lambda: console.print(JSON(json.dumps(r)), soft_wrap=True))
     finally:
         c.close()
 
@@ -2591,42 +2810,53 @@ def cmd_proto(a):
         console.print(f"  [bold]{label}:[/bold]")
         for p in items:
             opt = " [dim](optional)[/dim]" if p.get("optional") else ""
-            console.print(f"    [cyan]{p['name']}[/cyan]: [yellow]{typ(p)}[/yellow]{opt}")
+            console.print(f"    [cyan]{p['name']}[/cyan]: [yellow]{esc(typ(p))}[/yellow]{opt}")
             d = p.get("description", "").replace("\n", " ")
             if d:
-                console.print(f"        [dim]{d[:110]}[/dim]")
+                console.print(f"        [dim]{esc(d[:110])}[/dim]")
 
     if not q:  # list all domains
-        tbl = Table(title="CDP domains", header_style="bold cyan")
-        tbl.add_column("domain"); tbl.add_column("cmds", justify="right")
-        tbl.add_column("events", justify="right")
-        for d in proto:
-            tbl.add_row(d["domain"], str(len(d.get("commands", []))), str(len(d.get("events", []))))
-        console.print(tbl)
-        return
-    if "." in q:
-        dom, name = q.split(".", 1)
-        d = next((x for x in proto if x["domain"] == dom), None)
-        if not d:
-            err.print(f"no domain {dom}"); sys.exit(1)
+        rows = [{"domain": d["domain"], "commands": len(d.get("commands", [])),
+                 "events": len(d.get("events", []))} for d in proto]
+
+        def render():
+            tbl = Table(title="CDP domains", header_style="bold cyan")
+            tbl.add_column("domain"); tbl.add_column("cmds", justify="right")
+            tbl.add_column("events", justify="right")
+            for d in rows:
+                tbl.add_row(d["domain"], str(d["commands"]), str(d["events"]))
+            console.print(tbl)
+
+        return emit(a, rows, render)
+    domain, _, name = q.partition(".")
+    d = next((x for x in proto if x["domain"] == domain), None)
+    if not d:
+        raise UserError(f"no domain {domain} (see: chromectl proto)", "not-found")
+    if name:
         cmd = next((c for c in d.get("commands", []) if c["name"] == name), None)
         ev = next((e for e in d.get("events", []) if e["name"] == name), None)
         item, kind = (cmd, "COMMAND") if cmd else (ev, "EVENT")
         if not item:
-            err.print(f"no command/event {q}"); sys.exit(1)
-        console.print(f"[bold magenta]{kind}[/bold magenta] [bold]{q}[/bold]")
-        if item.get("description"):
-            console.print(f"  [dim]{item['description'].replace(chr(10),' ')[:200]}[/dim]")
-        show_params(item.get("parameters"), "parameters")
-        if kind == "COMMAND":
-            show_params(item.get("returns"), "returns")
-    else:
-        d = next((x for x in proto if x["domain"] == q), None)
-        if not d:
-            err.print(f"no domain {q}"); sys.exit(1)
+            raise UserError(f"no command/event {q} (see: chromectl proto {domain})", "not-found")
+
+        def render():
+            console.print(f"[bold magenta]{kind}[/bold magenta] [bold]{q}[/bold]")
+            if item.get("description"):
+                console.print(f"  [dim]{esc(item['description'].replace(chr(10), ' ')[:200])}[/dim]")
+            show_params(item.get("parameters"), "parameters")
+            if kind == "COMMAND":
+                show_params(item.get("returns"), "returns")
+
+        return emit(a, {"domain": domain, "kind": kind.lower(), **item}, render)
+    commands = [c["name"] for c in d.get("commands", [])]
+    events = [e["name"] for e in d.get("events", [])]
+
+    def render():
         console.print(f"[bold]DOMAIN {q}[/bold]")
-        console.print("  [bold]commands:[/bold] " + ", ".join(c["name"] for c in d.get("commands", [])))
-        console.print("  [bold]events:[/bold]   " + ", ".join(e["name"] for e in d.get("events", [])))
+        console.print("  [bold]commands:[/bold] " + ", ".join(commands))
+        console.print("  [bold]events:[/bold]   " + ", ".join(events))
+
+    return emit(a, {"domain": domain, "commands": commands, "events": events}, render)
 
 
 # --------------------------------------------------------------------------
@@ -2933,7 +3163,8 @@ def cmd_capture(a):
     if a.attach:
         c, t = connect(a.host, a.port, a.attach)
         page_url = t.get("url", "")
-        console.print(f"[cyan]attached to[/cyan] {page_url}")
+        if not a.json:
+            console.print(f"[cyan]attached to[/cyan] {esc(page_url)}")
     else:
         t = _scratch_target(a, "— use `--attach TARGET` to capture one.")
         c = CDP(_target_ws(t))
@@ -3250,6 +3481,14 @@ def _apply_mutations(req, a, session_file=None):
         for existing in [x for x in r["headers"] if x.lower() == k.strip().lower()]:
             del r["headers"][existing]
         r["headers"][k.strip()] = v.strip()
+    if a.body is not None or a.body_file:
+        # The old length and framing describe the old body: the server would cut the new one
+        # short, or wait for the rest. _send_raw adds the right length. A length the user
+        # asked for stays, because a wrong one can be the point of the test.
+        asked = {hv.split(":", 1)[0].strip().lower() for hv in a.set_header or []}
+        for stale in {"content-length", "transfer-encoding"} - asked:
+            for k in [k for k in r["headers"] if k.lower() == stale]:
+                del r["headers"][k]
     if session_file:
         cookie = _cookies_for_url(session_file, r["url"])
         for existing in [x for x in r["headers"] if x.lower() == "cookie"]:
@@ -3495,8 +3734,7 @@ def cmd_seo(a):
         c.close()
 
     if a.json:
-        console.print(JSON(json.dumps(r)))
-        return
+        return emit(a, r)
 
     def status(ok, warn=False):
         return "[green]✓[/green]" if ok else ("[yellow]⚠[/yellow]" if warn else "[red]✗[/red]")
@@ -3838,7 +4076,12 @@ def _auth_load(a):
     if not os.path.exists(a.file):
         raise UserError(f"no such file: {a.file}", "bad-args")
     with open(a.file) as f:
-        state = json.load(f)
+        try:
+            state = json.load(f)
+        except ValueError as e:
+            raise UserError(f"{a.file} is not an `auth save` file: {e}", "bad-args") from None
+    if not isinstance(state, dict):
+        raise UserError(f"{a.file} is not an `auth save` file", "bad-args")
     cookies = state.get("cookies", [])
     c, _ = connect(a.host, a.port, "browser", require_page=False)
     try:
@@ -3846,49 +4089,63 @@ def _auth_load(a):
             c.call("Storage.setCookies", {"cookies": cookies})
     finally:
         c.close()
-    restored, skipped = [], []
+    restored, skipped, tabs, kind = [], [], [], None
     open_docs = _attachable(list_targets(a.host, a.port))
     for o in state.get("origins", []):
-        if not (o.get("localStorage") or o.get("sessionStorage")):
+        areas = {k: {n: str(v) for n, v in (o.get(k) or {}).items()}
+                 for k in ("localStorage", "sessionStorage")}
+        if not any(areas.values()):
             continue
         # Web storage is per-origin and only reachable from a document on it.
         # Prefer a window already sitting on that origin — it saves a round trip,
         # and on a browser with no tab model it is the only way in. Only park a
         # fresh tab when there isn't one.
-        hit = next((t for t in open_docs if _origin_of(t.get("url", "")) == o["origin"]), None)
-        opened = hit is None
-        if opened:
-            try:
-                t = new_target(a.host, a.port, o["origin"] + "/")
-            except UserError as e:
-                # No tab model, so this origin simply cannot be reached. The cookies
-                # already landed, so report the gap instead of throwing all of it away.
-                skipped.append({"origin": o["origin"], "reason": str(e)})
-                continue
-        else:
-            t = hit
-        pc = CDP(_target_ws(t))
+        t = next((t for t in open_docs if _origin_of(t.get("url", "")) == o["origin"]), None)
+        opened, keep = t is None, a.keep_tabs
         try:
-            for area, items in (("localStorage", o.get("localStorage") or {}),
-                                ("sessionStorage", o.get("sessionStorage") or {})):
-                for k, v in items.items():
-                    _storage_eval(pc, f"{area}.setItem({json.dumps(k)},{json.dumps(str(v))})")
+            if opened:
+                t, _state = open_tab(a.host, a.port, o["origin"] + "/")
+            pc = CDP(_target_ws(t))
+            try:
+                # one evaluation, so the page cannot navigate between the check and the writes
+                _storage_eval(pc, f"""(() => {{
+                  if (location.origin !== {json.dumps(o["origin"])})
+                    throw new Error('the site moved to ' + location.origin);
+                  for (const [area, items] of Object.entries({json.dumps(areas)}))
+                    for (const [k, v] of Object.entries(items)) window[area].setItem(k, v);
+                }})()""")
+            finally:
+                pc.close()
             restored.append(o["origin"])
-        except UserError as e:          # origin unreachable (offline/DNS) — cookies still landed
+            # sessionStorage exists only in its own tab: closing that one would undo the restore
+            keep = keep or bool(areas["sessionStorage"])
+            if opened and keep:
+                tabs.append({"origin": o["origin"], "id": t["id"]})
+        except UserError as e:
+            # unreachable, moved, or no tab model (Electron). The cookies already landed,
+            # so report the gap instead of throwing all of it away.
             skipped.append({"origin": o["origin"], "reason": str(e)})
+            kind, keep = kind or e.kind, False
         finally:
-            pc.close()
-            if opened and not a.keep_tabs:   # never close a window we found already open
+            if opened and t and not keep:    # never close a window we found already open
                 close_target(a.host, a.port, t["id"])
 
     def render():
         console.print(f"[green]restored[/green] {len(cookies)} cookies"
                       + (f", storage for {len(restored)} origin(s)" if restored else ""))
-        for s in skipped:
-            console.print(f"[yellow]skipped[/yellow] {s['origin']}: {s['reason']}")
+        for x in tabs:
+            console.print(f"[dim]left open:[/dim] {esc(x['origin'])} [dim]{x['id']} "
+                          f"(sessionStorage exists only in its own tab)[/dim]")
+        for x in skipped:
+            console.print(f"[yellow]skipped[/yellow] {esc(x['origin'])}: {esc(x['reason'])}")
 
-    return emit(a, {"ok": not skipped, "cookies": len(cookies),
-                    "origins": restored, "skipped": skipped}, render)
+    report = {"cookies": len(cookies), "origins": restored, "tabs": tabs, "skipped": skipped}
+    if skipped:
+        if not a.json:
+            render()
+        raise UserError(f"web storage was not restored for "
+                        f"{', '.join(x['origin'] for x in skipped)}", kind, **report)
+    return emit(a, {"ok": True, **report}, render)
 
 
 # --- accessibility tree ----------------------------------------------------
@@ -3993,11 +4250,17 @@ def cmd_intercept(a):
                                 border_style="cyan"))
         started = time.time()
         while True:
-            if a.max and time.time() - started > a.max:
+            # Time is up only once nothing is waiting: Fetch.disable releases every request
+            # still paused, and it would let the blocked ones through. The 5 s are for a
+            # page that never stops asking.
+            spent = time.time() - started
+            over = a.max and spent > a.max
+            if over and spent > a.max + 5:
                 break
-            try:
-                m = c.q.get(timeout=0.3)
-            except queue.Empty:
+            m = c.next(0.1 if over else 0.3)
+            if m is None:
+                if over:
+                    break
                 continue
             if "__error__" in m:
                 break
@@ -4153,7 +4416,7 @@ def cmd_skill(a):
     """
     text = _skill_text()
     if a.action == "print":
-        print(text)
+        emit(a, {"ok": True, "text": text}, lambda: print(text))
         return text
     root = os.path.expanduser(a.dir or SKILL_DEFAULT_DIR)
     dest_dir = os.path.join(root, "chromectl")
@@ -4366,7 +4629,7 @@ def cmd_client(a):
 # argument parsing
 # --------------------------------------------------------------------------
 def build_parser():
-    p = argparse.ArgumentParser(
+    p = Parser(
         prog="chromectl", description="Friendly CLI for the Chrome DevTools Protocol.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("Quick start:")[1] if "Quick start:" in __doc__ else "")
@@ -4547,7 +4810,7 @@ def build_parser():
     sp.add_argument("--timeout", type=float, default=10000)
     sp.set_defaults(fn=cmd_fillform)
 
-    sp = sub.add_parser("perf", help="measure Core Web Vitals (+ optional trace)")
+    sp = sub.add_parser("perf", parents=[jsonopt], help="measure Core Web Vitals (+ optional trace)")
     sp.add_argument("url", nargs="?", help="URL to open+measure (omit with --attach)")
     sp.add_argument("--attach", metavar="TARGET", help="measure an existing tab")
     sp.add_argument("--reload", action="store_true", help="with --attach: reload while measuring")
@@ -4555,7 +4818,7 @@ def build_parser():
     sp.add_argument("--out", help="also save a raw trace (.json) loadable in DevTools Performance")
     sp.set_defaults(fn=cmd_perf)
 
-    sp = sub.add_parser("lighthouse", aliases=["lh"], help="run a Lighthouse audit (needs `npm i -g lighthouse`)")
+    sp = sub.add_parser("lighthouse", aliases=["lh"], parents=[jsonopt], help="run a Lighthouse audit (needs `npm i -g lighthouse`)")
     sp.add_argument("url")
     sp.add_argument("--categories", help="comma list: performance,accessibility,best-practices,seo,pwa")
     sp.add_argument("--preset", choices=["desktop", "mobile"], default="mobile")
@@ -4623,7 +4886,7 @@ def build_parser():
     sp.add_argument("files", nargs="+", help="local file path(s)")
     sp.set_defaults(fn=cmd_upload)
 
-    sp = sub.add_parser("dialog", help="auto-accept/dismiss JS dialogs (holds session)")
+    sp = sub.add_parser("dialog", parents=[jsonopt], help="auto-accept/dismiss JS dialogs (holds session)")
     target_arg(sp)
     g = sp.add_mutually_exclusive_group()
     g.add_argument("--accept", action="store_true", default=True)
@@ -4713,7 +4976,7 @@ def build_parser():
     sp.add_argument("--force", action="store_true", help="overwrite an existing skill")
     sp.set_defaults(fn=cmd_skill)
 
-    sp = sub.add_parser("raw", aliases=["cmd"], help="send a raw CDP command")
+    sp = sub.add_parser("raw", aliases=["cmd"], parents=[jsonopt], help="send a raw CDP command")
     target_arg(sp); sp.add_argument("method"); sp.add_argument("params", nargs="?",
                                                                help="params as JSON")
     sp.set_defaults(fn=cmd_raw)
@@ -4721,7 +4984,7 @@ def build_parser():
     sp = sub.add_parser("repl", help="interactive CDP prompt for a target")
     target_arg(sp); sp.set_defaults(fn=cmd_repl)
 
-    sp = sub.add_parser("proto", help="look up protocol domains/commands/events")
+    sp = sub.add_parser("proto", parents=[jsonopt], help="look up protocol domains/commands/events")
     sp.add_argument("query", nargs="?", help="Domain | Domain.command | Domain.event")
     sp.set_defaults(fn=cmd_proto)
 
@@ -4847,17 +5110,57 @@ def build_parser():
     return p
 
 
-def die(args, kind, message, hint=""):
-    """Report a fatal error the way the caller asked for it, then exit 1.
+def die(args, kind, message, hint="", extra=None, code=1):
+    """Report a fatal error the way the caller asked for it, then exit non-zero.
 
     With --json the error is a JSON object on stdout, so an agent parsing stdout
     gets a value either way instead of an empty string plus red prose on stderr.
     """
     if getattr(args, "json", False):
-        out_json({"ok": False, "error": {"kind": kind, "message": str(message)}})
+        out_json(_error_payload(kind, message, extra))
     else:
-        err.print(f"{kind}: {message}" + (f"\n{hint}" if hint else ""))
-    sys.exit(1)
+        err.print(esc(f"{kind}: {message}" + (f"\n{hint}" if hint else "")))
+    sys.exit(code)
+
+
+def _error_payload(kind, message, extra=None):
+    return {"ok": False, **(extra or {}), "error": {"kind": kind, "message": str(message)}}
+
+
+def _error_kind(e):
+    """The one mapping from an exception to an `error.kind`, for commands and `run` steps."""
+    if isinstance(e, (UserError, dom.DomError)):
+        return e.kind
+    if isinstance(e, CDPTimeout):
+        return "timeout"
+    if isinstance(e, CDPError):
+        return "cdp"
+    if isinstance(e, (OSError, websocket.WebSocketException)):
+        return "connection"
+    return "error"
+
+
+def _error_text(e):
+    """str(e), plus the type for an exception nobody planned for."""
+    return f"{type(e).__name__}: {e}" if _error_kind(e) == "error" and not isinstance(e, UserError) \
+        else str(e)
+
+
+class Parser(argparse.ArgumentParser):
+    """argparse, except that a bad command line is an exception rather than an exit, so
+    --json, the daemon and `run` can each report it in their own way."""
+
+    def error(self, message):
+        raise UsageError(message, self.format_usage())
+
+
+def parse_argv(argv, parser=None):
+    """Parse a full command line. On a mistake: report it (as JSON if asked) and exit 2."""
+    try:
+        return (parser or build_parser()).parse_args(argv)
+    except UsageError as e:
+        wants_json = argparse.Namespace(json="--json" in argv)
+        die(wants_json, e.kind, e, hint=e.usage.strip(), code=2)
 
 
 def dispatch(args):
@@ -4878,19 +5181,22 @@ def dispatch(args):
         die(args, "bad-args", "capture needs a URL or --attach TARGET")
     try:
         args.fn(args)
-    except UserError as e:
-        die(args, e.kind, e)
-    except (ConnectionError, OSError) as e:
-        die(args, "connection", e,
-            f"(is Chrome running with --remote-debugging-port={args.port}?)")
-    except (CDPError, TimeoutError) as e:
-        die(args, "cdp", e)
-    except dom.DomError as e:              # safety net: every command stays --json-clean
-        die(args, e.kind, e)
+    except (KeyboardInterrupt, SystemExit):
+        raise
+    except Exception as e:
+        kind = _error_kind(e)
+        if kind == "error" and not isinstance(e, UserError):   # a bug in chromectl: keep the evidence
+            if not getattr(args, "json", False):
+                raise
+            import traceback
+            traceback.print_exc()
+        hint = (f"(is Chrome running with --remote-debugging-port={args.port}?)"
+                if kind == "connection" else "")
+        die(args, kind, _error_text(e), hint, getattr(e, "extra", None))
 
 
 def main():
-    args = build_parser().parse_args()
+    args = parse_argv(sys.argv[1:])
     # Route to a running daemon when asked (--daemon / CHROMECTL_DAEMON), unless
     # this is a streaming/process-management command that must run locally.
     if getattr(args, "daemon", False) or os.environ.get("CHROMECTL_DAEMON"):
