@@ -199,6 +199,16 @@ them. `expand` also fails on items below the fold (V), flat `aria-level` trees, 
 Size: S = a few lines, M = one focused change, L = a design change. Items with a page in `2026-12-27-gap-repros/` are done
 when that repro passes as a test. A4, A9, B6 and E7 have no local page yet and need one, or a check on the live site.
 
+**Status, 2026-12-29:** All phases are done. Every finding has at least one test and no expected failure is left in
+`tests/test_gaps.py`. Decisions, CDP facts and contracts of phases 2 to 5 are in `2026-12-28-gap-phase-2-5-contracts.md`.
+Checked on live sites as well: verified `fill` in Monaco 0.52; shadow DOM in UI5 and Shoelace; trees in Element Plus; drag in
+SortableJS and with native drag and drop; double-click and scroll in AG Grid; nested card fields of Stripe Elements; TinyMCE in an
+iframe; a frameset; W3Schools' result frame. The findings and tables of this document describe the state before the work.
+
+What stays as it is: `capture` has no body for a `fetch` whose answer the page never reads (Chrome keeps none). `eval`, `html`,
+`seo` and `a11y` look at the page only, not into its frames. `snapshot` of very large pages takes seconds inside Chrome itself
+(CNN 4 s, a long MDN page 5 s).
+
 **Status, 2026-12-28:** Phases 0 and 1 are done. Every finding marked V has a test in `tests/test_gaps.py`, and so do
 B6 and E7; the ones still open are strict `xfail`s. A9 and D5 (both L) have no test yet; they need one before their
 fix. Checked on live sites instead of a local page: A4 (saucedemo.com, 6 of 6 clicks arrive with the fix, 0 of 6

@@ -59,10 +59,12 @@ install` once to add the native `chromectl`.)
 - `fill` reads the field back: `actual`, `verified`, and kind `mismatch` when the field holds something else.
 - `click`: `matched` (how many elements fitted), `hit` (the one used), `navigated`, `opened` (new tabs as
   `{id, url}`) and `dialog` (alerts it answered: dismissed unless you pass `--on-dialog accept`).
-- `read`: `source` is `article`, `main` or `page`, with a `hint` when it had to fall back to the whole page.
+- `read`: `source` is `article`, `main`, `page` or `frame`, with a `hint` when it had to fall back to the whole page.
 - `perf`: `null` means not measured, not 0.
 - `snapshot`: check `truncated` (then `--max 0` or a `--role`/`--name` lookup) and `warnings`:
-  a `canvas` needs `screenshot`; a `frame` with a `target` id can be used as a tab of its own.
+  a `canvas` needs `screenshot`; a `frame` listed there could not be read.
+- Frames are included everywhere (locators, waits, `snapshot`, `text`, `read`, `links`, `extract`), also those of other sites:
+  `hit.frame` and an element's `frame` name them, `--frame STR` (URL, name or id) restricts a command to them.
 
 ## Reading a page
 

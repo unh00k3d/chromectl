@@ -174,7 +174,8 @@ def text_frames(pg, frame_sub=None):
     if len(frames) == 1:
         return combine_text([collect_text(frames[0])]), None
     main_part = collect_text(frames[0]) or {}
-    sections = [main_part.get("text") or ""]
+    main_text = main_part.get("text") or ""
+    sections = [main_text] if main_text else []
     infos = []
     for f in frames[1:]:
         part = _safe(collect_text, f, {})
@@ -184,7 +185,8 @@ def text_frames(pg, frame_sub=None):
         except Exception:
             url = f.display_url()
         infos.append({"url": url, "chars": len(t)})
-        sections.append(f"--- frame: {url} ---\n{t}")
+        if t:
+            sections.append(f"--- frame: {url} ---\n{t}")
     return "\n".join(sections), infos
 
 

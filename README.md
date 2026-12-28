@@ -245,6 +245,7 @@ chromectl click example --role button --name "Sign in"    # click by ARIA role +
 chromectl click example --ref 3                           # click element #3 from last snapshot
 chromectl click example --text "Add to cart"              # click by visible text
 chromectl click example --selector "sl-input >>> input"   # >>> steps into a shadow root
+chromectl click example --text Pay --frame checkout       # frames are searched anyway; --frame picks one
 chromectl click example --at 640,400                      # a point of a plain screenshot (canvas…)
 chromectl click example --text Delete --on-dialog accept  # answer the confirm() it raises
 chromectl fill example "ada@x.com" --selector "#email" --enter   # fill + submit (auto-waits)
@@ -362,7 +363,9 @@ returns the same elements inline. Locate an element by any of: `--ref`, `--selec
 `--text`, or `--role`+`--name`; or act on a point with `--at X,Y`.
 
 When several elements fit, an exact match wins over a substring and a visible one over a hidden
-one; the result says how many there were (`matched`) and which one was used (`hit`).
+one; the result says how many there were (`matched`) and which one was used (`hit`). Iframes are
+searched after the page itself, also those of other sites, which Chrome runs in processes of their
+own; `hit.frame` says when the element was in one.
 `fill` reads the field back and fails with `mismatch` when it holds something else.
 JavaScript dialogs are answered (dismissed, unless `--on-dialog accept`) and reported in the
 result, as are the tabs a click opened and whether it navigated.

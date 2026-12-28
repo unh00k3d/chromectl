@@ -123,6 +123,22 @@ widgets and delegated handlers rather than native tags. The reliable loop:
   `screenshot` (CSS pixels). Use it for a canvas, or for what you can only see. `hit` says what is there.
 - `obscured by <div#modal>` in a timeout means that something covers the element: deal with that first.
 
+## Frames
+
+Frames need no special handling, also when they come from another site (payment fields, embedded editors, help systems):
+
+- **Locators and waits** search the page first, then its frames in document order. `hit.frame` is the URL of the
+  frame that had the element. `wait --gone` succeeds only when no frame shows it any more.
+- **`snapshot`** lists the elements of frames after those of the page, with `frame` (URL) and `frameId`; `--ref N` works on them.
+- **`--frame STR`** restricts a command to frames whose URL, name or id contains STR:
+  `click example --text Pay --frame checkout`, `text example --frame help`, `scroll example --to bottom --frame terms`.
+  No such frame is an error that lists the ones there are.
+- **`text`** adds each frame under a line `--- frame: URL ---` (and `frames: [{url, chars}]` in JSON); `links` and `extract`
+  add theirs after the page's; `read` appends larger frames, or shows the frame alone (`source: "frame"`) when the page itself is
+  only a shell around it.
+- Hidden and tiny frames (tracking) are left out. `eval` runs in the page; for a frame from another site, pass its `frameId`
+  as the target: `eval FRAMEID "document.title"`.
+
 ## Scrolling, dragging and other mouse actions
 
 ```bash
@@ -160,7 +176,7 @@ chromectl drag example --text "Card A" --to-text "Done"  # also --to X,Y, --by D
   accepted) and reported: `"dialog": [{"type": "confirm", "message": "Delete?", "action": "dismissed"}]`.
   To say yes: `click … --on-dialog accept`, and `--dialog-text "Ada"` for a prompt. On `run`, these
   options apply to every step. (`eval` reports dialogs on stderr, since its output is the value.)
-- `click` says whether the page `navigated`, and lists the tabs it `opened` as `{id, url}`: go on with that id.
+- `click` says whether the page itself (not a frame in it) `navigated`, and lists the tabs it `opened` as `{id, url}`: go on with that id.
 - A tab blocked by a dialog that opened while nothing was attached fails with `timeout` and the way
   out: `goto URL` or `reload` recover it.
 
@@ -264,12 +280,11 @@ mode and its result is captured:
   the first `=` outside brackets and quotes, so `--set 'input[name=q]=hi'` works.
 - **`snapshot`** has `total` and `truncated`: it lists 200 elements by default, those in view
   first; `--max 0` lists all. `warnings` names what it cannot read: a large `canvas` (use
-  `screenshot`), or a `frame` from another site, with its `target` id when `list` has one
-  (`snapshot ID` and `click ID …` work on it).
+  `screenshot`), or a `frame` it could not attach to.
 - **`auth load`** has `origins` (restored), `tabs` and, when something could not be restored,
   `ok: false` with the origins it skipped. A tab is left open for an origin that has
   sessionStorage, because that storage lives and dies with its tab.
-- **`read`** has `source`: `article`, `main` or `page`. It falls back to the whole page, with a `hint`,
+- **`read`** has `source`: `article`, `main`, `page` or `frame`. It falls back to the whole page, with a `hint`,
   when picking the main content would have dropped most of it. `text`, `links`, `extract`, `read`,
   `html` and `seo` include open shadow roots (`html` writes them as `<template shadowrootmode>`).
 - **`screenshot`** is in CSS pixels, so its coordinates fit `--at`; `--full` takes very tall pages whole and

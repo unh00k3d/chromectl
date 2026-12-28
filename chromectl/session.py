@@ -530,6 +530,11 @@ class CDP:
                     self._nav = True
                     self._cond.notify_all()
         elif method in ("Page.navigatedWithinDocument", "Page.frameRequestedNavigation"):
+            p = m.get("params") or {}
+            if self.target_id and p.get("frameId") != self.target_id:
+                return                  # an iframe of the page went somewhere, not the page
+            if p.get("disposition", "currentTab") != "currentTab":
+                return
             with self._cond:
                 self._nav = True
                 self._cond.notify_all()

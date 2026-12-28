@@ -676,3 +676,15 @@ def test_click_waits_for_the_frame_itself(jcli, page):
             document.body.prepend(f); }, 1200), 1""")
         got, rc = jcli("click", tid, "--selector", "#fsave", "--frame", "late", "--timeout", "8s")
         assert rc == 0 and got["hit"]["name"] == "Save", got
+
+
+@pytest.mark.parametrize("host", ["127.0.0.1", "localhost"])
+def test_navigated_is_about_the_page_not_a_frame(jcli, page, host):
+    with page(f"/frame_scaled.html?host={host}&scale=1") as tid:
+        value(jcli, tid, "document.querySelector('p').innerHTML = '<a id=in href=#x>in page</a>'")
+        for sel in ("#fhash", "#fnav"):
+            got, rc = jcli("click", tid, "--selector", sel, "--frame", "frame_inner")
+            assert rc == 0 and got["navigated"] is False, (sel, got)
+        assert jcli("wait", tid, "--text", "Framed Help Article", "--timeout", "4s")[1] == 0
+        got, rc = jcli("click", tid, "--selector", "#in")
+        assert rc == 0 and got["navigated"] is True, got
