@@ -1,0 +1,15 @@
+<!doctype html>
+<title>dialogs</title>
+<input id="out">
+<input id="ty" oninput="if (this.value === 'z') alert('typed')">
+<input id="fill" onchange="alert('changed')">
+<input id="key" onkeydown="if (event.key === 'Enter') alert('enter')">
+<button id="alert" onclick="alert('hello')">Alert</button>
+<button id="confirm" onclick="document.title = confirm('ok?') ? 'yes' : 'no'">Confirm</button>
+<button id="prompt" onclick="document.getElementById('out').value = prompt('name?') || ''">Prompt</button>
+<button id="popup" onclick="window.open('session_popup.html')">Popup</button>
+<a id="nav" href="session_popup.html">Go</a>
+<button id="same" onclick="history.pushState({}, '', '?same=1'); document.title = 'same'">Same</button>
+<button id="plain" onclick="document.title = 'plain'">Plain</button>
+<button id="busy" onclick="const t = Date.now(); while (Date.now() - t < 3000);">Busy</button>
+<div id="hov" style="width:80px;height:24px;background:#eee" onmouseover="alert('hov')">Hover</div>

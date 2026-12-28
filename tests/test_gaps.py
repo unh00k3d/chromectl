@@ -291,7 +291,6 @@ def test_c1_a_background_tab_can_be_driven_through_the_daemon(chrome, state_env,
         cx("daemon", "stop")
 
 
-@gap("C2", 3)
 def test_c2_an_alert_does_not_wedge_the_tab(jcli, tab, repros):
     tid = tab(f"{repros}/form-fields-alert-popup.html")
     got, _ = jcli("click", tid, "--selector", "#a", timeout=8)
@@ -328,7 +327,6 @@ def test_c4_wait_gone_sees_text_inside_a_frame(jcli, tab, repros):
     assert rc == 1 and got["error"]["kind"] == "timeout", got
 
 
-@gap("C5", 3)
 def test_c5_a_click_reports_the_tab_it_opened(jcli, cli, tab, repros):
     tid = tab(f"{repros}/form-fields-alert-popup.html")
     before = _pages(jcli)
@@ -850,7 +848,6 @@ def test_f6_an_unreachable_origin_fails_the_command(jcli, tmp_path):
     assert rc == 1 and got["ok"] is False and got["skipped"][0]["origin"] == origin, got
 
 
-@gap("F7", "none yet")
 def test_f7_goto_timeout_limits_the_whole_command(jcli, tab, traffic):
     tid = tab(f"{traffic.base}/burst")
     started = time.time()

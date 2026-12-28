@@ -169,6 +169,8 @@ class Page:
 
     # -- plumbing --
     def enable(self, domain):
+        if domain == "Page" and getattr(self.c, "_page_enabled", False):
+            return                      # the connection keeps Page enabled for its whole life
         if domain not in self._enabled:
             self.c.call(f"{domain}.enable")
             self._enabled.append(domain)
@@ -180,13 +182,15 @@ class Page:
         if getattr(self.c, "_pooled", False):
             self._enabled = []
         for d in reversed(self._enabled):
+            if d == "Page":
+                continue                # dialogs/nav events must survive this command
             try:
-                self.c.call(f"{d}.disable", timeout=5)
+                self.c.call(f"{d}.disable", timeout=0.5)
             except Exception:
                 pass
         self._enabled = []
         try:
-            self.c.call("Runtime.releaseObjectGroup", {"objectGroup": WORLD}, timeout=5)
+            self.c.call("Runtime.releaseObjectGroup", {"objectGroup": WORLD}, timeout=0.5)
         except Exception:
             pass
 
@@ -261,7 +265,9 @@ class Page:
     def events(self, until):
         """Yield CDP events until `until` (a time.time() deadline)."""
         while self.c.buf:
-            yield self.c.buf.pop(0)
+            m = self.c.buf.pop(0)
+            if not m.get("sessionId"):
+                yield m
         while time.time() < until:
             try:
                 m = self.c.q.get(timeout=max(0.02, min(0.2, until - time.time())))
@@ -270,6 +276,8 @@ class Page:
                 continue
             if "__error__" in m:
                 raise ConnectionError(m["__error__"])
+            if m.get("sessionId"):
+                continue
             yield m
 
 

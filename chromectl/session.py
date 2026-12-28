@@ -1,0 +1,383 @@
+"""CDP connection and session-level event handling.
+
+A connection owns one target (or a pooled one across `run`/daemon steps) and a background
+reader thread that observes the events a session must never miss — JavaScript dialogs,
+new tabs it opened, and main-frame navigation — before queueing anything for the command.
+Everything that must not wait (answering a dialog, arming target discovery) is sent from
+the reader or a timer with `send()`/`notify()`, never `call()`: a nested `call()` would
+swallow the reply of whatever call the command itself is waiting on.
+"""
+import json
+import queue
+import threading
+import time
+
+import websocket
+
+
+class CDPError(RuntimeError):
+    pass
+
+
+class CDPTimeout(TimeoutError):
+    """The browser took a command and never answered it.
+
+    Its own class because a socket that cannot connect raises TimeoutError too, and
+    that one means "nothing is there" while this one means "the page is stuck"."""
+
+
+def events(c, deadline=None, poll=0.2):
+    """Yield messages for `c`, buffered events first, then the live queue.
+
+    Messages carrying a `sessionId` belong to an attached child session and are ignored
+    here. With `deadline` (a time.time() value) it stops at the deadline and yields None
+    on an idle tick; buffered messages are drained even if the deadline has passed.
+    """
+    while True:
+        if c.buf:
+            m = c.buf.pop(0)
+        else:
+            if deadline is not None and time.time() >= deadline:
+                return
+            wait = poll if deadline is None else max(0.0, min(poll, deadline - time.time()))
+            try:
+                m = c.q.get(timeout=wait)
+            except queue.Empty:
+                if deadline is not None and time.time() >= deadline:
+                    return
+                yield None
+                continue
+        if isinstance(m, dict) and "__error__" in m:
+            raise ConnectionError(m["__error__"])
+        if isinstance(m, dict) and m.get("sessionId"):
+            continue
+        yield m
+
+
+class CDP:
+    DIALOG_GRACE = 0.3        # let a `dialog` command in another process answer first
+    PAGE_READY_WAIT = 1.5     # how long a healthy tab takes to answer Page.enable
+
+    def __init__(self, ws_url, timeout=30):
+        # suppress_origin: modern Chrome rejects DevTools WS connections that carry
+        # a disallowed Origin header (a security fix against websites hitting the port).
+        # Sending no Origin (like curl/node do) is accepted.
+        self.conn = websocket.create_connection(
+            ws_url, max_size=None, timeout=timeout, enable_multithread=True,
+            suppress_origin=True,
+        )
+        self.conn.settimeout(None)
+        self._id = 0
+        self._lock = threading.Lock()
+        self._send_lock = threading.Lock()
+        self.q = queue.Queue()
+        self.buf = []          # stray events seen while waiting on a call()
+        self._alive = True
+        self.deadline = None   # when set, call() never waits past this time.time()
+        self.target_id = None
+        self._pooled = False
+        self._idle = False
+        self._untracked = set()       # request ids whose replies are dropped
+        self._reply_hooks = {}        # request id -> callable(reply)
+        self._cond = threading.Condition()
+        self._dialogs = []            # completed dialog records since last report
+        self._pending = None          # the dialog currently showing, if any
+        self._opened = []             # tabs opened by this page since last report
+        self._window_opens = []       # Page.windowOpen urls awaiting Target.targetCreated
+        self._nav = False             # main-frame navigation since the last command
+        self._dialog_policy = None    # None = delayed default; else "accept"/"dismiss"
+        self._dialog_text = None
+        self._page_enabled = False
+        self._page_ready = threading.Event()
+        self._discover_armed = False
+        threading.Thread(target=self._reader, daemon=True).start()
+
+    # ------------------------------------------------------------------ plumbing --
+    def _reader(self):
+        try:
+            while self._alive:
+                data = self.conn.recv()
+                if not data:
+                    continue
+                if isinstance(data, bytes):
+                    data = data.decode("utf-8", "replace")
+                m = json.loads(data)
+                try:
+                    self._observe(m)
+                except Exception:
+                    pass
+                mid = m.get("id")
+                if mid is not None:
+                    with self._lock:
+                        hook = self._reply_hooks.pop(mid, None)
+                        dropped = mid in self._untracked
+                        if dropped:
+                            self._untracked.discard(mid)
+                    if hook is not None:
+                        try:
+                            hook(m)
+                        except Exception:
+                            pass
+                        continue
+                    if dropped:
+                        continue
+                if not self._idle:
+                    self.q.put(m)
+        except Exception as e:
+            if self._alive:
+                self.q.put({"__error__": str(e)})
+
+    def _command(self, method, params=None, session_id=None, on_reply=None, drop_reply=False):
+        with self._lock:
+            self._id += 1
+            mid = self._id
+            if on_reply is not None:
+                self._reply_hooks[mid] = on_reply
+            elif drop_reply:
+                self._untracked.add(mid)
+        msg = {"id": mid, "method": method, "params": params or {}}
+        if session_id:
+            msg["sessionId"] = session_id
+        with self._send_lock:
+            self.conn.send(json.dumps(msg))
+        return mid
+
+    def send(self, method, params=None, session_id=None):
+        """Fire a command without waiting; returns its id."""
+        return self._command(method, params, session_id)
+
+    def notify(self, method, params=None, session_id=None, on_reply=None):
+        """Fire a command nobody waits on; its reply is dropped (or handed to `on_reply`)."""
+        return self._command(method, params, session_id, on_reply=on_reply,
+                             drop_reply=on_reply is None)
+
+    def call(self, method, params=None, session_id=None, timeout=30):
+        """Send a command and wait for its matching reply (never past `self.deadline`)."""
+        mid = self.send(method, params, session_id)
+        end = time.time() + timeout
+        if self.deadline is not None:
+            end = min(end, self.deadline)
+        while True:
+            remain = end - time.time()
+            if remain <= 0:
+                break
+            try:
+                m = self.q.get(timeout=remain)
+            except queue.Empty:
+                break
+            if "__error__" in m:
+                raise ConnectionError(m["__error__"])
+            if m.get("id") == mid:
+                if "error" in m:
+                    raise CDPError(m["error"].get("message", str(m["error"])))
+                return m.get("result", {})
+            self.buf.append(m)          # keep events for later consumers
+        raise CDPTimeout(f"{method} timed out after {timeout:g}s — the page may be busy, or "
+                         f"blocked by a JavaScript dialog (recover with `chromectl goto URL` "
+                         f"or `chromectl reload`)")
+
+    def next(self, timeout):
+        """The next event, or None after `timeout` seconds.
+
+        call() sets aside whatever arrives while it waits for its reply, so a loop that
+        makes calls and reads only `q` never sees those events. Read through here."""
+        if self.buf:
+            return self.buf.pop(0)
+        try:
+            return self.q.get(timeout=timeout)
+        except queue.Empty:
+            return None
+
+    def close(self):
+        # Never leave a dialog showing on the tab.
+        try:
+            self._resolve_dialog()
+        except Exception:
+            pass
+        if self._pooled:
+            self._idle = True
+            return
+        self._alive = False
+        try:
+            self.conn.close()
+        except Exception:
+            pass
+
+    # ----------------------------------------------------------- session events --
+    def attach_page(self):
+        """Observe Page events and emulate focus without waiting for either to answer.
+
+        Page must stay enabled for the life of the connection, and on a tab wedged by a
+        dialog Page.enable never returns; goto/reload rely on this being fire-and-forget.
+        """
+        self._page_enabled = True
+        self.notify("Page.enable", on_reply=lambda _m: self._page_ready.set())
+        self.notify("Emulation.setFocusEmulationEnabled", {"enabled": True})
+
+        def armed(_m):
+            with self._cond:
+                self._discover_armed = True
+                self._cond.notify_all()
+
+        self.notify("Target.setDiscoverTargets", {"discover": True}, on_reply=armed)
+
+    def wait_page_ready(self, timeout=None):
+        """False when Page.enable did not answer in time (the tab is wedged or busy)."""
+        if not self._page_enabled:
+            return True
+        return self._page_ready.wait(self.PAGE_READY_WAIT if timeout is None else timeout)
+
+    def begin_command(self):
+        """Start a command: a click's `navigated` describes this command only."""
+        with self._cond:
+            self._nav = False
+            self._cond.notify_all()
+
+    def set_dialog_policy(self, on_dialog=None, text=None):
+        """`--on-dialog accept|dismiss` + prompt text; None means the 300 ms default."""
+        if on_dialog is None and text is not None:
+            on_dialog = "accept"
+        pending = None
+        with self._cond:
+            self._dialog_policy = on_dialog
+            self._dialog_text = text
+            if on_dialog is not None and self._pending is not None:
+                pending = self._pending
+        if pending is not None:
+            self._answer_dialog(pending)
+
+    def dialogs(self):
+        """Snapshot of every completed dialog record seen on this connection."""
+        with self._cond:
+            return list(self._dialogs)
+
+    def take_observations(self, wait_open=0.0, dialog_wait=1.0):
+        """Dialogs/opened tabs/navigation observed since the last report, and clear them."""
+        end = time.time() + dialog_wait
+        with self._cond:
+            while self._pending is not None:
+                remain = end - time.time()
+                if remain <= 0:
+                    break
+                self._cond.wait(remain)
+            if wait_open and self._window_opens:
+                open_end = time.time() + wait_open
+                while self._window_opens:
+                    remain = open_end - time.time()
+                    if remain <= 0:
+                        break
+                    self._cond.wait(remain)
+                self._window_opens.clear()
+            out = {"dialogs": list(self._dialogs), "opened": list(self._opened),
+                   "navigated": self._nav}
+            self._dialogs.clear()
+            self._opened.clear()
+            self._nav = False
+        return out
+
+    # ----------------------------------------------------------- event observers --
+    def _observe(self, m):
+        method = m.get("method")
+        if not method or m.get("sessionId"):
+            return
+        if method == "Page.javascriptDialogOpening":
+            self._on_dialog_opening(m.get("params") or {})
+        elif method == "Page.javascriptDialogClosed":
+            self._on_dialog_closed(m.get("params") or {})
+        elif method == "Target.targetCreated":
+            ti = (m.get("params") or {}).get("targetInfo") or {}
+            if self.target_id and ti.get("openerId") == self.target_id:
+                url = ""
+                with self._cond:
+                    if self._discover_armed:
+                        if self._window_opens:
+                            url = self._window_opens.pop(0)
+                        url = url or ti.get("url", "")
+                        self._opened.append({"id": ti.get("targetId", ""), "url": url})
+                        self._cond.notify_all()
+        elif method == "Page.windowOpen":
+            p = m.get("params") or {}
+            with self._cond:
+                self._window_opens.append(p.get("url", ""))
+                self._cond.notify_all()
+        elif method == "Page.frameNavigated":
+            frame = (m.get("params") or {}).get("frame") or {}
+            if not frame.get("parentId"):
+                with self._cond:
+                    self._nav = True
+                    self._cond.notify_all()
+        elif method in ("Page.navigatedWithinDocument", "Page.frameRequestedNavigation"):
+            with self._cond:
+                self._nav = True
+                self._cond.notify_all()
+
+    def _on_dialog_opening(self, p):
+        rec = {"type": p.get("type"), "message": p.get("message", ""),
+               "answered": False, "timer": None}
+        with self._cond:
+            self._pending = rec
+            explicit = self._dialog_policy is not None
+            self._cond.notify_all()
+        if explicit:
+            self._answer_dialog(rec)
+            return
+        timer = threading.Timer(self.DIALOG_GRACE, self._answer_dialog, args=(rec,))
+        timer.daemon = True
+        with self._cond:
+            if self._pending is rec and not rec["answered"]:
+                rec["timer"] = timer
+                timer.start()
+
+    def _answer_dialog(self, rec):
+        send = None
+        timer = None
+        with self._cond:
+            timer = rec.get("timer")
+            if self._pending is rec and not rec.get("answered"):
+                rec["answered"] = True
+                if self._dialog_policy is not None:
+                    accept = self._dialog_policy == "accept"
+                else:
+                    accept = rec.get("type") == "beforeunload"
+                send = {"accept": bool(accept), "promptText": self._dialog_text or ""}
+        if timer is not None:
+            timer.cancel()
+        if send is not None:
+            try:
+                self.notify("Page.handleJavaScriptDialog", send)
+            except Exception:
+                pass
+
+    def _on_dialog_closed(self, p):
+        timer = None
+        out = None
+        with self._cond:
+            rec = self._pending
+            if rec is None:
+                return
+            self._pending = None
+            timer = rec.get("timer")
+            rec["timer"] = None
+            out = {"type": rec["type"], "message": rec["message"],
+                   "action": "accepted" if p.get("result") else "dismissed",
+                   "by": "policy" if rec.get("answered") else "other"}
+            if rec["type"] == "prompt":
+                out["text"] = p.get("userInput", "")
+            self._dialogs.append(out)
+            self._cond.notify_all()
+        if timer is not None:
+            timer.cancel()
+
+    def _resolve_dialog(self, wait=1.0):
+        with self._cond:
+            rec = self._pending
+        if rec is None:
+            return
+        self._answer_dialog(rec)
+        end = time.time() + wait
+        with self._cond:
+            while self._pending is not None:
+                remain = end - time.time()
+                if remain <= 0:
+                    break
+                self._cond.wait(remain)
