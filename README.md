@@ -244,6 +244,9 @@ chromectl snapshot example                                # list interactive ele
 chromectl click example --role button --name "Sign in"    # click by ARIA role + name
 chromectl click example --ref 3                           # click element #3 from last snapshot
 chromectl click example --text "Add to cart"              # click by visible text
+chromectl click example --selector "sl-input >>> input"   # >>> steps into a shadow root
+chromectl click example --at 640,400                      # a point of a plain screenshot (canvas…)
+chromectl click example --text Delete --on-dialog accept  # answer the confirm() it raises
 chromectl fill example "ada@x.com" --selector "#email" --enter   # fill + submit (auto-waits)
 chromectl hover example --selector ".menu"                # hover (reveals submenus)
 
@@ -256,6 +259,7 @@ chromectl emulate example --color dark --shot dark.png   # dark mode
 chromectl emulate example --geo 48.85,2.35 --throttle slow-3g --hold   # geo + network (held)
 chromectl type example "hello" --selector "#search" --enter   # type into a field
 chromectl press example Enter                              # press key(s): Enter/Tab/ArrowDown/a…
+chromectl press example Mod+A Backspace                    # combinations (Mod = Cmd on macOS, else Ctrl)
 chromectl upload example ./photo.png --selector "#file"   # set a file <input>
 chromectl dialog example --accept --text "Ada"            # auto-answer alert/confirm/prompt
 chromectl heap example --out heap.heapsnapshot            # V8 heap snapshot (DevTools ▸ Memory)
@@ -347,9 +351,16 @@ page cannot see, and it never writes to the page's DOM. `snapshot` reads the acc
 elements with no role), and saves its refs to `~/.chromectl/snaps/<instance>-<tab-id>.json`
 so `--ref N` works in a later, separate command — per instance and per tab, so another
 caller never clobbers your refs (`--no-save` lists without saving), and never in your
-working directory. A ref remembers its node and its role+name, so it survives re-renders. `snapshot --json`
+working directory. A ref remembers its node and its role+name: it survives re-renders, and it
+refuses to act once that element is gone or is called something else. `snapshot --json`
 returns the same elements inline. Locate an element by any of: `--ref`, `--selector`,
-`--text`, or `--role`+`--name`.
+`--text`, or `--role`+`--name`; or act on a point with `--at X,Y`.
+
+When several elements fit, an exact match wins over a substring and a visible one over a hidden
+one; the result says how many there were (`matched`) and which one was used (`hit`).
+`fill` reads the field back and fails with `mismatch` when it holds something else.
+JavaScript dialogs are answered (dismissed, unless `--on-dialog accept`) and reported in the
+result, as are the tabs a click opened and whether it navigated.
 
 ### `--json` everywhere (the agent contract)
 
@@ -423,7 +434,8 @@ events → for capture: `Network.enable` **before** navigating, correlate events
 the `*ExtraInfo` events for the real cookies/headers, and reconstruct raw HTTP.
 
 A background thread reads frames into a queue so `call()` (request/response) and
-the capture/console/watch loops (event streams) share one connection cleanly.
+the capture/console/watch loops (event streams) share one connection cleanly. The same
+thread answers dialogs, which would otherwise block the call that raised them.
 
 **Gotcha baked in:** `websocket-client` sends an `Origin` header by default, which
 modern Chrome rejects on the debug port. `chromectl` sets `suppress_origin=True` so
@@ -447,7 +459,10 @@ to skip them on purpose. `tests/test_gaps.py` holds the findings of
 
 ## Layout
 - `chromectl/cli.py` — the CLI.
+- `chromectl/session.py` — the CDP connection: reader thread, dialogs, opened tabs, deadlines.
 - `chromectl/dom.py` — the element engine (locators, actionability, real input, AX snapshot).
+- `chromectl/reading.py` — page text, Markdown, links and fields, through open shadow roots.
+- `chromectl/png.py` — joins the tiles of a full-page screenshot.
 - `chromectl/SKILL.md` — the agent skill, installed by `chromectl skill install`.
 - `chromectl/protocol.json` — bundled CDP schema used by `chromectl proto`/`cheat` (falls back to live).
 - `chromectl/proxyrelay.py` — the local relay that adds proxy credentials upstream.

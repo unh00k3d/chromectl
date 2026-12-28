@@ -101,11 +101,50 @@ widgets and delegated handlers rather than native tags. The reliable loop:
    `treeitem "Reports" [collapsed]`: click it to open it.
 3. **Act by role or text**, which re-resolves on every call:
    `click --role treeitem --name "Reports"`, `click --text "Save"`. `--ref N` survives
-   re-renders too, and fails with "run `snapshot` again" once its element is gone.
+   re-renders too, and fails with "run `snapshot` again" once its element is gone or has
+   another name (a "Follow" button that now says "Unfollow").
    For a menu tree: `expand --path "Admin > Workflow > Approvals"`.
 4. **eval reads, never clicks.** A synthetic `el.click()` skips the mousedown/focus events
    that many widgets listen to; chromectl's `click` sends real mouse events.
    `eval` tolerates re-declared `const`/`let`, and `eval --file x.js` avoids shell quoting.
+
+## Choosing the right element
+
+- **Order:** an exact match beats a match in another letter case, and that beats a substring;
+  then visible before hidden; then document order. `--exact` (for `--text` and `--name`)
+  accepts only exact matches.
+- **`matched` and `hit`** are in the result of `click`, `fill` and `hover`: how many elements
+  matched and which one was used, e.g. `"matched": 6, "hit": {"tag": "button", "name": "Add to cart"}`.
+  More than one match is not an error, so look at `matched` when it matters which one.
+- **Shadow roots** are searched by every locator. In a selector, ` >>> ` steps into one:
+  `--selector 'sl-input >>> input'`. `snapshot` prints selectors in this form, and each one
+  names exactly one element.
+- **`--at X,Y`** (`click`, `hover`) acts on a point instead: the pixels of a plain
+  `screenshot` (CSS pixels). Use it for a canvas, or for what you can only see. `hit` says what is there.
+- `obscured by <div#modal>` in a timeout means that something covers the element: deal with that first.
+
+## Typing
+
+- **`fill` checks what it did.** The result has `verified: true` and `actual`. When the field
+  ends up with something else (`maxlength`, an input mask, letters in a number field, an
+  invalid date), it fails with kind `mismatch` and gives `expected` and `actual`.
+  `verified: false` means the field could not be read back. Dates, times and colours are set in
+  their value format (`2026-12-28`), a `<select>` by its label or value, and a code editor
+  (Monaco) is replaced as a whole.
+- **`type`** needs an editable element with the focus, or `--selector`; otherwise it fails with
+  `bad-args` and names what has the focus. `focused` says where the text went.
+- **`press`** takes combinations: `press TAB Mod+A Backspace`, `Shift+Tab`, `Ctrl+Shift+P`. `Mod` is
+  Cmd on macOS and Ctrl elsewhere.
+
+## Dialogs, new tabs and navigation
+
+- A JavaScript dialog never blocks a command. By default it is dismissed (`beforeunload` is
+  accepted) and reported: `"dialog": [{"type": "confirm", "message": "Delete?", "action": "dismissed"}]`.
+  To say yes: `click … --on-dialog accept`, and `--dialog-text "Ada"` for a prompt. On `run`, these
+  options apply to every step. (`eval` reports dialogs on stderr, since its output is the value.)
+- `click` says whether the page `navigated`, and lists the tabs it `opened` as `{id, url}`: go on with that id.
+- A tab blocked by a dialog that opened while nothing was attached fails with `timeout` and the way
+  out: `goto URL` or `reload` recover it.
 
 ## Looking less like automation (`--stealth` + `hook`)
 
@@ -158,6 +197,8 @@ itself still has side-channels.
 ## Conventions (apply everywhere)
 
 - **instance**: `-i NAME` / `--port N` selects which browser. `chromectl instances` lists them. Profiles persist per name.
+- **`--timeout`** limits the whole command. It keeps each command's unit (see the table's help: `goto`, `reload`
+  and `replay` take seconds, the others milliseconds), and every one accepts `5s` or `800ms`.
 - **target** (a tab): id-prefix, url/title substring, `browser`, or empty = first page. In `run`, omit to use the current tab. Prefer `list --json` + id-prefix.
 - **`--json`** works on **every** command → one plain, pipeable JSON value on stdout (errors included). See below.
 - Put **options after positionals**. Locate elements (click/fill/hover/wait) by `--selector`, `--text`, `--role`+`--name`, or `--ref N` (from last `snapshot`).
@@ -204,6 +245,15 @@ mode and its result is captured:
 - **`auth load`** has `origins` (restored), `tabs` and, when something could not be restored,
   `ok: false` with the origins it skipped. A tab is left open for an origin that has
   sessionStorage, because that storage lives and dies with its tab.
+- **`read`** has `source`: `article`, `main` or `page`. It falls back to the whole page, with a `hint`,
+  when picking the main content would have dropped most of it. `text`, `links`, `extract`, `read`,
+  `html` and `seo` include open shadow roots (`html` writes them as `<template shadowrootmode>`).
+- **`screenshot`** is in CSS pixels, so its coordinates fit `--at`; `--full` takes very tall pages whole and
+  reports `width` and `height`.
+- **`perf`** gives `null` and the rating `not-measured` for a metric that was not observed, never 0. Without
+  `--reload`, `perf --attach` reads what Chrome still has buffered, and `note` says so.
+- **`replay`** decodes gzip and deflate; `adjusted_headers` lists the request headers it had to change,
+  and `--diff`/`--vs` compare text as text and say in `diff` when a body is binary.
 - A **background tab** can be driven like any other. While a command is attached the page
   believes it is visible and focused; when the command ends it sees `hidden`/`blur` again.
 

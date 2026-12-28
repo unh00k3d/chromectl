@@ -56,6 +56,11 @@ install` once to add the native `chromectl`.)
 - `open`/`goto`: `status` is the HTTP status, and a 404 is still `ok: true`. A network failure
   is `ok: false`, kind `navigation-failed`.
 - `fill-form`: one failed field means `ok: false` and no submit.
+- `fill` reads the field back: `actual`, `verified`, and kind `mismatch` when the field holds something else.
+- `click`: `matched` (how many elements fitted), `hit` (the one used), `navigated`, `opened` (new tabs as
+  `{id, url}`) and `dialog` (alerts it answered: dismissed unless you pass `--on-dialog accept`).
+- `read`: `source` is `article`, `main` or `page`, with a `hint` when it had to fall back to the whole page.
+- `perf`: `null` means not measured, not 0.
 - `snapshot`: check `truncated` (then `--max 0` or a `--role`/`--name` lookup) and `warnings`:
   a `canvas` needs `screenshot`; a `frame` with a `target` id can be used as a tab of its own.
 
@@ -73,13 +78,17 @@ Prefer these over `html` — they cost a fraction of the tokens:
 
 ## Acting on a page
 
-Locate an element by **`--ref N`** (from `snapshot`), `--selector CSS`,
-`--text STR`, or `--role ROLE --name STR`. `click`/`fill`/`hover` auto-wait for the
+Locate an element by **`--ref N`** (from `snapshot`), `--selector CSS` (` >>> ` steps into a
+shadow root), `--text STR`, or `--role ROLE --name STR`; exact matches win over substrings, and
+`--exact` allows nothing else. For what only a screenshot shows: `click --at X,Y`, in the
+pixels of a plain `screenshot`. `click`/`fill`/`hover` auto-wait for the
 element to be visible, enabled, stable and uncovered, then send real mouse/keyboard
 events — no manual sleeps.
 
 Make waiting explicit rather than sleeping: `wait --selector X`, `--text X`,
-`--url X`, `--gone`, or `--network-idle`.
+`--url X`, `--gone`, or `--network-idle`. Every `--timeout` accepts `5s` or `800ms`.
+
+Key combinations: `press TAB Mod+A Backspace` (`Mod` is Cmd on macOS, Ctrl elsewhere).
 
 ## SPAs and custom widgets
 
@@ -94,7 +103,7 @@ widgets and delegated handlers rather than native tags. The reliable loop:
    `treeitem "Reports" [collapsed]`: click it to open it.
 3. **Act by role or text**, which re-resolves on every call:
    `click --role treeitem --name "Reports"`, `click --text "Save"`. `--ref N` survives
-   re-renders too, and fails with "run `snapshot` again" once its element is gone.
+   re-renders too, and fails with "run `snapshot` again" once its element is gone or renamed.
    For a menu tree: `expand --path "Admin > Workflow > Approvals"`.
 4. **eval reads, never clicks.** A synthetic `el.click()` skips the mousedown/focus events
    that many widgets listen to; chromectl's `click` sends real mouse events.
