@@ -33,7 +33,7 @@ from urllib.parse import urlsplit
 
 import websocket  # websocket-client
 
-from . import dom
+from . import dom, png, reading
 
 # Lazy rich. Importing rich costs ~30-40ms and is only ever needed to render for
 # a human. Agents run with --json and never touch it, so we defer every rich
@@ -1533,15 +1533,18 @@ def cmd_eval(a):
 
 
 def cmd_html(a):
-    c, t = connect(a.host, a.port, a.target)
+    pg, t = _dom_page(a)
     try:
-        r = c.call("Runtime.evaluate",
-                   {"expression": "document.documentElement.outerHTML", "returnByValue": True})
-        html = r["result"]["value"]
+        got = reading.html(pg)
+        html = got.get("html", "")
+        shadows = got.get("shadowRoots", 0)
         if a.out:
             with open(a.out, "w") as f:
                 f.write(html)
-            return emit(a, {"ok": True, "chars": len(html), "out": a.out},
+            payload = {"ok": True, "chars": len(html), "out": a.out}
+            if shadows:
+                payload["shadowRoots"] = shadows
+            return emit(a, payload,
                         lambda: console.print(f"[green]wrote[/green] {len(html)} chars → {esc(a.out)}"))
 
         def render():
@@ -1549,21 +1552,21 @@ def cmd_html(a):
             if len(html) > a.max:
                 console.print(f"[dim]… truncated ({len(html)} total). Use --out to save all.[/dim]")
 
-        return emit(a, {"ok": True, "chars": len(html), "html": html}, render)
+        payload = {"ok": True, "chars": len(html), "html": html}
+        if shadows:
+            payload["shadowRoots"] = shadows
+        return emit(a, payload, render)
     finally:
-        c.close()
+        _dom_close(pg)
 
 
 def cmd_text(a):
-    c, t = connect(a.host, a.port, a.target)
+    pg, t = _dom_page(a)
     try:
-        r = c.call("Runtime.evaluate",
-                   {"expression": "document.body.innerText", "returnByValue": True})
-        txt = r["result"].get("value", "") or ""
+        txt = reading.text(pg)
         out = {"ok": True, "chars": len(txt), "text": txt}
         if len(txt.strip()) < 100:
-            busy = c.call("Runtime.evaluate", {"expression": BUSY_JS, "returnByValue": True})
-            if busy.get("result", {}).get("value"):
+            if pg.eval(BUSY_JS):
                 out["hint"] = UNRENDERED_HINT
 
         def render():
@@ -1573,7 +1576,7 @@ def cmd_text(a):
 
         return emit(a, out, render)
     finally:
-        c.close()
+        _dom_close(pg)
 
 
 def cmd_cookies(a):
@@ -1621,6 +1624,19 @@ def cmd_cookies(a):
         c.close()
 
 
+TILE_MAX_CSS = 4000.0
+TILE_MAX_DEVICE = 16384.0
+TILE_MAX_PIXELS = 16_000_000
+
+
+def _screenshot_tile_height(css_width, dpr):
+    """CSS px height of one screenshot tile, bounded by Chrome's device edge and memory."""
+    dpr = dpr or 1.0
+    device_width = max(1.0, float(css_width) * dpr)
+    return max(1.0, min(TILE_MAX_CSS, TILE_MAX_DEVICE / dpr,
+                        (TILE_MAX_PIXELS / device_width) / dpr))
+
+
 def cmd_screenshot(a):
     c, t = connect(a.host, a.port, a.target)
     try:
@@ -1629,9 +1645,46 @@ def cmd_screenshot(a):
         if a.full:
             m = c.call("Page.getLayoutMetrics")
             css = m.get("cssContentSize") or m.get("contentSize")
-            params["clip"] = {"x": 0, "y": 0, "width": css["width"],
-                              "height": css["height"], "scale": 1}
-            params["captureBeyondViewport"] = True
+            css_w, css_h = float(css["width"]), float(css["height"])
+            dpr_r = c.call("Runtime.evaluate",
+                           {"expression": "window.devicePixelRatio || 1", "returnByValue": True})
+            dpr = float(dpr_r.get("result", {}).get("value") or 1)
+            tile_h = _screenshot_tile_height(css_w, dpr)
+            scroll = c.call("Runtime.evaluate",
+                            {"expression": "[window.scrollX, window.scrollY]", "returnByValue": True})
+            start = scroll.get("result", {}).get("value") or [0, 0]
+            if css_h > tile_h:
+                tiles = []
+                y = 0.0
+                while y < css_h - 1e-6:
+                    h = min(tile_h, css_h - y)
+                    tile_params = {"format": "png", "captureBeyondViewport": True,
+                                   "clip": {"x": 0, "y": y, "width": css_w, "height": h, "scale": 1}}
+                    tiles.append(base64.b64decode(c.call("Page.captureScreenshot", tile_params)["data"]))
+                    y += h
+                raw_png = png.join_pngs(tiles)
+            else:
+                params["clip"] = {"x": 0, "y": 0, "width": css["width"],
+                                  "height": css["height"], "scale": 1}
+                params["captureBeyondViewport"] = True
+                raw_png = base64.b64decode(c.call("Page.captureScreenshot", params)["data"])
+            now = c.call("Runtime.evaluate",
+                         {"expression": "[window.scrollX, window.scrollY]", "returnByValue": True})
+            if (now.get("result", {}).get("value") or [0, 0]) != start:
+                c.call("Runtime.evaluate", {
+                    "expression": f"window.scrollTo({{left:{start[0]}, top:{start[1]}, behavior:'instant'}})"})
+            width, height = png.png_size(raw_png)
+            if a.out:
+                out = a.out
+            else:
+                import tempfile
+                host = urlsplit(t.get("url", "")).hostname or "page"
+                out = os.path.join(tempfile.gettempdir(), f"{host}-{int(time.time() * 1000)}.png")
+            with open(out, "wb") as f:
+                f.write(raw_png)
+            return emit(a, {"ok": True, "out": os.path.abspath(out), "full": True,
+                            "width": width, "height": height},
+                        lambda: console.print(f"[green]saved[/green] → {esc(out)}"))
         data = c.call("Page.captureScreenshot", params)["data"]
         if a.out:
             out = a.out
@@ -1919,17 +1972,12 @@ def cmd_heapsnapshot(a):
 
 # ---- Higher-level: read / extract / links (data) and wait / fill-form (flows) ----
 def cmd_links(a):
-    c, t = connect(a.host, a.port, a.target)
-    js = r"""(() => { const seen=new Set(), out=[];
-      for (const a of document.querySelectorAll('a[href]')) {
-        if (seen.has(a.href)) continue; seen.add(a.href);
-        out.push({text:(a.innerText||'').replace(/\s+/g,' ').trim().slice(0,100), href:a.href, rel:a.rel||''});
-      } return {host: location.host, links: out}; })()"""
+    pg, t = _dom_page(a)
     try:
-        r = c.call("Runtime.evaluate", {"expression": js, "returnByValue": True})["result"]["value"]
+        r = reading.links(pg)
     finally:
-        c.close()
-    host, links = r["host"], r["links"]
+        _dom_close(pg)
+    host, links = r.get("host", ""), r.get("links", [])
 
     def internal(u):
         try:
@@ -1964,50 +2012,87 @@ def _parse_field(spec):
 
 def cmd_extract(a):
     specs = [_parse_field(s) for s in a.field]
-    js = (r"""(() => { const specs = __SPECS__;
-      const g = (el, at) => at ? (el.getAttribute(at) ?? el[at] ?? null)
-                                : ((el.innerText || el.value || '').replace(/\s+/g,' ').trim());
-      const out = {};
-      for (const s of specs) {
-        if (s.all) out[s.name] = Array.from(document.querySelectorAll(s.sel)).map(e => g(e, s.attr));
-        else { const e = document.querySelector(s.sel); out[s.name] = e ? g(e, s.attr) : null; }
-      } return out; })()""").replace("__SPECS__", json.dumps(specs))
-    c, t = connect(a.host, a.port, a.target)
+    pg, t = _dom_page(a)
     try:
-        r = c.call("Runtime.evaluate", {"expression": js, "returnByValue": True})
-        if "exceptionDetails" in r:
-            why = r["exceptionDetails"].get("exception", {}).get("description", "").splitlines()
-            raise UserError(f"extract failed: {why[0] if why else 'javascript error'}", "bad-args")
-        r = r["result"]["value"]
+        try:
+            r = reading.extract(pg, specs)
+        except dom.JSError as e:
+            raise UserError(f"extract failed: {str(e).splitlines()[0]}", "bad-args")
     finally:
-        c.close()
+        _dom_close(pg)
     out_json(r)          # extract is structured data → always JSON
 
 
 def cmd_read(a):
+    import html as htmllib
     import re
+    from collections import Counter
     from readability import Document
     from markdownify import markdownify as mdify
-    c, t = connect(a.host, a.port, a.target)
+
+    def to_md(fragment):
+        text = mdify(fragment, heading_style="ATX").strip()
+        return re.sub(r"\n{3,}", "\n\n", text)
+
+    def plain(fragment):
+        s = re.sub(r"(?is)<(script|style)\b[^>]*>.*?</\1\s*>", " ", fragment)
+        s = re.sub(r"(?s)<[^>]+>", " ", s)
+        return re.sub(r"\s+", " ", htmllib.unescape(s)).strip()
+
+    def words(s):
+        return Counter(re.findall(r"[^\W_]+", s.casefold()))
+
+    pg, t = _dom_page(a)
     try:
-        html = c.call("Runtime.evaluate",
-                      {"expression": "document.documentElement.outerHTML", "returnByValue": True})["result"]["value"]
-        url = c.call("Runtime.evaluate",
-                     {"expression": "location.href", "returnByValue": True})["result"]["value"]
+        page = reading.read_page(pg)
     finally:
-        c.close()
+        _dom_close(pg)
+    html = page.get("html") or ""
+    url = page.get("url") or ""
     doc = Document(html)
     title = doc.short_title()
-    md = mdify(doc.summary(html_partial=True), heading_style="ATX").strip()
-    md = re.sub(r"\n{3,}", "\n\n", md)
+    summary = doc.summary(html_partial=True)
+    md = to_md(summary)
+    if page.get("hasMain"):
+        baseline = page.get("mainText") or ""
+        fallback_html = page.get("mainHtml") or ""
+        fallback_source = "main"
+    else:
+        baseline = page.get("cleanText") or ""
+        fallback_html = page.get("bodyHtml") or html
+        fallback_source = "page"
+    page_text = (page.get("pageText") or "").strip()
+    main_words = words(baseline)
+    result_text = plain(summary)
+    total = sum(main_words.values())
+    kept = sum((main_words & words(result_text)).values())
+    coverage = (kept / total) if total else (1.0 if result_text else 0.0)
+    source, hint = "article", None
+    if (total and coverage < 0.6) or (not md.strip() and page_text):
+        source = fallback_source
+        fallback_md = to_md(fallback_html)
+        md = fallback_md if fallback_md.strip() else (page_text or md)
+        if total and coverage < 0.6:
+            pct = int(coverage * 100)
+            hint = (f"readability kept only {pct}% of the main text; "
+                    f"showing the {source} content instead.")
+        else:
+            hint = f"readability found no article text; showing the {source} content instead."
+    payload = {"url": url, "title": title, "markdown": md, "chars": len(md), "source": source}
+    if hint:
+        payload["hint"] = hint
     if a.json:
-        out_json({"url": url, "title": title, "markdown": md, "chars": len(md)})
+        out_json(payload)
         return
     if a.out:
         with open(a.out, "w") as f:
             f.write(f"# {title}\n\n{md}\n")
+        if hint:
+            err.print(f"[dim]{esc(hint)}[/dim]")
         console.print(f"[green]wrote[/green] {len(md):,} chars → {esc(a.out)}")
         return
+    if hint:
+        err.print(f"[dim]{esc(hint)}[/dim]")
     from rich.markdown import Markdown
     console.print(f"[bold]{esc(title)}[/bold]  [dim]{esc(url)}[/dim]\n")
     console.print(Markdown(md[:a.max]))
@@ -3765,45 +3850,6 @@ def cmd_replay(a):
     return emit(a, payload, render)
 
 
-SEO_JS = r"""(() => {
-  const q = s => document.querySelector(s);
-  const qa = s => Array.from(document.querySelectorAll(s));
-  const meta = n => { const e = q('meta[name="'+n+'"]'); return e ? e.content : null; };
-  const prop = n => { const e = q('meta[property="'+n+'"]'); return e ? e.content : null; };
-  const title = (document.title || '').trim();
-  const desc = meta('description');
-  const canonical = (q('link[rel="canonical"]') || {}).href || null;
-  const robots = meta('robots');
-  const viewport = meta('viewport');
-  const lang = document.documentElement.lang || null;
-  const h1 = qa('h1').map(e => (e.innerText || '').trim()).filter(Boolean);
-  const headings = { h1: qa('h1').length, h2: qa('h2').length, h3: qa('h3').length };
-  const imgs = qa('img');
-  const imgsNoAlt = imgs.filter(i => !i.getAttribute('alt')).length;
-  const text = document.body ? (document.body.innerText || '') : '';
-  const words = (text.match(/\S+/g) || []).length;
-  const links = qa('a[href]');
-  let internal = 0, external = 0, nofollow = 0;
-  for (const a of links) {
-    try { const u = new URL(a.href, location.href); (u.host === location.host ? internal++ : external++); } catch (e) {}
-    if (((a.rel || '') + '').includes('nofollow')) nofollow++;
-  }
-  const og = { title: prop('og:title'), description: prop('og:description'),
-               image: prop('og:image'), type: prop('og:type'), url: prop('og:url') };
-  const twitter = { card: meta('twitter:card'), title: meta('twitter:title'), image: meta('twitter:image') };
-  const hreflang = qa('link[rel="alternate"][hreflang]').map(l => ({ lang: l.hreflang, href: l.href }));
-  const ld = qa('script[type="application/ld+json"]').map(s => {
-    try { const j = JSON.parse(s.textContent);
-      return Array.isArray(j) ? j.map(x => x['@type']) : (j['@type'] || '?'); }
-    catch (e) { return 'PARSE_ERROR'; }
-  });
-  return { url: location.href, title, titleLen: title.length, desc, descLen: desc ? desc.length : 0,
-    canonical, robots, viewport, charset: document.characterSet, lang, h1, headings,
-    images: imgs.length, imgsNoAlt, words, links: links.length, internal, external, nofollow,
-    og, twitter, hreflang, jsonld: ld.flat() };
-})()"""
-
-
 def cmd_seo(a):
     opened = False
     if a.target.startswith("http://") or a.target.startswith("https://"):
@@ -3819,14 +3865,15 @@ def cmd_seo(a):
             except queue.Empty:
                 pass
         time.sleep(0.5)
+        pg = dom.Page(c)
     else:
-        c, t = connect(a.host, a.port, a.target)
+        pg, t = _dom_page(a)
     try:
-        r = c.call("Runtime.evaluate", {"expression": SEO_JS, "returnByValue": True})["result"]["value"]
+        r = reading.seo(pg)
     finally:
+        _dom_close(pg)
         if opened:
             close_target(a.host, a.port, t["id"])
-        c.close()
 
     if a.json:
         return emit(a, r)
