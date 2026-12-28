@@ -2716,6 +2716,30 @@ def _parse_at(spec):
     return x, y
 
 
+def _parse_pair(spec, what, single_is_y=False):
+    parts = str(spec).split(",")
+    if len(parts) == 1 and single_is_y:
+        parts = ["0", parts[0]]
+    if len(parts) != 2:
+        raise UserError(f"bad {what} {spec!r} — use DX,DY", "bad-args")
+    try:
+        x, y = float(parts[0].strip()), float(parts[1].strip())
+    except ValueError:
+        raise UserError(f"bad {what} {spec!r} — use DX,DY", "bad-args") from None
+    if not (math.isfinite(x) and math.isfinite(y)):
+        raise UserError(f"bad {what} {spec!r} — use DX,DY", "bad-args")
+    return x, y
+
+
+def _locate_opts(pg, t, a, *, ref=None, selector=None, text=None, role=None, name=None,
+                 exact=False):
+    ns = argparse.Namespace(
+        ref=ref, selector=selector, text=text, role=role, name=name, exact=exact,
+        json=getattr(a, "json", False), instance=getattr(a, "instance", None),
+        host=getattr(a, "host", None), port=getattr(a, "port", None))
+    return _locate(pg, ns, t)
+
+
 def _at_point(a):
     """Validate `--at X,Y` and that it was not mixed with another locator."""
     if getattr(a, "at", None) is None:
@@ -2844,44 +2868,52 @@ def cmd_snapshot(a):
     return emit(a, payload, render)
 
 
-def cmd_click(a):
+def _mouse_modifiers(a):
+    try:
+        return dom.modifier_mask(getattr(a, "modifiers", None))
+    except dom.DomError as e:
+        raise UserError(str(e), e.kind) from None
+
+
+def _pointer_cmd(a, verb, past, key, loc_fn, at_fn):
     pg, t = _dom_page(a)
     c = pg.c
     _limit(c, a.timeout)
     try:
+        mods = _mouse_modifiers(a)
         at = _at_point(a)
         if at is not None:
             x, y = at
             try:
                 hit = dom.hit_at(pg, x, y)
-                dom.click_at(pg, x, y)
+                at_fn(pg, x, y, mods)
             except dom.DomError as e:
                 raise UserError(str(e), e.kind) from None
             time.sleep(0.15)
             url = pg.url()
 
             def render_at():
-                console.print(f"[green]clicked[/green] {x:g},{y:g} "
+                console.print(f"[green]{past}[/green] {x:g},{y:g} "
                               f"{esc(_hit_text(hit))}")
                 console.print(f"[dim]url now: {esc(url)}[/dim]")
                 _render_report(obs, obs["navigated"])
 
-            out = {"ok": True, "clicked": f"{x:g},{y:g}", "at": {"x": x, "y": y},
+            out = {"ok": True, key: f"{x:g},{y:g}", "at": {"x": x, "y": y},
                    "matched": 1, "hit": hit, "url": url}
             obs = _report(c, out, navigated=True, wait_open=2.0)
             return emit(a, out, render_at)
         loc, refound = _locate(pg, a, t)
-        _act("click", lambda: dom.click(pg, loc, a.timeout * 1000), loc)
+        _act(verb, lambda: loc_fn(pg, loc, a.timeout * 1000, mods), loc)
         _acted(c)
         time.sleep(0.15)
         url = pg.url()
-        out = {"ok": True, "clicked": loc.desc, "matched": loc.matches, "hit": loc.hit, "url": url}
+        out = {"ok": True, key: loc.desc, "matched": loc.matches, "hit": loc.hit, "url": url}
         if refound or loc.refound:
             out["refound"] = True
         obs = _report(c, out, navigated=True, wait_open=2.0)
 
         def render():
-            console.print(f"[green]clicked[/green] {esc(loc.desc)}")
+            console.print(f"[green]{past}[/green] {esc(loc.desc)}")
             _print_matched(loc)
             console.print(f"[dim]url now: {esc(url)}[/dim]")
             _render_report(obs, obs["navigated"])
@@ -2890,6 +2922,20 @@ def cmd_click(a):
     finally:
         c.deadline = None
         _dom_close(pg)
+
+
+def cmd_click(a):
+    return _pointer_cmd(a, "click", "clicked", "clicked", dom.click, dom.click_at)
+
+
+def cmd_dblclick(a):
+    return _pointer_cmd(a, "double-click", "double-clicked", "dblclicked",
+                        dom.double_click, dom.double_click_at)
+
+
+def cmd_rightclick(a):
+    return _pointer_cmd(a, "right-click", "right-clicked", "rightclicked",
+                        dom.right_click, dom.right_click_at)
 
 
 def cmd_fill(a):
@@ -2947,7 +2993,9 @@ def cmd_expand(a):
 
         def render():
             for s_ in steps:
-                console.print(f"[green]{s_['action']}[/green] {esc(s_['role'])} {esc(repr(s_['name']))}")
+                via = f" via {s_['via']}" if s_.get("via") else ""
+                console.print(f"[green]{s_['action']}[/green] {esc(s_['role'])} "
+                              f"{esc(repr(s_['name']))}{via}")
             console.print(f"[dim]url now: {esc(url)}[/dim]")
             _render_report(obs)
 
@@ -2991,6 +3039,128 @@ def cmd_hover(a):
         def render():
             console.print(f"[green]hovered[/green] {esc(loc.desc)}")
             _print_matched(loc)
+            _render_report(obs)
+
+        return emit(a, out, render)
+    finally:
+        c.deadline = None
+        _dom_close(pg)
+
+
+def cmd_scroll(a):
+    has_loc = any(getattr(a, k, None) is not None
+                  for k in ("ref", "selector", "text", "role", "name"))
+    if a.into and not has_loc:
+        raise UserError("--into needs a locator (--selector/--text/--role/--ref)", "bad-args")
+    if a.into and (a.by is not None or a.to is not None or a.until_text is not None):
+        raise UserError("--into cannot be combined with --by, --to or --until-text", "bad-args")
+    if a.by is not None and a.to is not None:
+        raise UserError("--by and --to cannot be combined", "bad-args")
+    if a.until_text is not None and (a.by is not None or a.to is not None):
+        raise UserError("--until-text cannot be combined with --by or --to", "bad-args")
+    by = _parse_pair(a.by, "--by", single_is_y=True) if a.by is not None else None
+    pg, t = _dom_page(a)
+    c = pg.c
+    _limit(c, a.timeout)
+    try:
+        loc = _locate(pg, a, t)[0] if has_loc else None
+        try:
+            if a.into:
+                info = dom.scroll_into(pg, loc, a.timeout * 1000)
+            elif a.until_text is not None:
+                info = dom.scroll_until_text(pg, loc, a.until_text, a.timeout * 1000)
+            elif a.to is not None:
+                info = dom.scroll_to(pg, loc, a.to, a.timeout * 1000)
+            else:
+                if by is None:
+                    info = dom.scroll_default(pg, loc, a.timeout * 1000)
+                else:
+                    info = dom.scroll_by(pg, loc, by[0], by[1], a.timeout * 1000)
+        except dom.DomError as e:
+            raise UserError(str(e), e.kind, **getattr(e, "extra", {})) from None
+        _acted(c)
+        out = {"ok": True, **info}
+        if loc is not None:
+            out.setdefault("matched", loc.matches)
+            out.setdefault("hit", loc.hit)
+        obs = _report(c, out)
+
+        def render():
+            if out["scrolled"]["x"] == 0 and out["scrolled"]["y"] == 0:
+                console.print(f"[yellow]nothing moved[/yellow] ({esc(info['element'])})")
+            else:
+                console.print(f"[green]scrolled[/green] {esc(info['element'])} "
+                              f"x={out['scrolled']['x']:g} y={out['scrolled']['y']:g}")
+            console.print(f"[dim]position x={out['position']['x']:g} "
+                          f"y={out['position']['y']:g} atEnd={out['atEnd']}[/dim]")
+            if info.get("untilText") is not None:
+                console.print(f"[dim]found {esc(repr(info['untilText']))}[/dim]")
+            _render_report(obs)
+
+        return emit(a, out, render)
+    finally:
+        c.deadline = None
+        _dom_close(pg)
+
+
+def cmd_drag(a):
+    src_at = _parse_at(a.at) if a.at is not None else None
+    if src_at is not None:
+        for name in ("ref", "selector", "text", "role", "name"):
+            if getattr(a, name, None) is not None:
+                raise UserError(f"--at cannot be combined with --{name}", "bad-args")
+        if getattr(a, "exact", False):
+            raise UserError("--at cannot be combined with --exact", "bad-args")
+    src_has_loc = any(getattr(a, k, None) is not None
+                      for k in ("ref", "selector", "text", "role", "name"))
+    if src_at is None and not src_has_loc:
+        raise UserError("give a drag source: --selector/--text/--role/--ref or --at X,Y",
+                        "bad-args")
+    has_dst_loc = any(getattr(a, k, None) is not None for k in
+                      ("to_selector", "to_text", "to_ref", "to_role"))
+    if a.to is not None and a.by is not None:
+        raise UserError("--to and --by cannot be combined", "bad-args")
+    if (a.to is not None or a.by is not None) and has_dst_loc:
+        raise UserError("--to/--by cannot be combined with a --to-* locator", "bad-args")
+    if a.to is None and a.by is None and not has_dst_loc:
+        raise UserError("give a drag destination: --to X,Y | --by DX,DY | "
+                        "--to-selector/--to-text/--to-role/--to-ref", "bad-args")
+    if (a.to_name is not None or a.to_exact) and not has_dst_loc:
+        raise UserError("--to-name/--to-exact need a destination locator option", "bad-args")
+    dst_at = _parse_pair(a.to, "--to", single_is_y=False) if a.to is not None else None
+    dst_by = _parse_pair(a.by, "--by", single_is_y=True) if a.by is not None else None
+    pg, t = _dom_page(a)
+    c = pg.c
+    _limit(c, a.timeout)
+    try:
+        src_loc = _locate(pg, a, t)[0] if src_at is None else None
+        dst_loc = None
+        if has_dst_loc:
+            dst_loc = _locate_opts(
+                pg, t, a, ref=a.to_ref, selector=a.to_selector, text=a.to_text,
+                role=a.to_role, name=a.to_name, exact=bool(a.to_exact))[0]
+        try:
+            res = dom.drag(pg, src_loc, src_at, dst_loc, dst_at, dst_by,
+                           a.timeout * 1000, steps=a.steps)
+        except dom.DomError as e:
+            raise UserError(str(e), e.kind, **getattr(e, "extra", {})) from None
+        _acted(c)
+        out = {"ok": True, **res, "steps": int(a.steps)}
+        if src_loc is not None:
+            out["matched"] = src_loc.matches
+            out["hit"] = src_loc.hit
+            if src_loc.refound:
+                out["refound"] = True
+        if dst_loc is not None:
+            out["toMatched"] = dst_loc.matches
+            out["toHit"] = dst_loc.hit
+        obs = _report(c, out)
+
+        def render():
+            kind = "native drag" if out["native"] else "pointer drag"
+            src_text = _hit_text(out.get("hit")) or f"{out['from']['x']:g},{out['from']['y']:g}"
+            console.print(f"[green]dragged[/green] {esc(src_text)} → "
+                          f"{out['to']['x']:g},{out['to']['y']:g} ({kind})")
             _render_report(obs)
 
         return emit(a, out, render)
@@ -5545,7 +5715,57 @@ def build_parser():
     sp.set_defaults(fn=cmd_expand)
 
     sp = sub.add_parser("click", parents=[jsonopt], help="click an element (auto-waits until actionable)")
-    target_arg(sp); loc_args(sp, at=True); dialog_args(sp); sp.set_defaults(fn=cmd_click)
+    target_arg(sp); loc_args(sp, at=True)
+    sp.add_argument("--modifiers", metavar="LIST",
+                    help="comma-separated modifiers held during the click: Shift, Ctrl, Alt, Meta, Mod")
+    dialog_args(sp)
+    sp.set_defaults(fn=cmd_click)
+
+    sp = sub.add_parser("dblclick", parents=[jsonopt],
+                        help="double-click an element (two full press/release pairs)")
+    target_arg(sp); loc_args(sp, at=True)
+    sp.add_argument("--modifiers", metavar="LIST",
+                    help="comma-separated modifiers held during the click: Shift, Ctrl, Alt, Meta, Mod")
+    dialog_args(sp)
+    sp.set_defaults(fn=cmd_dblclick)
+
+    sp = sub.add_parser("rightclick", parents=[jsonopt], help="right-click an element (fires contextmenu)")
+    target_arg(sp); loc_args(sp, at=True)
+    sp.add_argument("--modifiers", metavar="LIST",
+                    help="comma-separated modifiers held during the click: Shift, Ctrl, Alt, Meta, Mod")
+    dialog_args(sp)
+    sp.set_defaults(fn=cmd_rightclick)
+
+    sp = sub.add_parser("scroll", parents=[jsonopt],
+                        help="scroll the page or an element with real wheel events")
+    target_arg(sp); loc_args(sp)
+    sp.add_argument("--by", metavar="DX,DY",
+                    help="wheel delta (one value means DY; negative scrolls up/left)")
+    sp.add_argument("--to", choices=["top", "bottom"], help="scroll to the start or the end")
+    sp.add_argument("--into", action="store_true",
+                    help="with a locator: scroll that element into view")
+    sp.add_argument("--until-text", dest="until_text", metavar="TEXT",
+                    help="keep scrolling until TEXT is visible or the end is reached")
+    dialog_args(sp)
+    sp.set_defaults(fn=cmd_scroll)
+
+    sp = sub.add_parser("drag", parents=[jsonopt],
+                        help="drag from a locator/--at to a locator/--to/--by (pointer or native HTML5)")
+    target_arg(sp); loc_args(sp, at=True)
+    sp.add_argument("--to", metavar="X,Y", help="destination viewport CSS px")
+    sp.add_argument("--by", metavar="DX,DY", help="destination relative to the source")
+    sp.add_argument("--to-ref", dest="to_ref", type=int,
+                    help="destination index from the last `snapshot`")
+    sp.add_argument("--to-selector", dest="to_selector", help="destination CSS selector")
+    sp.add_argument("--to-text", dest="to_text", help="destination visible-text locator")
+    sp.add_argument("--to-role", dest="to_role", help="destination ARIA role")
+    sp.add_argument("--to-name", dest="to_name", help="destination accessible name (with --to-role)")
+    sp.add_argument("--to-exact", dest="to_exact", action="store_true",
+                    help="--to-name/--to-text must match exactly")
+    sp.add_argument("--steps", type=int, default=10,
+                    help="intermediate mouse moves (default 10)")
+    dialog_args(sp)
+    sp.set_defaults(fn=cmd_drag)
 
     sp = sub.add_parser("fill", parents=[jsonopt], help="fill an input, textarea, contenteditable or select")
     target_arg(sp, required=True); sp.add_argument("value", nargs="+"); loc_args(sp)
@@ -5870,9 +6090,9 @@ def _normalize_at(tokens):
     out = []
     i = 0
     while i < len(tokens):
-        if (tokens[i] == "--at" and i + 1 < len(tokens) and tokens[i + 1].startswith("-")
-                and not tokens[i + 1].startswith("--")):
-            out.append("--at=" + tokens[i + 1])
+        if (tokens[i] in ("--at", "--by", "--to") and i + 1 < len(tokens)
+                and tokens[i + 1].startswith("-") and not tokens[i + 1].startswith("--")):
+            out.append(tokens[i] + "=" + tokens[i + 1])
             i += 2
         else:
             out.append(tokens[i])

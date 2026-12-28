@@ -157,6 +157,60 @@ globalThis.__cx = (() => {
     __cx.lastMatch = {matched: els.length, hit: elInfo(chosen)};
     return chosen;
   }
+  function flatParent(n) { return n.assignedSlot || n.parentNode || n.host; }
+  function scrollable(el) {
+    if (!el || el.nodeType !== 1) return false;
+    const cs = getComputedStyle(el);
+    const yes = s => s === 'auto' || s === 'scroll' || s === 'overlay';
+    return ((yes(cs.overflowY) && el.scrollHeight > el.clientHeight + 1)
+            || (yes(cs.overflowX) && el.scrollWidth > el.clientWidth + 1));
+  }
+  function scrollAt(x, y) {
+    let el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    for (let n = el; n; n = flatParent(n)) {
+      if (n === document.body || n === document.documentElement) break;
+      if (scrollable(n)) return n;
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+  function treeScroller() {
+    const roles = new Set(['tree', 'treegrid', 'listbox', 'menu', 'grid']);
+    for (const el of allElements(document)) {
+      const r = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+      if (!roles.has(r) || !visible(el)) continue;
+      if (scrollable(el)) return el;
+      for (let n = flatParent(el); n; n = flatParent(n)) {
+        if (n === document.body || n === document.documentElement) break;
+        if (scrollable(n)) return n;
+      }
+    }
+    return document.scrollingElement || document.documentElement;
+  }
+  function textInView(text) {
+    const els = textMatches(text);
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+    return els.some(el => {
+      if (!visible(el)) return false;
+      const r = el.getBoundingClientRect();
+      if (r.bottom <= 0 || r.top >= vh || r.right <= 0 || r.left >= vw) return false;
+      for (let n = flatParent(el); n && n.nodeType === 1; n = flatParent(n)) {
+        if (n === document.body || n === document.documentElement) break;
+        const cs = getComputedStyle(n);
+        if (cs.overflow === 'visible' && cs.overflowX === 'visible' && cs.overflowY === 'visible')
+          continue;
+        const cr = n.getBoundingClientRect();
+        if (r.bottom <= cr.top || r.top >= cr.bottom || r.right <= cr.left || r.left >= cr.right)
+          return false;
+      }
+      return true;
+    });
+  }
   return {
     bySelector: selectorFind,
     byText: (t, exact) => textFind(t, exact),
@@ -164,6 +218,7 @@ globalThis.__cx = (() => {
     anyVisibleSelector: sel => selectAll(document, sel).some(visible),
     anyVisibleText: t => textMatches(t).some(visible),
     visible, hitAt, elInfo,
+    scrollAt, treeScroller, textInView,
   };
 })();
 """
@@ -542,7 +597,7 @@ class Page:
         return self.c.call("DOM.resolveNode", {"backendNodeId": backend_id, "objectGroup": WORLD,
                                                "executionContextId": self.world()})["object"]["objectId"]
 
-    def call_on(self, backend_id, fn_src, *args):
+    def call_on(self, backend_id, fn_src, *args, return_by_value=True):
         """Call fn_src with `this` = the node. Args are plain values or ('node', backend_id)."""
         def go():
             oid = self._object(backend_id)
@@ -553,12 +608,16 @@ class Page:
                 else:
                     argv.append({"value": x})
             r = self.c.call("Runtime.callFunctionOn", {"functionDeclaration": fn_src, "objectId": oid,
-                                                       "arguments": argv, "returnByValue": True,
+                                                       "arguments": argv, "returnByValue": return_by_value,
                                                        "awaitPromise": True})
             if "exceptionDetails" in r:
                 raise JSError(_exc_text(r["exceptionDetails"]))
-            return r["result"].get("value")
+            return r["result"].get("value") if return_by_value else r["result"]
         return self._retry(go)
+
+    def call_on_remote(self, backend_id, fn_src, *args):
+        """Call fn_src with `this` = the node, returning the RemoteObject."""
+        return self.call_on(backend_id, fn_src, *args, return_by_value=False)
 
     def backend_of(self, remote):
         """backendNodeId of a RemoteObject from eval(by_value=False), or None for null."""
@@ -712,7 +771,7 @@ def role_matches(pg, role, name=None, exact=False):
 
 def _has_box(pg, bid):
     try:
-        return bool(_quad(pg, bid))
+        return bool(_quad(pg, bid, clip=False))
     except Exception:
         return False
 
@@ -877,12 +936,44 @@ def _mouse(pg, typ, x, y, **kw):
     pg.c.call("Input.dispatchMouseEvent", {"type": typ, "x": x, "y": y, **kw})
 
 
-def _press_on(pg, loc, timeout_ms, press):
+MOUSE_BUTTON_BITS = {"left": 1, "right": 2, "middle": 4}
+MODIFIER_NAMES = {"Shift": "Shift", "Ctrl": "Control", "Control": "Control", "Alt": "Alt",
+                  "Meta": "Meta", "Cmd": "Meta", "Command": "Meta"}
+
+
+def modifier_mask(spec):
+    """Parse `Shift,Mod` (or `Shift+Mod`) into the CDP modifiers bit field."""
+    if not spec:
+        return 0
+    bits = 0
+    for raw in str(spec).replace("+", ",").split(","):
+        name = raw.strip()
+        if not name:
+            continue
+        if name == "Mod":
+            name = "Meta" if sys.platform == "darwin" else "Control"
+        elif name in MODIFIER_NAMES:
+            name = MODIFIER_NAMES[name]
+        else:
+            raise DomError(f"unknown modifier {name!r} (valid: Shift, Ctrl, Alt, Meta, Mod)",
+                           "bad-args")
+        bits |= MOD_BITS[name]
+    return bits
+
+
+def _press_release(pg, x, y, *, button="left", count=1, modifiers=0):
+    bits = MOUSE_BUTTON_BITS[button]
+    kw = {"button": button, "modifiers": modifiers}
+    _mouse(pg, "mousePressed", x, y, buttons=bits, clickCount=count, **kw)
+    _mouse(pg, "mouseReleased", x, y, buttons=0, clickCount=count, **kw)
+
+
+def _press_on(pg, loc, timeout_ms, press, modifiers=0):
     """Aim at the element and call press(x, y), again if something got in its way."""
     deadline = time.time() + timeout_ms / 1000
     while True:
         bid, (x, y), _ = _actionable(pg, loc, deadline)
-        _mouse(pg, "mouseMoved", x, y)
+        _mouse(pg, "mouseMoved", x, y, modifiers=modifiers)
         try:
             pg.call_on(bid, JS_GUARD)
         except Exception:               # replaced as the mouse arrived: aim again
@@ -901,11 +992,20 @@ def _press_on(pg, loc, timeout_ms, press):
         time.sleep(POLL)
 
 
-def click(pg, loc, timeout_ms):
+def click(pg, loc, timeout_ms, modifiers=0):
+    _press_on(pg, loc, timeout_ms, lambda x, y: _press_release(pg, x, y, modifiers=modifiers), modifiers)
+
+
+def double_click(pg, loc, timeout_ms, modifiers=0):
     def press(x, y):
-        _mouse(pg, "mousePressed", x, y, button="left", buttons=1, clickCount=1)
-        _mouse(pg, "mouseReleased", x, y, button="left", buttons=0, clickCount=1)
-    _press_on(pg, loc, timeout_ms, press)
+        _press_release(pg, x, y, count=1, modifiers=modifiers)
+        _press_release(pg, x, y, count=2, modifiers=modifiers)
+    _press_on(pg, loc, timeout_ms, press, modifiers)
+
+
+def right_click(pg, loc, timeout_ms, modifiers=0):
+    _press_on(pg, loc, timeout_ms,
+              lambda x, y: _press_release(pg, x, y, button="right", modifiers=modifiers), modifiers)
 
 
 def hover(pg, loc, timeout_ms):
@@ -926,16 +1026,426 @@ def hit_at(pg, x, y):
     return pg.eval(f"__cx.hitAt({x!r}, {y!r})")
 
 
-def click_at(pg, x, y):
+def click_at(pg, x, y, modifiers=0):
     _check_point(pg, x, y)
-    _mouse(pg, "mouseMoved", x, y)
-    _mouse(pg, "mousePressed", x, y, button="left", buttons=1, clickCount=1)
-    _mouse(pg, "mouseReleased", x, y, button="left", buttons=0, clickCount=1)
+    _mouse(pg, "mouseMoved", x, y, modifiers=modifiers)
+    _press_release(pg, x, y, modifiers=modifiers)
+
+
+def double_click_at(pg, x, y, modifiers=0):
+    _check_point(pg, x, y)
+    _mouse(pg, "mouseMoved", x, y, modifiers=modifiers)
+    _press_release(pg, x, y, count=1, modifiers=modifiers)
+    _press_release(pg, x, y, count=2, modifiers=modifiers)
+
+
+def right_click_at(pg, x, y, modifiers=0):
+    _check_point(pg, x, y)
+    _mouse(pg, "mouseMoved", x, y, modifiers=modifiers)
+    _press_release(pg, x, y, button="right", modifiers=modifiers)
 
 
 def hover_at(pg, x, y):
     _check_point(pg, x, y)
     _mouse(pg, "mouseMoved", x, y)
+
+
+# --------------------------------------------------------------------------
+# scrolling
+# --------------------------------------------------------------------------
+JS_SCROLL_INFO = r"""function() {
+  const se = document.scrollingElement || document.documentElement;
+  const root = this === se || this === document.documentElement || this === document.body;
+  const t = root ? se : this;
+  const cw = root ? (document.documentElement.clientWidth || window.innerWidth) : t.clientWidth;
+  const ch = root ? (document.documentElement.clientHeight || window.innerHeight) : t.clientHeight;
+  const x = root ? (window.scrollX || se.scrollLeft || 0) : t.scrollLeft;
+  const y = root ? (window.scrollY || se.scrollTop || 0) : t.scrollTop;
+  return {x, y, maxX: Math.max(0, t.scrollWidth - cw), maxY: Math.max(0, t.scrollHeight - ch),
+          cw, ch};
+}"""
+
+JS_DESC = r"""function() {
+  const se = document.scrollingElement || document.documentElement;
+  if (this === se || this === document.documentElement || this === document.body) return 'page';
+  let d = this.tagName.toLowerCase();
+  if (this.id) d += '#' + this.id;
+  else if (typeof this.className === 'string' && this.className.trim())
+    d += '.' + this.className.trim().split(/\s+/).join('.');
+  return '<' + d + '>';
+}"""
+
+JS_SCROLL_TO = r"""function(x, y) {
+  const se = document.scrollingElement || document.documentElement;
+  const root = this === se || this === document.documentElement || this === document.body;
+  const opts = {};
+  if (x !== null && x !== undefined) opts.left = x;
+  if (y !== null && y !== undefined) opts.top = y;
+  if (root) window.scrollTo(opts); else this.scrollTo(opts);
+}"""
+
+JS_SCROLL_PARENT = r"""function() {
+  const flatParent = n => n.assignedSlot || n.parentNode || n.host;
+  const scrollable = el => {
+    if (!el || el.nodeType !== 1) return false;
+    const cs = getComputedStyle(el);
+    const yes = s => s === 'auto' || s === 'scroll' || s === 'overlay';
+    return ((yes(cs.overflowY) && el.scrollHeight > el.clientHeight + 1)
+            || (yes(cs.overflowX) && el.scrollWidth > el.clientWidth + 1));
+  };
+  for (let n = flatParent(this); n; n = flatParent(n)) {
+    if (n === document.body || n === document.documentElement) break;
+    if (scrollable(n)) return n;
+  }
+  return document.scrollingElement || document.documentElement;
+}"""
+
+
+def _root_scroller_bid(pg):
+    pg.enable("DOM")
+    remote = pg.eval("document.scrollingElement || document.documentElement", by_value=False)
+    bid = pg.backend_of(remote)
+    if bid is None:
+        raise DomError("could not find the page scroller", "bad-args")
+    return bid
+
+
+def _prepare_scroll(pg, loc, deadline):
+    if loc is not None:
+        _, pt, _ = _actionable(pg, loc, deadline, enabled=False, hit_test=False)
+        pg.enable("DOM")
+        remote = pg.eval(f"__cx.scrollAt({pt[0]!r}, {pt[1]!r})", by_value=False)
+        bid = pg.backend_of(remote) or _root_scroller_bid(pg)
+        point = pt
+    else:
+        bid = _root_scroller_bid(pg)
+        vw, vh = _viewport(pg)
+        if not vw or not vh:
+            raise DomError("could not read the viewport size", "bad-args")
+        point = (vw / 2, vh / 2)
+    desc = pg.call_on(bid, JS_DESC) or "page"
+    info = pg.call_on(bid, JS_SCROLL_INFO) or {}
+    return point, bid, info, desc
+
+
+def _wheel(pg, x, y, dx=0, dy=0, modifiers=0):
+    _mouse(pg, "mouseWheel", x, y, deltaX=dx, deltaY=dy, modifiers=modifiers)
+
+
+def _settle(pg, bid, quiet=0.05, timeout=2.0, target=None):
+    end = time.time() + max(0.05, timeout)
+    last, since = None, time.time()
+    info = {}
+    while True:
+        try:
+            info = pg.call_on(bid, JS_SCROLL_INFO) or {}
+        except Exception:
+            return info
+        if target is not None:
+            tx, ty = target
+            if abs(info.get("x", 0) - tx) <= 0.75 and abs(info.get("y", 0) - ty) <= 0.75:
+                return info
+        cur = (info.get("x"), info.get("y"))
+        if cur != last:
+            last, since = cur, time.time()
+        elif time.time() - since >= quiet:
+            return info
+        if time.time() >= end:
+            return info
+        time.sleep(0.015)
+
+
+def _at_end(info):
+    return (info.get("maxX", 0) <= info.get("x", 0) + 1
+            and info.get("maxY", 0) <= info.get("y", 0) + 1)
+
+
+def _scroll_result(desc, before, after, extra=None):
+    out = {
+        "element": desc,
+        "scrolled": {"x": round(after.get("x", 0) - before.get("x", 0), 3),
+                     "y": round(after.get("y", 0) - before.get("y", 0), 3)},
+        "position": {"x": round(after.get("x", 0), 3), "y": round(after.get("y", 0), 3)},
+        "atEnd": _at_end(after),
+    }
+    if extra:
+        out.update(extra)
+    return out
+
+
+def scroll_default(pg, loc, timeout_ms):
+    deadline = time.time() + timeout_ms / 1000
+    point, bid, before, desc = _prepare_scroll(pg, loc, deadline)
+    if before.get("maxY", 0) > before.get("y", 0) + 0.5:
+        dx, dy = 0, before.get("ch") or 0
+    elif before.get("maxX", 0) > before.get("x", 0) + 0.5:
+        dx, dy = before.get("cw") or 0, 0
+    else:
+        dx, dy = 0, before.get("ch") or 0
+    _wheel(pg, point[0], point[1], dx=dx, dy=dy)
+    after = _settle(pg, bid, quiet=0.04, timeout=max(0.2, min(1.5, deadline - time.time())))
+    return _scroll_result(desc, before, after)
+
+
+def scroll_by(pg, loc, dx, dy, timeout_ms):
+    deadline = time.time() + timeout_ms / 1000
+    point, bid, before, desc = _prepare_scroll(pg, loc, deadline)
+    _wheel(pg, point[0], point[1], dx=dx, dy=dy)
+    after = _settle(pg, bid, quiet=0.04, timeout=max(0.2, min(1.5, deadline - time.time())))
+    return _scroll_result(desc, before, after)
+
+
+def scroll_to(pg, loc, where, timeout_ms):
+    deadline = time.time() + timeout_ms / 1000
+    point, bid, before, desc = _prepare_scroll(pg, loc, deadline)
+    x = y = None
+    if where == "bottom":
+        if before.get("maxY", 0) > 0:
+            y = before["maxY"]
+        elif before.get("maxX", 0) > 0:
+            x = before["maxX"]
+    elif where == "top":
+        if before.get("maxY", 0) > 0:
+            y = 0
+        elif before.get("maxX", 0) > 0:
+            x = 0
+    if x is not None or y is not None:
+        pg.call_on(bid, JS_SCROLL_TO, x, y)
+    target = (before.get("x", 0) if x is None else x,
+              before.get("y", 0) if y is None else y)
+    after = _settle(pg, bid, quiet=0.15, timeout=max(0.3, min(4.0, deadline - time.time())),
+                    target=target)
+    return _scroll_result(desc, before, after)
+
+
+def scroll_into(pg, loc, timeout_ms):
+    deadline = time.time() + timeout_ms / 1000
+    pg.enable("DOM")
+    while True:
+        bid, why = None, "not found"
+        try:
+            bid = loc.find()
+            if bid is not None:
+                st = pg.call_on(bid, JS_STATE)
+                if st and st.get("connected") and st.get("visible"):
+                    break
+                why = "not visible" if st and st.get("connected") else "not found"
+        except DomError:
+            raise
+        except Exception:
+            why = "unstable"
+        bid = None
+        if time.time() >= deadline:
+            raise DomError(why)
+        time.sleep(POLL)
+    remote = pg.call_on_remote(bid, JS_SCROLL_PARENT)
+    scroller = pg.backend_of(remote) or _root_scroller_bid(pg)
+    desc = pg.call_on(scroller, JS_DESC) or "page"
+    before = pg.call_on(scroller, JS_SCROLL_INFO) or {}
+    try:
+        pg.c.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": bid})
+    except Exception:
+        pass
+    after = _settle(pg, scroller, quiet=0.2,
+                    timeout=max(0.3, min(4.0, deadline - time.time())))
+    if desc != "page":
+        root = _root_scroller_bid(pg)
+        if root != scroller:
+            _settle(pg, root, quiet=0.2,
+                    timeout=max(0.2, min(2.0, deadline - time.time())))
+            after = pg.call_on(scroller, JS_SCROLL_INFO) or after
+    return _scroll_result(desc, before, after,
+                          {"into": loc.desc, "matched": loc.matches, "hit": loc.hit})
+
+
+def scroll_until_text(pg, loc, text, timeout_ms):
+    import json as _j
+    deadline = time.time() + timeout_ms / 1000
+    point, bid, before, desc = _prepare_scroll(pg, loc, deadline)
+    expr = f"__cx.textInView({_j.dumps(text)})"
+    while True:
+        try:
+            if pg.eval(expr):
+                after = pg.call_on(bid, JS_SCROLL_INFO) or before
+                return _scroll_result(desc, before, after,
+                                      {"found": True, "untilText": text})
+        except DomError:
+            raise
+        except Exception:
+            pass
+        if time.time() >= deadline:
+            raise DomError(f"timeout: text {text!r} was not found after scrolling", "timeout")
+        info = pg.call_on(bid, JS_SCROLL_INFO) or before
+        maxy, maxx = info.get("maxY", 0), info.get("maxX", 0)
+        py, px = info.get("y", 0), info.get("x", 0)
+        if maxy > py + 0.5:
+            dx, dy = 0, max(20, min((info.get("ch") or 300) * 0.9, maxy - py))
+        elif maxx > px + 0.5:
+            dx, dy = max(20, min((info.get("cw") or 300) * 0.9, maxx - px)), 0
+        else:
+            # At the end: give an infinite feed a moment to load another batch.
+            end_wait = min(deadline, time.time() + 0.3)
+            moved = False
+            while time.time() < end_wait:
+                time.sleep(0.03)
+                try:
+                    if pg.eval(expr):
+                        after = pg.call_on(bid, JS_SCROLL_INFO) or info
+                        return _scroll_result(desc, before, after,
+                                              {"found": True, "untilText": text})
+                except DomError:
+                    raise
+                except Exception:
+                    pass
+                info2 = pg.call_on(bid, JS_SCROLL_INFO) or info
+                if (info2.get("maxY"), info2.get("maxX")) != (maxy, maxx):
+                    info = info2
+                    moved = True
+                    break
+            if not moved:
+                raise DomError(f"text {text!r} was not found (reached the end)", "not-found")
+            continue
+        _wheel(pg, point[0], point[1], dx=dx, dy=dy)
+        _settle(pg, bid, quiet=0.03, timeout=min(0.5, max(0.1, deadline - time.time())))
+
+
+# --------------------------------------------------------------------------
+# dragging
+# --------------------------------------------------------------------------
+def _point_valid(pg, bid, pt):
+    try:
+        vw, vh = _viewport(pg)
+        x, y = pt
+        if not vw or not vh or not (0 <= x < vw and 0 <= y < vh):
+            return False
+        hit = pg.call_on(bid, JS_HIT, x, y)
+        return bool(hit and hit.get("ok"))
+    except Exception:
+        return False
+
+
+def _resolve_drag(pg, src_loc, src_at, dst_loc, dst_at, dst_by, deadline):
+    src_hit = None
+    if src_at is not None:
+        _check_point(pg, src_at[0], src_at[1])
+        src_bid, src_pt = None, src_at
+        src_hit = hit_at(pg, src_at[0], src_at[1])
+    else:
+        src_bid, src_pt, _ = _actionable(pg, src_loc, deadline, enabled=False)
+    if dst_by is not None:
+        tx, ty = src_pt[0] + dst_by[0], src_pt[1] + dst_by[1]
+        try:
+            _check_point(pg, tx, ty)
+        except DomError:
+            raise DomError(
+                f"drag destination {tx:g},{ty:g} is outside the viewport; "
+                f"use a smaller --by or scroll first", "bad-args") from None
+        return src_pt, (tx, ty)
+    if dst_at is not None:
+        _check_point(pg, dst_at[0], dst_at[1])
+        if src_bid is not None and not _point_valid(pg, src_bid, src_pt):
+            src_bid, src_pt, _ = _actionable(pg, src_loc, deadline, enabled=False)
+        elif src_bid is None and hit_at(pg, src_pt[0], src_pt[1]) != src_hit:
+            raise DomError("the source point no longer hits the same element; "
+                           "use a locator source or scroll so both fit", "bad-args")
+        return src_pt, dst_at
+    dst_bid, dst_pt, _ = _actionable(pg, dst_loc, deadline, enabled=False)
+    if src_bid is not None:
+        if not _point_valid(pg, src_bid, src_pt):
+            try:
+                src_bid, src_pt, _ = _actionable(pg, src_loc, deadline, enabled=False)
+            except DomError:
+                raise DomError(
+                    f"source {src_loc.desc} and target {dst_loc.desc} are not both visible "
+                    f"in the viewport; scroll so both fit, or use --to/--by", "bad-args") from None
+            if not _point_valid(pg, dst_bid, dst_pt):
+                raise DomError(
+                    f"source {src_loc.desc} and target {dst_loc.desc} are not both visible "
+                    f"in the viewport; scroll so both fit, or use --to/--by", "bad-args")
+    elif hit_at(pg, src_pt[0], src_pt[1]) != src_hit:
+        raise DomError(
+            f"scrolling {dst_loc.desc} into view moved the page under the source point; "
+            f"use a locator source or scroll so both fit", "bad-args")
+    return src_pt, dst_pt
+
+
+def _drain_drag_intercepted(pg, wait_s):
+    data = None
+    end = time.time() + wait_s
+    for m in pg.events(end):
+        if m and m.get("method") == "Input.dragIntercepted":
+            data = (m.get("params") or {}).get("data")
+            break
+    return data
+
+
+def _drag_dispatch(pg, src_pt, dst_pt, steps, modifiers=0):
+    sx, sy = src_pt
+    tx, ty = dst_pt
+    steps = max(1, int(steps))
+    pts = [(sx + (tx - sx) * i / steps, sy + (ty - sy) * i / steps)
+           for i in range(1, steps + 1)]
+    down, last, native = False, (sx, sy), False
+    try:
+        pg.c.call("Input.setInterceptDrags", {"enabled": True})
+        _mouse(pg, "mouseMoved", sx, sy, modifiers=modifiers)
+        _mouse(pg, "mousePressed", sx, sy, button="left", buttons=1, clickCount=1,
+               modifiers=modifiers)
+        down = True
+        data = None
+        idx = 0
+        probe = min(len(pts), max(2, min(4, len(pts))))
+        for i in range(probe):
+            x, y = pts[i]
+            last = (x, y)
+            _mouse(pg, "mouseMoved", x, y, button="left", buttons=1, modifiers=modifiers)
+            idx = i + 1
+            data = _drain_drag_intercepted(pg, 0.03)
+            if data:
+                break
+        if not data:
+            while idx < len(pts):
+                x, y = pts[idx]
+                last = (x, y)
+                _mouse(pg, "mouseMoved", x, y, button="left", buttons=1, modifiers=modifiers)
+                idx += 1
+                data = _drain_drag_intercepted(pg, 0.0)
+                if data:
+                    break
+                time.sleep(0.004)
+        if not data:
+            data = _drain_drag_intercepted(pg, 0.04)
+        if data:
+            native = True
+            for typ in ("dragEnter", "dragOver", "drop"):
+                pg.c.call("Input.dispatchDragEvent",
+                          {"type": typ, "x": tx, "y": ty, "data": data, "modifiers": modifiers})
+            last = (tx, ty)
+        else:
+            _mouse(pg, "mouseReleased", tx, ty, button="left", buttons=0, clickCount=1,
+                   modifiers=modifiers)
+            down = False
+            last = (tx, ty)
+        return native
+    finally:
+        if down:
+            try:
+                _mouse(pg, "mouseReleased", last[0], last[1], button="left", buttons=0,
+                       clickCount=1, modifiers=modifiers)
+            except Exception:
+                pass
+        try:
+            pg.c.call("Input.setInterceptDrags", {"enabled": False})
+        except Exception:
+            pass
+
+
+def drag(pg, src_loc, src_at, dst_loc, dst_at, dst_by, timeout_ms, steps=10, modifiers=0):
+    deadline = time.time() + timeout_ms / 1000
+    src_pt, dst_pt = _resolve_drag(pg, src_loc, src_at, dst_loc, dst_at, dst_by, deadline)
+    native = _drag_dispatch(pg, src_pt, dst_pt, steps, modifiers=modifiers)
+    return {"from": {"x": src_pt[0], "y": src_pt[1]},
+            "to": {"x": dst_pt[0], "y": dst_pt[1]}, "native": native}
 
 
 SPECIAL_INPUT_TYPES = ("date", "time", "datetime-local", "month", "week", "range", "color")
@@ -1880,48 +2390,408 @@ def ref_locator(pg, entry, label):
 # tree helper
 # --------------------------------------------------------------------------
 EXPAND_ROLES = ("treeitem", "menuitem", "button", "link")
+OPEN_WAIT = 1.0                         # s; a tree that answers a click has done so by then
+
+JS_IN_SCOPE = r"""function(cand) {
+  const flatUp = n => n.assignedSlot || n.parentNode || n.host;
+  const contains = (root, node) => {
+    for (let n = node; n; n = flatUp(n)) if (n === root) return true;
+    return false;
+  };
+  if (contains(this, cand)) return true;
+  const doc = this.ownerDocument || document;
+  const byId = id => {
+    try {
+      const r = this.getRootNode && this.getRootNode();
+      if (r && r.getElementById) { const e = r.getElementById(id); if (e) return e; }
+    } catch (e) {}
+    return doc.getElementById(id);
+  };
+  for (const id of (this.getAttribute('aria-owns') || '').split(/\s+/).filter(Boolean)) {
+    const root = byId(id);
+    if (root && contains(root, cand)) return true;
+  }
+  const lvlOf = el => {
+    if (!el || el.nodeType !== 1) return null;
+    const a = el.getAttribute && el.getAttribute('aria-level');
+    if (a) { const n = parseInt(a, 10); if (!isNaN(n)) return n; }
+    return null;
+  };
+  const myLvl = lvlOf(this);
+  if (myLvl !== null) {
+    let sib = this.nextElementSibling;
+    while (sib) {
+      const l = lvlOf(sib);
+      if (l !== null && l <= myLvl) break;
+      if (contains(sib, cand)) return true;
+      sib = sib.nextElementSibling;
+    }
+  }
+  return false;
+}"""
+
+JS_HAS_CHILDREN = r"""function() {
+  const visible = el => {
+    if (!el || !el.isConnected || el.nodeType !== 1) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none';
+  };
+  const isItem = el => {
+    const r = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+    return r === 'treeitem' || r.startsWith('menuitem') || r === 'option';
+  };
+  const doc = this.ownerDocument || document;
+  const check = root => {
+    const stack = [root];
+    while (stack.length) {
+      const n = stack.pop();
+      for (const c of n.children) {
+        if (isItem(c) && visible(c)) return true;
+        stack.push(c);
+      }
+      if (n.shadowRoot) for (const c of n.shadowRoot.children) {
+        if (isItem(c) && visible(c)) return true;
+        stack.push(c);
+      }
+    }
+    return false;
+  };
+  for (const id of (this.getAttribute('aria-owns') || '').split(/\s+/).filter(Boolean)) {
+    const root = doc.getElementById(id);
+    if (!root) continue;
+    if (isItem(root) && visible(root)) return true;
+    if (check(root)) return true;
+  }
+  const ownStack = [this];
+  while (ownStack.length) {
+    const n = ownStack.pop();
+    for (const c of n.children) {
+      if (isItem(c) && visible(c)) return true;
+      ownStack.push(c);
+    }
+    if (n.shadowRoot) for (const c of n.shadowRoot.children) {
+      if (isItem(c) && visible(c)) return true;
+      ownStack.push(c);
+    }
+  }
+  const lvl = parseInt(this.getAttribute('aria-level') || '', 10);
+  if (!isNaN(lvl)) {
+    let sib = this.nextElementSibling;
+    while (sib) {
+      const sl = parseInt(sib.getAttribute('aria-level') || '', 10);
+      if (!isNaN(sl) && sl <= lvl) break;
+      if (isItem(sib) && visible(sib)) return true;
+      if (visible(sib) && sib.querySelector &&
+          sib.querySelector('[role=treeitem],[role=menuitem],[role=option]')) return true;
+      sib = sib.nextElementSibling;
+    }
+  }
+  return false;
+}"""
+
+JS_TOGGLE = r"""function() {
+  const visible = el => {
+    if (!el || !el.isConnected || el.nodeType !== 1) return false;
+    const r = el.getBoundingClientRect();
+    if (r.width <= 0 || r.height <= 0) return false;
+    const s = getComputedStyle(el);
+    return s.visibility !== 'hidden' && s.display !== 'none';
+  };
+  const ARROW = /^[\s\u25b2-\u25b5\u25b6-\u25c5\u2190-\u21ff\u2023\u00b7\u2022\u25b8\u25be\u25c0\u25c2\u25c4+\u2212-]+$/;
+  const ownText = el => (el.innerText || el.textContent || '').replace(/\s+/g, ' ').trim();
+  const isControlLike = el => {
+    const tag = el.tagName;
+    if (['BUTTON', 'INPUT', 'SELECT', 'TEXTAREA', 'OPTION', 'SUMMARY'].includes(tag)) return true;
+    const r = ((el.getAttribute && el.getAttribute('role')) || '').toLowerCase();
+    if (r === 'button' || r === 'checkbox' || r === 'switch') return true;
+    const al = ((el.getAttribute && el.getAttribute('aria-label')) || '').toLowerCase();
+    if (/\b(toggle|expand|collapse|arrow|chevron)\b/.test(al)) return true;
+    const cls = typeof el.className === 'string' ? el.className.toLowerCase() : '';
+    return /\b(arrow|toggle|expander|chevron|caret|icon)\b/.test(cls);
+  };
+  const found = [];
+  const walk = el => {
+    const kids = el.shadowRoot ? [...el.shadowRoot.children, ...el.children] : [...el.children];
+    for (const c of kids) {
+      if (!visible(c)) continue;
+      const txt = ownText(c);
+      if (isControlLike(c) || (txt && txt.length <= 3 && ARROW.test(txt))) {
+        if (!found.includes(c)) found.push(c);
+      }
+      walk(c);
+    }
+  };
+  walk(this);
+  const real = found.find(c => c.tagName === 'BUTTON'
+    || ((c.getAttribute('role') || '').toLowerCase() === 'button'));
+  return real || found[0] || null;
+}"""
 
 
-def _segment_match(pg, seg, scope):
-    """Best AX node for one path segment: an exact (folded) name beats a substring,
-    and with a scope only descendants of the previous item count."""
+def _in_scope(pg, scope_bid, cand_bid):
+    try:
+        return bool(pg.call_on(scope_bid, JS_IN_SCOPE, ("node", cand_bid)))
+    except Exception:
+        return False
+
+
+def _scope_level(pg, bid):
+    try:
+        return pg.call_on(bid, "function(){const a=this.getAttribute('aria-level');"
+                               "if(a===null)return null;const n=parseInt(a,10);"
+                               "return isNaN(n)?null:n}")
+    except Exception:
+        return None
+
+
+def _aria_expanded(pg, bid):
+    try:
+        return pg.call_on(bid, "function(){const v=this.getAttribute('aria-expanded');"
+                               "return v===null?null:v==='true'}")
+    except Exception:
+        return None
+
+
+def _has_children(pg, bid):
+    try:
+        return bool(pg.call_on(bid, JS_HAS_CHILDREN))
+    except Exception:
+        return False
+
+
+def _find_toggle_bid(pg, bid):
+    try:
+        remote = pg.call_on_remote(bid, JS_TOGGLE)
+        return pg.backend_of(remote)
+    except Exception:
+        return None
+
+
+class _ItemScope:
+    """The last matched tree item, re-findable after the page re-renders its rows."""
+
+    def __init__(self, pg, bid, role, name, parent=None, level=None):
+        self.pg, self.bid, self.role, self.name = pg, bid, role, name
+        self.parent, self.level = parent, level
+
+    def resolve(self):
+        if self.bid is not None and _connected(self.pg, self.bid):
+            return self.bid
+        parent_bid = self.parent.resolve() if self.parent is not None else None
+        if self.parent is not None and parent_bid is None:
+            return None
+        hits = [h for h in role_matches(self.pg, self.role, self.name, exact=True)
+                if _has_box(self.pg, h[0])]
+        if parent_bid is not None:
+            hits = [h for h in hits if _in_scope(self.pg, parent_bid, h[0])]
+        if self.level is not None:
+            same = [h for h in hits if _scope_level(self.pg, h[0]) == self.level]
+            hits = same or hits
+        if not hits:
+            return None
+        self.bid = hits[0][0]
+        return self.bid
+
+
+def _segment_match(pg, seg, scope_bid):
+    """Best AX node for one path segment: an exact (folded) name beats a substring even
+    across roles, and with a scope only nodes inside that item's tree branch count."""
+    exact, sub = {}, {}
     for role in EXPAND_ROLES:
-        hits = [h for h in role_matches(pg, role, seg) if _has_box(pg, h[0])]
-        if scope is not None:
-            hits = [h for h in hits if h[0] != scope and pg.call_on(scope, JS_CONTAINS, ("node", h[0]))]
-        if hits:
-            exact = [h for h in hits if _fold(h[1]) == _fold(seg)]
-            return role, (exact or hits)[0]
+        for bid, name, props in role_matches(pg, role, seg):
+            if bid == scope_bid or not _has_box(pg, bid):
+                continue
+            if scope_bid is not None and not _in_scope(pg, scope_bid, bid):
+                continue
+            group = exact if _fold(name) == _fold(seg) else sub
+            group.setdefault(role, []).append((bid, name, props))
+    for group in (exact, sub):
+        for role in EXPAND_ROLES:
+            hits = group.get(role)
+            if hits:
+                return role, hits[0]
     return None, None
+
+
+def _expand_scroller(pg, scope_bid):
+    try:
+        pg.enable("DOM")
+        if scope_bid is not None:
+            remote = pg.call_on_remote(scope_bid, JS_SCROLL_PARENT)
+        else:
+            remote = pg.eval("__cx.treeScroller()", by_value=False)
+        return pg.backend_of(remote)
+    except Exception:
+        return None
+
+
+def _scroller_point(pg, bid):
+    try:
+        if (pg.call_on(bid, JS_DESC) or "") == "page":
+            vw, vh = _viewport(pg)
+            return (vw / 2, vh / 2) if vw and vh else None
+        pt = _quad(pg, bid)
+        if pt is None:
+            try:
+                pg.c.call("DOM.scrollIntoViewIfNeeded", {"backendNodeId": bid})
+            except Exception:
+                pass
+            pt = _quad(pg, bid)
+        return pt
+    except Exception:
+        return None
+
+
+JS_LOADING = r"""function() {
+  const own = this.closest('[aria-busy=true]') || this.querySelector('[aria-busy=true],[role=progressbar]');
+  if (own) return true;
+  return [...this.querySelectorAll('*')].concat(this).some(el => typeof el.className === 'string'
+    && /(^|[\s_-])(loading|spinner|spin)([\s_-]|$)/i.test(el.className) && el.getClientRects().length > 0);
+}"""
+
+
+def _is_loading(pg, bid):
+    try:
+        return bool(pg.call_on(bid, JS_LOADING))
+    except Exception:
+        return False
+
+
+def _wait_item_open(pg, scope, had_children, deadline):
+    """Did the item open? A short wait, for one that needs another gesture; as long as the
+    level has, for one that shows it is loading: a second gesture would close it again."""
+    end = min(deadline, time.time() + OPEN_WAIT)
+    while True:
+        bid = scope.resolve()
+        if bid is not None:
+            if _aria_expanded(pg, bid) is True:
+                return True, bid
+            if not had_children and _has_children(pg, bid):
+                return True, bid
+        if time.time() >= end:
+            if time.time() >= deadline or bid is None or not _is_loading(pg, bid):
+                return False, bid
+        time.sleep(0.05)
+
+
+def _remaining_ms(deadline):
+    return int(max(1.0, (deadline - time.time()) * 1000))
 
 
 def expand_path(pg, segments, timeout_ms):
     """Open a menu tree level by level: each segment is found under the previous one;
-    a collapsed item is clicked open, an open one left alone, the last one clicked.
-    Returns the steps taken. Raises NotFound naming the segment that never appeared."""
+    a collapsed item is opened (click, then its toggle child, then ArrowRight), an open
+    one left alone, the last one clicked once on its own row. Returns the steps taken.
+    Raises NotFound naming the segment that never appeared (or the item that did not open)."""
     steps, scope = [], None
     for k, seg in enumerate(segments):
         last = k == len(segments) - 1
         deadline = time.time() + timeout_ms / 1000
+        role = hit = None
+        scroller_bid, scroll_done = None, False
         while True:
-            role, hit = _segment_match(pg, seg, scope)
-            if hit or time.time() >= deadline:
+            scope_bid = scope.resolve() if scope is not None else None
+            if scope is None or scope_bid is not None:
+                role, hit = _segment_match(pg, seg, scope_bid)
+            if hit:
                 break
+            if time.time() >= deadline:
+                break
+            if not scroll_done:
+                if scroller_bid is None:
+                    scroller_bid = _expand_scroller(pg, scope_bid)
+                moved = False
+                info = {}
+                if scroller_bid is not None:
+                    try:
+                        info = pg.call_on(scroller_bid, JS_SCROLL_INFO) or {}
+                    except Exception:
+                        scroller_bid, info = None, {}
+                if info:
+                    maxy, maxx = info.get("maxY", 0), info.get("maxX", 0)
+                    py, px = info.get("y", 0), info.get("x", 0)
+                    dx = dy = 0
+                    if maxy > py + 0.5:
+                        dy = max(30, min((info.get("ch") or 300) * 0.85, maxy - py))
+                    elif maxx > px + 0.5:
+                        dx = max(30, min((info.get("cw") or 300) * 0.85, maxx - px))
+                    else:
+                        scroll_done = True
+                    if dx or dy:
+                        pt = _scroller_point(pg, scroller_bid)
+                        if pt is not None:
+                            _wheel(pg, pt[0], pt[1], dx=dx, dy=dy)
+                            _settle(pg, scroller_bid, quiet=0.04, timeout=0.5)
+                            moved = True
+                        else:
+                            scroll_done = True
+                if moved:
+                    continue
             time.sleep(POLL)
         if not hit:
             where = f" under {segments[k - 1]!r}" if k else ""
             raise NotFound(f"no tree/menu item named {seg!r}{where}")
         bid, name, props = hit
+        level = props.get("level")
+        try:
+            level = int(level) if level is not None else _scope_level(pg, bid)
+        except (TypeError, ValueError):
+            level = _scope_level(pg, bid)
         expanded = props.get("expanded")
+        if isinstance(expanded, str):
+            expanded = expanded == "true"
+        exp_attr = _aria_expanded(pg, bid)
+        if exp_attr is not None:
+            expanded = exp_attr
         loc = by_backend(pg, bid, f"{role} {name!r}")
+        cur_scope = _ItemScope(pg, bid, role, name, parent=scope, level=level)
         if last:
-            click(pg, loc, timeout_ms)
-            action = "clicked"
+            click(pg, loc, _remaining_ms(deadline))
+            steps.append({"segment": seg, "role": role, "name": name,
+                          "action": "clicked", "via": "click"})
         elif expanded is True:
-            action = "already-expanded"
+            steps.append({"segment": seg, "role": role, "name": name,
+                          "action": "already-expanded"})
         else:
-            click(pg, loc, timeout_ms)
-            action = "expanded" if expanded is False else "clicked"
-        steps.append({"segment": seg, "role": role, "name": name, "action": action})
-        scope = bid if role == "treeitem" else None
+            action, via = "clicked", "click"
+            if expanded is False:
+                had = _has_children(pg, bid)
+                click(pg, loc, _remaining_ms(deadline))
+                ok, new_bid = _wait_item_open(pg, cur_scope, had, deadline)
+                if ok:
+                    action, via = "expanded", "click"
+                    if new_bid:
+                        cur_scope.bid = new_bid
+                else:
+                    tb = _find_toggle_bid(pg, cur_scope.resolve() or bid)
+                    if tb is not None:
+                        tloc = by_backend(pg, tb, f"toggle for {name!r}")
+                        click(pg, tloc, _remaining_ms(deadline))
+                        ok, new_bid = _wait_item_open(pg, cur_scope, had, deadline)
+                        if ok:
+                            action, via = "expanded", "toggle"
+                            if new_bid:
+                                cur_scope.bid = new_bid
+                    if action != "expanded":
+                        cur = cur_scope.resolve() or bid
+                        try:
+                            pg.c.call("DOM.focus", {"backendNodeId": cur})
+                        except Exception:
+                            pass
+                        key(pg, "ArrowRight")
+                        ok, new_bid = _wait_item_open(pg, cur_scope, had, deadline)
+                        if ok:
+                            action, via = "expanded", "key"
+                            if new_bid:
+                                cur_scope.bid = new_bid
+                    if action != "expanded":
+                        raise NotFound(f"{role} {name!r} did not open "
+                                       f"(tried click, toggle and ArrowRight)")
+            else:
+                click(pg, loc, _remaining_ms(deadline))
+            steps.append({"segment": seg, "role": role, "name": name,
+                          "action": action, "via": via})
+        scope = cur_scope if (role == "treeitem" or level is not None) else None
     return steps

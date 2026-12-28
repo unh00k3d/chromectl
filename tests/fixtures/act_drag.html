@@ -1,0 +1,130 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>act drag</title>
+<style>
+  body { margin: 8px; font-family: sans-serif; }
+  .sitem { width: 160px; height: 28px; line-height: 28px; margin: 4px; padding-left: 6px;
+           background: #dde; border: 1px solid #889; user-select: none; cursor: grab; }
+  .sitem.dragging { background: #fdd; }
+  #dragsrc { width: 120px; height: 36px; line-height: 36px; background: #dfd; border: 1px solid #393;
+             display: inline-block; cursor: grab; }
+  #dropzone { width: 120px; height: 36px; line-height: 36px; background: #def; border: 1px dashed #36c;
+              display: inline-block; margin-left: 20px; }
+  #track { position: relative; width: 300px; height: 30px; background: #ddd; margin: 10px 0; }
+  #knob { position: absolute; left: 0; top: 0; width: 20px; height: 30px; background: #36c; cursor: pointer; }
+  #pad { display: block; width: 400px; height: 200px; border: 1px solid #000; }
+  .gap { height: 2600px; }
+</style></head>
+<body>
+  <div id="farsrc" style="width:100px;height:24px;background:#ffd;border:1px solid #aa0">far source</div>
+  <ul id="sortable" style="list-style:none;padding:0;margin:6px 0">
+    <li class="sitem" data-id="a">Alpha</li>
+    <li class="sitem" data-id="b">Beta</li>
+    <li class="sitem" data-id="c">Gamma</li>
+  </ul>
+  <div id="order">a,b,c</div>
+  <div>
+    <div id="dragsrc" draggable="true">Drag Source</div>
+    <div id="dropzone" role="button" aria-label="Drop Zone">Drop Zone</div>
+  </div>
+  <div id="dropres">idle</div>
+  <div id="dndlog"></div>
+  <div id="track"><div id="knob"></div></div>
+  <div id="slidres">0</div>
+  <canvas id="pad" width="400" height="200"></canvas>
+  <div id="gap" class="gap"></div>
+  <div id="fartgt" style="width:120px;height:30px;background:#fdd">far target</div>
+  <script>
+    const $ = id => document.getElementById(id);
+    window.__down = false;
+    document.addEventListener('mousedown', () => { window.__down = true; });
+    document.addEventListener('mouseup', () => { window.__down = false; });
+
+    // pointer sortable list
+    const sortable = $('sortable');
+    let dragItem = null, overItem = null;
+    for (const li of document.querySelectorAll('.sitem')) {
+      li.addEventListener('pointerdown', e => {
+        dragItem = li;
+        overItem = null;
+        li.classList.add('dragging');
+        e.preventDefault();
+      });
+    }
+    document.addEventListener('pointermove', e => {
+      if (!dragItem) return;
+      overItem = null;
+      for (const li of document.querySelectorAll('.sitem')) {
+        if (li === dragItem) continue;
+        const r = li.getBoundingClientRect();
+        if (e.clientY >= r.top && e.clientY <= r.bottom) { overItem = li; break; }
+      }
+    });
+    document.addEventListener('pointerup', () => {
+      if (!dragItem) return;
+      if (overItem) {
+        const items = [...document.querySelectorAll('.sitem')];
+        const from = items.indexOf(dragItem), to = items.indexOf(overItem);
+        const ref = from < to ? overItem.nextSibling : overItem;
+        sortable.insertBefore(dragItem, ref);
+      }
+      dragItem.classList.remove('dragging');
+      dragItem = null;
+      overItem = null;
+      $('order').textContent = [...document.querySelectorAll('.sitem')].map(li => li.dataset.id).join(',');
+    });
+
+    // native HTML5 drag and drop
+    const dndlog = [];
+    window.__dndlog = dndlog;
+    const showLog = () => { $('dndlog').textContent = dndlog.join(','); };
+    $('dragsrc').addEventListener('dragstart', e => {
+      e.dataTransfer.setData('text/plain', 'payload-42');
+      e.dataTransfer.effectAllowed = 'copy';
+      dndlog.push('dragstart');
+      showLog();
+    });
+    $('dropzone').addEventListener('dragenter', e => { e.preventDefault(); dndlog.push('dragenter'); showLog(); });
+    $('dropzone').addEventListener('dragover', e => {
+      e.preventDefault();
+      e.dataTransfer.dropEffect = 'copy';
+      if (dndlog[dndlog.length - 1] !== 'dragover') { dndlog.push('dragover'); showLog(); }
+    });
+    $('dropzone').addEventListener('drop', e => {
+      e.preventDefault();
+      const t = e.dataTransfer.getData('text/plain');
+      $('dropres').textContent = t;
+      dndlog.push('drop:' + t);
+      showLog();
+    });
+    $('dragsrc').addEventListener('dragend', () => { dndlog.push('dragend'); showLog(); });
+
+    // custom range-like slider
+    const track = $('track'), knob = $('knob');
+    let sliding = false;
+    knob.addEventListener('pointerdown', e => { sliding = true; try { knob.setPointerCapture(e.pointerId); } catch (x) {} });
+    document.addEventListener('pointermove', e => {
+      if (!sliding) return;
+      const r = track.getBoundingClientRect();
+      const left = Math.max(0, Math.min(r.right - knob.offsetWidth, e.clientX) - r.left);
+      knob.style.left = left + 'px';
+      $('slidres').textContent = String(Math.round(left));
+    });
+    document.addEventListener('pointerup', () => { sliding = false; });
+
+    // canvas point recorder
+    const pad = $('pad'), ctx = pad.getContext('2d');
+    window.__points = [];
+    let drawing = false;
+    function addPoint(e) {
+      const r = pad.getBoundingClientRect();
+      const p = { x: Math.round(e.clientX - r.left), y: Math.round(e.clientY - r.top) };
+      window.__points.push(p);
+      ctx.fillRect(p.x, p.y, 2, 2);
+    }
+    pad.addEventListener('mousedown', e => { drawing = true; addPoint(e); });
+    pad.addEventListener('mousemove', e => { if (drawing) addPoint(e); });
+    window.addEventListener('mouseup', e => { if (drawing) { addPoint(e); drawing = false; } });
+  </script>
+</body>
+</html>

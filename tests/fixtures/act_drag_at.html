@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>act drag at</title>
+<style> body { margin: 0; height: 100vh; } </style></head>
+<body>
+  <div id="log"></div>
+  <script>
+    window.__mouse = [];
+    for (const kind of ['mousedown', 'mousemove', 'mouseup']) {
+      document.addEventListener(kind, e => {
+        window.__mouse.push({type: kind, x: Math.round(e.clientX), y: Math.round(e.clientY)});
+        document.getElementById('log').textContent = window.__mouse.length;
+      });
+    }
+    window.__down = false;
+    document.addEventListener('mousedown', () => { window.__down = true; });
+    document.addEventListener('mouseup', () => { window.__down = false; });
+  </script>
+</body>
+</html>

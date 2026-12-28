@@ -840,7 +840,6 @@ def test_f7_goto_timeout_limits_the_whole_command(jcli, tab, traffic):
 
 
 # --- G. missing actions -------------------------------------------------------------
-@gap("G", 5)
 @pytest.mark.parametrize("name,path,check,want", [
     ("expand-below-fold.html", "Node Bottom > Child", "document.title", "child of Node Bottom"),
     ("trees-flat-and-nested.html", "Vegetables > Carrot", "document.getElementById('log').textContent",
