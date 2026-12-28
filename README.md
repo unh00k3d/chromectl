@@ -356,7 +356,7 @@ returns the same elements inline. Locate an element by any of: `--ref`, `--selec
 Every command takes `--json` and prints exactly one JSON value on stdout. **Failures
 do too** — `{"ok": false, "error": {"kind": "timeout", "message": "…"}}`, still with a
 non-zero exit — so a script that parses stdout always gets a value instead of an empty
-string plus red prose on stderr. `kind` is one of `bad-args`, `no-instance`, `no-target`, `not-found`, `exists`, `timeout`, `js-exception`, `no-snapshot`, `no-history`, `no-storage`, `close-failed`, `navigation-failed`, `launch-failed`, `missing-dep`, `tool-failed`, `connection`, `cdp`.
+string plus red prose on stderr. `kind` is one of `bad-args`, `no-instance`, `no-target`, `not-found`, `exists`, `timeout`, `js-exception`, `no-snapshot`, `no-history`, `no-storage`, `close-failed`, `navigation-failed`, `launch-failed`, `missing-dep`, `tool-failed`, `mismatch`, `connection`, `cdp`.
 
 What counts as success: `open` and `goto` report `status` and `loaded`; an HTTP 404 is
 `ok: true` with `status: 404`, a DNS or connection failure is `ok: false`

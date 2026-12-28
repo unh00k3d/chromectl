@@ -181,7 +181,7 @@ JS_READ_VALUE = r"""function() {
   const cs = getComputedStyle(this);
   const r = this.getBoundingClientRect();
   const hidden_editor = tag === 'textarea' &&
-      (parseFloat(cs.opacity) === 0 || r.width <= 2 || r.height <= 2
+      (parseFloat(cs.opacity) === 0 || cs.color === 'rgba(0, 0, 0, 0)' || r.width <= 2 || r.height <= 2
        || this.getAttribute('aria-hidden') === 'true');
   return {ok: true, value, kind, tag, password: tag === 'input' && type === 'password',
           hidden_editor};
@@ -633,31 +633,15 @@ def _compare_values(expected, actual, info):
     return expected, actual
 
 
-def _check_focus_after(pg, loc, expected):
-    """The target may have been replaced during the fill: re-find it and require that it
-    (or something inside it) still has focus. Returns the current backend id, or None
-    when the target can no longer be found/read."""
+def _focus_note(pg, loc):
+    """Where the focus went, for the message of a mismatch. Not an error by itself: a
+    one-time-code field moves on by design once it has its digit."""
     bid = loc.find()
-    if bid is None:
-        return None
-    fs = _focus_state(pg, bid)
-    if fs is None:
-        return None
-    if not fs.get("took"):
-        actual = ""
-        try:
-            info = pg.call_on(bid, JS_READ_VALUE)
-            if info and info.get("ok"):
-                actual = info.get("value") or ""
-        except Exception:
-            pass
-        raise DomError(f"focus moved during fill of {loc.desc}: "
-                       f"{fs.get('active') or 'another element'} has it",
-                       "mismatch", expected=expected, actual=actual)
-    return bid
+    fs = _focus_state(pg, bid) if bid is not None else None
+    return f" ({fs.get('active') or 'another element'} has the focus now)" if fs and not fs.get("took") else ""
 
 
-def _read_back(pg, loc, expected, timeout_ms):
+def _read_back(pg, loc, expected):
     """Read the field back after input events settle (a framework may re-render it),
     re-finding it through the locator when the page replaced the node. Raises mismatch
     with expected/actual; returns {verified: false} when nothing can be read."""
@@ -691,7 +675,7 @@ def _read_back(pg, loc, expected, timeout_ms):
                f"got {len(act_cmp)} characters")
     else:
         msg = f"fill mismatch on {loc.desc}: expected {exp_cmp!r}, got {act_cmp!r}"
-    raise DomError(msg, "mismatch", expected=exp_cmp, actual=act_cmp)
+    raise DomError(msg + _focus_note(pg, loc), "mismatch", expected=exp_cmp, actual=act_cmp)
 
 
 def fill(pg, loc, value, timeout_ms):
@@ -711,18 +695,15 @@ def fill(pg, loc, value, timeout_ms):
         chosen = pg.call_on(bid, JS_SELECT_OPTION, value)
         if chosen is None:
             raise DomError(f"no option {value!r} in {loc.desc}", "not-found")
-        if _check_focus_after(pg, loc, chosen) is None:
-            return {"verified": False}
-        return _read_back(pg, loc, chosen, timeout_ms)
+        return _read_back(pg, loc, chosen)
     if tag == "input" and typ in SPECIAL_INPUT_TYPES:
         pg.call_on(bid, JS_SET_NATIVE, value)
-        if _check_focus_after(pg, loc, value) is None:
-            return {"verified": False}
-        return _read_back(pg, loc, value, timeout_ms)
+        return _read_back(pg, loc, value)
     pg.call_on(bid, JS_SELECT_ALL)
-    # Editors such as Monaco keep the document outside their hidden textarea: a DOM
-    # selection only reaches the window in it, so also send the real select-all chord.
-    key(pg, "Mod+A")
+    if tag == "textarea" and (pg.call_on(bid, JS_READ_VALUE) or {}).get("hidden_editor"):
+        # Monaco keeps the document outside its hidden textarea: a DOM selection only covers
+        # the part in it. Not for other fields, where the page may use the shortcut itself.
+        key(pg, "Mod+A")
     if value:
         pg.c.call("Input.insertText", {"text": value})
     else:
@@ -731,9 +712,7 @@ def fill(pg, loc, value, timeout_ms):
         pg.call_on(bid, JS_CHANGE)
     except Exception:
         pass
-    if _check_focus_after(pg, loc, value) is None:
-        return {"verified": False}
-    return _read_back(pg, loc, value, timeout_ms)
+    return _read_back(pg, loc, value)
 
 
 VALID_KEYS = ("single characters, F1-F12, Enter, Tab, Escape, Backspace, Delete, Insert, "
@@ -771,8 +750,9 @@ PUNCT_KEYS = {
 }
 MOD_BITS = {"Alt": 1, "Control": 2, "Meta": 4, "Shift": 8}
 _EVENT_MODS = {"Alt", "Control", "Meta"}
-SHIFTED_DIGITS = {"1": "!", "2": "@", "3": "#", "4": "$", "5": "%",
-                  "6": "^", "7": "&", "8": "*", "9": "(", "0": ")"}
+SHIFTED = {"1": "!", "2": "@", "3": "#", "4": "$", "5": "%", "6": "^", "7": "&", "8": "*",
+           "9": "(", "0": ")", "-": "_", "=": "+", "[": "{", "]": "}", "\\": "|", ";": ":",
+           "'": '"', ",": "<", ".": ">", "/": "?", "`": "~"}
 
 
 def _parse_key(spec):
@@ -849,20 +829,22 @@ def key(pg, spec):
         elif "0" <= ch <= "9":
             code, vk, natural = "Digit" + ch, ord(ch), ch
             if "Shift" in modset:
-                key_name = natural = SHIFTED_DIGITS[ch]
+                key_name = natural = SHIFTED[ch]
         elif ch in PUNCT_KEYS:
             code, vk, need_shift = PUNCT_KEYS[ch]
             if need_shift and not mods:
                 derived_shift = True
-            natural = ch
+            if "Shift" in modset:
+                key_name = SHIFTED.get(ch, ch)
+            natural = key_name
         else:
             code, vk, natural = "", 0, ch
     else:
         raise DomError(f"unknown key {spec!r} (valid: {VALID_KEYS})", "bad-args")
     bits = sum(MOD_BITS[m] for m in modset) | (MOD_BITS["Shift"] if derived_shift else 0)
     text = "" if (modset & _EVENT_MODS) else natural
-    if name in NAMED_KEYS and "Shift" in modset:
-        text = ""
+    if name == "Tab" and "Shift" in modset:
+        text = ""                       # moves the focus back; Shift+Enter still breaks a line
     commands = _mac_commands(modset, name)
     down = {"type": "keyDown" if text else "rawKeyDown", "key": key_name, "code": code,
             "windowsVirtualKeyCode": vk, "nativeVirtualKeyCode": vk, "modifiers": bits}

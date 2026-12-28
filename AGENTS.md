@@ -174,7 +174,7 @@ itself still has side-channels.
 failures: `{"ok": false, "error": {"kind": "...", "message": "..."}}`, still with a
 non-zero exit — so parsing stdout always yields a value instead of an empty string.
 
-Branch on `error.kind`: `bad-args`, `no-instance`, `no-target`, `not-found`, `exists`, `timeout`, `js-exception`, `no-snapshot`, `no-history`, `no-storage`, `close-failed`, `navigation-failed`, `launch-failed`, `missing-dep`, `tool-failed`, `connection`, `cdp`.
+Branch on `error.kind`: `bad-args`, `no-instance`, `no-target`, `not-found`, `exists`, `timeout`, `js-exception`, `no-snapshot`, `no-history`, `no-storage`, `close-failed`, `navigation-failed`, `launch-failed`, `missing-dep`, `tool-failed`, `mismatch`, `connection`, `cdp`.
 
 `run --json` returns the whole batch at once — every step runs in its own `--json`
 mode and its result is captured:

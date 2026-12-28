@@ -3,6 +3,7 @@
 Fixtures are the `input_*.html` pages in tests/fixtures; the existing A1/A2/A3
 repros stay in tests/test_gaps.py.
 """
+import json
 import sys
 
 import pytest
@@ -324,3 +325,45 @@ def test_run_fill_form_mismatch_extras(jcli, server):
     r = got["results"][1]
     assert r["ok"] is False and r["error"]["kind"] == "mismatch", r
     assert r["expected"] == "12345" and r["actual"] == "123", r
+
+
+# --- found in review --------------------------------------------------------
+def _inject(jcli, tid, html, script="1"):
+    eval_js(jcli, tid, f"document.body.innerHTML = {json.dumps(html)}; {script}; 1")
+
+
+def test_fill_of_a_code_field_that_moves_on_is_not_a_mismatch(jcli, page):
+    """One box per digit: the page moves the focus itself, after taking the value."""
+    with page("/index.html") as tid:
+        _inject(jcli, tid, "<input id=a maxlength=1><input id=b maxlength=1>",
+                "document.getElementById('a').addEventListener('input', () => document.getElementById('b').focus())")
+        got, rc = jcli("fill", tid, "7", "--selector", "#a")
+        assert rc == 0 and got["actual"] == "7" and got["verified"] is True, got
+        assert eval_js(jcli, tid, "[a.value, b.value, document.activeElement.id]") == ["7", "", "b"]
+
+
+def test_fill_sends_no_shortcut_to_an_ordinary_field(jcli, page):
+    """A page may have its own Cmd+A. Only an editor that hides its textarea needs the key."""
+    with page("/index.html") as tid:
+        _inject(jcli, tid, "<input id=a value=old><textarea id=t>old</textarea><div id=c contenteditable>old</div>",
+                "window.KEYS = []; addEventListener('keydown', e => KEYS.push(e.key), true)")
+        for sel in ("#a", "#t", "#c"):
+            got, rc = jcli("fill", tid, "new", "--selector", sel)
+            assert rc == 0 and got["actual"] == "new", got
+        assert eval_js(jcli, tid, "KEYS") == []
+
+
+def test_press_shift_enter_breaks_the_line_and_shift_space_types(jcli, page):
+    with page("/index.html") as tid:
+        _inject(jcli, tid, "<textarea id=t></textarea>")
+        got, rc = jcli("press", tid, "a", "Shift+Enter", "b", "Shift+Space", "c", "--selector", "#t")
+        assert rc == 0, got
+        assert eval_js(jcli, tid, "t.value") == "a\nb c"
+
+
+def test_press_shift_with_punctuation_gives_the_shifted_character(jcli, page):
+    with page("/index.html") as tid:
+        _inject(jcli, tid, "<input id=a>")
+        got, rc = jcli("press", tid, "Shift+-", "Shift+/", "Shift+1", "Shift+x", "--selector", "#a")
+        assert rc == 0, got
+        assert eval_js(jcli, tid, "a.value") == "_?!X"
