@@ -12,6 +12,8 @@ import time
 
 import pytest
 
+from chromectl import session
+
 from .conftest import free_port
 
 
@@ -34,8 +36,9 @@ def wedge(tid, jcli):
     """Open a dialog without any connection having Page enabled: the tab is now stuck."""
     import websocket
     t = next(t for t in jcli("list")[0] if t["id"] == tid)
-    ws = websocket.create_connection(t["webSocketDebuggerUrl"], max_size=None,
-                                     enable_multithread=True, suppress_origin=True)
+    url = t["webSocketDebuggerUrl"]
+    ws = websocket.create_connection(url, max_size=None, enable_multithread=True,
+                                     suppress_origin=True, socket=session._ws_socket(url, 30))
     try:
         ws.send(json.dumps({"id": 1, "method": "Runtime.evaluate",
                             "params": {"expression": "setTimeout(() => alert(1), 50)"}}))

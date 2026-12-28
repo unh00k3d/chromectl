@@ -168,10 +168,9 @@ def _http(host, port, path, method="GET", parse=True):
     # single biggest chunk of our boot. socket is already loaded (websocket uses
     # it), so this is nearly free. On >=400 we pass the body through as the error
     # detail, exactly as before ("No such target id", "Not supported", …).
-    import socket
     req = (f"{method} {path} HTTP/1.1\r\nHost: {host}:{port}\r\n"
            f"Accept: */*\r\n\r\n").encode()
-    with socket.create_connection((host, port), timeout=10) as s:
+    with session.tcp_connect(host, port, timeout=10) as s:
         s.sendall(req)
         buf = bytearray()
         # 1) read until the header block is complete
@@ -952,7 +951,6 @@ def _proxy_plan(a):
 
 def _start_relay(up, info, port_hint, quiet=False):
     """Run the authenticating relay for `up`; returns the Chrome flag pointing at it."""
-    import socket as _socket
     import subprocess
     relay_port = _free_port("127.0.0.1", start=min(max(port_hint + 1000, 9500), 65000))
     # credentials go through the environment, never argv — argv is world-readable in `ps`
@@ -967,7 +965,7 @@ def _start_relay(up, info, port_hint, quiet=False):
             raise UserError("proxy relay exited immediately — check the --proxy URL",
                             "launch-failed")
         try:
-            with _socket.create_connection(("127.0.0.1", relay_port), 0.3):
+            with session.tcp_connect("127.0.0.1", relay_port, 0.3):
                 break
         except OSError:
             time.sleep(0.1)
@@ -4687,6 +4685,7 @@ def _send_raw(req, timeout=30):
                                                context=ssl._create_unverified_context())
         else:
             conn = http.client.HTTPConnection(host, port, timeout=timeout)
+            conn.sock = session.tcp_connect(host, port, timeout)
         conn.putrequest(req["method"], path, skip_host=True, skip_accept_encoding=True)
         for k, v in headers.items():
             conn.putheader(k, v)

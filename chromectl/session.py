@@ -8,10 +8,13 @@ the reader or a timer with `send()`/`notify()`, never `call()`: a nested `call()
 swallow the reply of whatever call the command itself is waiting on.
 """
 import contextlib
+import errno
 import json
 import queue
+import socket
 import threading
 import time
+from urllib.parse import urlsplit
 
 import websocket
 
@@ -123,6 +126,43 @@ def events(c, deadline=None, poll=0.2, sessions=False):
         yield m
 
 
+def tcp_connect(host, port, timeout=10):
+    """socket.create_connection, but never a socket that is connected to itself.
+
+    `localhost` tries ::1 first, and Chrome listens on 127.0.0.1 only. When the port lies in
+    the range the OS takes source ports from, it can pick the target port itself: TCP then
+    connects the socket to itself, and we would read our own request as the answer. Such an
+    address has no listener, so it counts as refused and the next one is tried.
+    """
+    err = None
+    for family, kind, proto, _, address in socket.getaddrinfo(host, port, type=socket.SOCK_STREAM):
+        s = None
+        try:
+            s = socket.socket(family, kind, proto)
+            s.settimeout(timeout)
+            s.connect(address)
+            if s.getsockname() != s.getpeername():
+                s.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+                return s
+            err = ConnectionRefusedError(errno.ECONNREFUSED, "Connection refused")
+        except OSError as e:
+            err = e
+        if s is not None:
+            s.close()
+    raise err or OSError(f"no address for {host}")
+
+
+def _ws_socket(ws_url, timeout):
+    """The connected socket for a ws:// url; None (the library connects) for wss://."""
+    u = urlsplit(ws_url)
+    if u.scheme != "ws":
+        return None
+    s = tcp_connect(u.hostname, u.port or 80, timeout)
+    for opt in websocket._socket.DEFAULT_SOCKET_OPTION:      # keepalive, as the library does
+        s.setsockopt(*opt)
+    return s
+
+
 class CDP:
     DIALOG_GRACE = 0.3        # let a `dialog` command in another process answer first
     PAGE_READY_WAIT = 10      # a page may be busy that long while it loads; a wedged one never answers
@@ -133,7 +173,7 @@ class CDP:
         # Sending no Origin (like curl/node do) is accepted.
         self.conn = websocket.create_connection(
             ws_url, max_size=None, timeout=timeout, enable_multithread=True,
-            suppress_origin=True,
+            suppress_origin=True, socket=_ws_socket(ws_url, timeout),
         )
         self.conn.settimeout(None)
         self._id = 0

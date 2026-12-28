@@ -206,6 +206,10 @@ Checked on live sites as well: verified `fill` in Monaco 0.52; shadow DOM in UI5
 SortableJS and with native drag and drop; double-click and scroll in AG Grid; nested card fields of Stripe Elements; TinyMCE in an
 iframe; a frameset; W3Schools' result frame. The findings and tables of this document describe the state before the work.
 
+Found by the final full runs, not part of the analysis: with a debug port of 49152 or higher, about one connection in 16,000
+to `localhost` connected to itself (Chrome does not listen on `::1`), and the command failed with `timed out` or
+`Invalid status line`. Fixed in `session.tcp_connect`, tests in `test_connect.py`.
+
 What stays as it is: `capture` has no body for a `fetch` whose answer the page never reads (Chrome keeps none). `eval`, `html`,
 `seo` and `a11y` look at the page only, not into its frames. `snapshot` of very large pages takes seconds inside Chrome itself
 (CNN 4 s, a long MDN page 5 s).
