@@ -12,6 +12,7 @@ Install straight from the repo with pipx:
 
 ```bash
 pipx install git+https://github.com/unh00k3d/chromectl.git
+# a fixed version:          pipx install git+https://github.com/unh00k3d/chromectl.git@vX.Y.Z
 # or, from a local clone:  pipx install .
 npm i -g lighthouse                                       # optional — only for `lighthouse`
 ```
@@ -39,8 +40,12 @@ chromectl eval t "1+1" --json       # now served by the daemon; ~5ms
 
 **Install Go first** (e.g. `apt install golang` / `brew install go`) if you want
 the fast `chromectl` — without it, only `chromectl-py` is installed and you can
-add the front-end later with `chromectl-py client install --build`, then put
-`~/.chromectl/bin` first on PATH.
+add the front-end later with `chromectl-py client install`, which downloads it from the
+release of your version; then put `~/.chromectl/bin` first on PATH.
+
+`chromectl --version` prints the installed version, and [CHANGELOG.md](CHANGELOG.md) says what
+changed. After an upgrade, restart a running daemon (`chromectl daemon stop && chromectl daemon
+start`): it keeps the old code until then. How releases are made: [RELEASING.md](RELEASING.md).
 
 ## 1. Launch a browser
 

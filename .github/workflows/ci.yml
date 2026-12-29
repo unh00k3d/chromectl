@@ -1,0 +1,125 @@
+# Tests and builds every change; a pushed tag vX.Y.Z also becomes a release (see RELEASING.md).
+name: ci
+
+on:
+  push:
+    branches: [master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: test (${{ matrix.os }}, Python ${{ matrix.python }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest]
+        python: ["3.10", "3.12", "3.14"]
+        include:
+          - {os: macos-latest, python: "3.14"}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "${{ matrix.python }}"}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: stable, cache: false}
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pytest
+        env: {CHROMECTL_SKIP_BROWSER: "1"}
+
+  # Not needed by the release: some of these tests measure time.
+  browser:
+    name: browser tests (${{ matrix.part }})
+    if: github.ref_type != 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {part: gaps, tests: tests/test_gaps.py tests/test_connect.py tests/test_proxyrelay.py}
+          - {part: commands, tests: tests/test_cli.py tests/test_unit.py tests/test_release.py}
+          - {part: actions, tests: tests/test_actions.py tests/test_frames.py tests/test_targeting.py tests/test_input.py}
+          - {part: pages, tests: tests/test_grids.py tests/test_network.py tests/test_session.py tests/test_reading.py tests/test_traffic.py tests/test_daemon.py}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.12"}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: stable, cache: false}
+      - run: python -m pip install -e '.[test]'
+      - run: python -m pytest ${{ matrix.tests }}
+
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with: {python-version: "3.12"}
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with: {go-version: stable, cache: false}
+      - name: Build the sdist and a wheel for every platform
+        run: |
+          python -m pip install build
+          python -m build
+        env: {CHROMECTL_NO_NATIVE: "1"}
+      - name: Build the native front-ends
+        run: bash build_client.sh
+      - name: Check version, changelog and files
+        run: python scripts/release.py check --dist dist ${TAG:+--tag "$TAG"}
+        env:
+          TAG: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
+      - name: Install both, as a user would
+        run: |
+          want="chromectl $(python -c 'import re; print(re.search(r"\"(.+?)\"", open("chromectl/__init__.py").read()).group(1))')"
+          cd "$RUNNER_TEMP"
+          python -m venv wheel && wheel/bin/pip install -q "$GITHUB_WORKSPACE"/dist/*.whl
+          test "$(wheel/bin/chromectl-py --version)" = "$want"
+          python -m venv sdist && sdist/bin/pip install -q "$GITHUB_WORKSPACE"/dist/*.tar.gz
+          test "$(PATH="$PWD/sdist/bin:$PATH" chromectl --version)" = "$want"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with: {name: dist, path: dist, if-no-files-found: error}
+
+  release:
+    if: github.event_name == 'push' && github.ref_type == 'tag'
+    needs: [test, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with: {name: dist, path: dist}
+      - name: Create the release
+        run: |
+          python3 scripts/release.py check --tag "$TAG" --dist dist
+          python3 scripts/release.py notes > notes.md
+          gh release create "$TAG" --verify-tag --title "chromectl ${TAG#v}" --notes-file notes.md \
+            dist/*.whl dist/*.tar.gz dist/cx/*
+        env:
+          TAG: ${{ github.ref_name }}
+          GH_TOKEN: ${{ github.token }}
+      - name: Install the front-end from the release
+        run: |
+          python3 -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" install -q dist/*.whl
+          export PATH="$RUNNER_TEMP/v/bin:$PATH"
+          chromectl-py client install
+          test "$(~/.chromectl/bin/chromectl --version)" = "chromectl ${TAG#v}"
+        env:
+          TAG: ${{ github.ref_name }}

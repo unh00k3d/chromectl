@@ -1,4 +1,4 @@
-include LICENSE README.md AGENTS.md pyproject.toml setup.py
+include LICENSE README.md AGENTS.md CHANGELOG.md pyproject.toml setup.py
 include build_client.sh
 # the Go front-end source, so a source/sdist install can build the native
 # `chromectl` at install time (see setup.py)

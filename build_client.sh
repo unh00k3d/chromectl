@@ -33,7 +33,7 @@ for t in "${targets[@]}"; do
   set -- $t
   goos="$1"; goarch="$2"; name="$3"
   echo "  - $name  (GOOS=$goos GOARCH=$goarch)"
-  ( cd "$MODDIR" && GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build -o "$OUT/$name" . )
+  ( cd "$MODDIR" && GOOS="$goos" GOARCH="$goarch" CGO_ENABLED=0 go build -trimpath -o "$OUT/$name" . )
 done
 
 echo "==> Writing $OUT/SHA256SUMS"

@@ -55,7 +55,10 @@ class build_scripts(_build_scripts):
 
 def _native_client():
     """Compile client/cx → _cxbuild/chromectl. Return its repo-relative path, or
-    None if we can't (no Go, no source, or the build failed)."""
+    None if we can't (no Go, no source, or the build failed) or mustn't: a wheel for
+    everyone (CHROMECTL_NO_NATIVE=1, set for releases) can't carry one platform's binary."""
+    if os.environ.get("CHROMECTL_NO_NATIVE"):
+        return None
     src = os.path.join(HERE, "client", "cx")
     if not (shutil.which("go") and os.path.isfile(os.path.join(src, "main.go"))):
         return None

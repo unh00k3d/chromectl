@@ -388,10 +388,13 @@ never drift from the real surface.
 
 ```bash
 chromectl daemon start                 # resident process holding warm CDP connections
-chromectl daemon status --json         # up? how many pooled connections, uptime
+chromectl daemon status --json         # up? version, pooled connections, uptime
 chromectl --daemon eval t "1+1"        # route ONE command through it (or CHROMECTL_DAEMON=1)
 chromectl daemon stop
 ```
+
+`chromectl --version` is the installed version of chromectl; the `version` command is about the browser.
+A daemon keeps the code it was started with: when `daemon status` says `outdated: true`, restart it.
 
 The daemon runs the same command dispatch as the CLI over one long-lived
 process, keeping the connection pool warm between requests. **It is not a
@@ -477,7 +480,7 @@ front-end yourself:
 
 ```bash
 chromectl-py client install            # download the release binary → ~/.chromectl/bin/chromectl
-chromectl-py client install --build    # or build from source (needs `go`)
+chromectl-py client install --build    # or build from source (needs `go` and a source checkout)
 chromectl-py client install --from dist/cx/   # or from a local build dir / file
 ```
 
