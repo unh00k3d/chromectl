@@ -1,6 +1,6 @@
 # Lane 3 — Vue/Nuxt, Svelte/SvelteKit, Angular (+ SolidJS docs)
 
-Environment: Chrome 159 headless, default viewport 756x469, repo HEAD 3818303. Load was 500-1000 from ~12:55 to ~13:18;
+Environment: Chrome 159 headless, default viewport 756x469, repo HEAD e4dcac4. Load was 500-1000 from ~12:55 to ~13:18;
 every timeout/slowness finding below was re-run afterwards (1-min load 5-45, shown as L.. in logs) unless marked UNCONFIRMED.
 Fixtures: out/3/fx/*.html (served on :8830). Logs: out/3/*.log, scripts out/3/r*.py, t_*.py. "2/2" = two fresh tabs.
 "cause confirmed" = read in source AND behaviour matches; "guess" = not proven.

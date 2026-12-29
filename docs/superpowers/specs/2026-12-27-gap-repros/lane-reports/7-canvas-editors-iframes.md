@@ -1,5 +1,5 @@
 # Lane 7: canvas / WebGL, rich editors, iframes
-Chrome 159, repo HEAD 3818303, default headless start. The machine was overloaded ~12:55-13:16 (load 500-950).
+Chrome 159, repo HEAD e4dcac4, default headless start. The machine was overloaded ~12:55-13:16 (load 500-950).
 Every finding below was re-run after 13:23 with 1-min load mostly 5-30 (peaks to ~50, noted) unless tagged
 "SEEN UNDER LOAD, UNCONFIRMED". Fixtures: out/7/fx/ (serve on 127.0.0.1:8870). Scripts: out/7/*.py;
 low-load logs: code_low.txt, frames_low.txt, oopif_low.txt.

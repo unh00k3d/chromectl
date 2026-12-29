@@ -1,6 +1,6 @@
 # RCA: `snapshot` does not show the rows of a grid
 
-2026-12-29, chromectl 0.4.0 (77835eb), Chrome 159, macOS. Found on two builds of one enterprise React app (MUI v4 with a
+2026-12-29, chromectl 0.4.0 (3becb9f), Chrome 159, macOS. Found on two builds of one enterprise React app (MUI v4 with a
 virtual table), then reduced to local pages. Host names and screen data are left out on purpose: this repository is public.
 
 ## What happens
@@ -33,7 +33,7 @@ builds. The 59 existing tests selected by `-k "snapshot or clickable or delegati
 Minimal page: `<div tabindex=0><table>…<td onclick style="cursor:pointer">B-100` lists no cell; without the `tabindex` it
 lists all of them. `tabindex=-1` does the same, and that is what modal and popover containers commonly use.
 
-**Since when:** 974a3cb (2026-12-14), the first version of this engine. **Why no test caught it:** no fixture has a clickable
+**Since when:** 9c20e0e (2026-12-14), the first version of this engine. **Why no test caught it:** no fixture has a clickable
 inside a focusable container that is not a control, and no snapshot test uses a table.
 
 **Why it was silent:** `warnings` covers canvases and unreadable frames only. Dropped candidates are not counted anywhere.

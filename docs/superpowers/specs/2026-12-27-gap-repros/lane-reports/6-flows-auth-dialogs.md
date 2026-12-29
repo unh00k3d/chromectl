@@ -1,5 +1,5 @@
 # Lane 6: end-to-end flows on test-automation sites
-Chrome 159.0.8154.113, headless=new, repo HEAD 3818303. Every finding tagged [calm] was run at 1-min load 4-25.
+Chrome 159.0.8154.113, headless=new, repo HEAD e4dcac4. Every finding tagged [calm] was run at 1-min load 4-25.
 Anything only seen during the 12:55-13:16 overload is marked "seen under load, unconfirmed".
 Scripts: out/6/py/*.py, raw logs: out/6/py/*.txt. Fixtures: out/6/fix/ (serve with `python3 -I fix/serve.py`, port 8860), out/6/repro_auth/.
 File:line refs are chromectl/cli.py unless stated. "read" = cause confirmed by reading; "guess" = not proven.

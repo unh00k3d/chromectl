@@ -1,6 +1,6 @@
 # Lane 4: enterprise / legacy widget frameworks
 
-Repo HEAD 3818303, Chrome 159 headless, viewport 756x469. Fixtures in out/4/fx (serve with `python3 out/4/server.py 8840 out/4/fx`).
+Repo HEAD e4dcac4, Chrome 159 headless, viewport 756x469. Fixtures in out/4/fx (serve with `python3 out/4/server.py 8840 out/4/fx`).
 Load was 100-950 from about 12:45 to 13:20. Every timing-dependent finding below was repeated at a 1-min load under 30, unless marked.
 "Fresh tab" = new tab; "fresh load" = same tab, page loaded again. Code refs are chromectl/dom.py and chromectl/cli.py.
 Cause labels: READ = confirmed by reading the code; INFERRED = fits the code and the result, not traced.

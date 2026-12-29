@@ -1,6 +1,6 @@
 # Lane 8 report: partial navigation, CSP, traffic commands, execution modes
 
-Chrome 159, repo HEAD 3818303, macOS. Fixture: `out/8/fx/server.py` (port 8880, every request logged to `fx/server.log`, used as the oracle).
+Chrome 159, repo HEAD e4dcac4, macOS. Fixture: `out/8/fx/server.py` (port 8880, every request logged to `fx/server.log`, used as the oracle).
 JSON sweep: `out/8/sweep.txt`. Load was 500-950 from 12:55 to 13:16; every timeout, hang and latency finding below was re-run at load 7-25 after 13:23
 unless marked UNCONFIRMED. The timeouts that appear in `sweep.txt` rows `read out` to `type` are load artefacts, not findings.
 `cause` is confirmed by reading unless marked guess.

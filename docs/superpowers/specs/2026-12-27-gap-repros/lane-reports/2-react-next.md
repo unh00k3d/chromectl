@@ -1,6 +1,6 @@
 # Lane 2 — React / Next.js
 
-Environment: Chrome 159 headless=new, repo HEAD 3818303, default viewport 756x469 (measured), pointer fine, hover on.
+Environment: Chrome 159 headless=new, repo HEAD e4dcac4, default viewport 756x469 (measured), pointer fine, hover on.
 Load: the machine ran at load 200-950 from ~12:48 to 13:20. Every timeout/hang finding was re-run once load had fallen
 (load 7-43; most under 30). Runs from the load window are labelled. The harness `google-chrome` wrapper adds no Chrome flags
 (checked its text and the live argv), so viewport and hidden-tab behaviour are chromectl's defaults. Fixtures: `out/2/fx/*.html`, served on 127.0.0.1:8820. "Reading" = cause confirmed by reading.

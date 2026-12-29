@@ -1,6 +1,6 @@
 # Lane 1: classic server-rendered, document-heavy pages
 
-Chrome 159, repo HEAD 3818303, headless default window (756x469 CSS px). Fixtures: `out/1/fx/*.html`, server `out/1/srv.py` (port 8810).
+Chrome 159, repo HEAD e4dcac4, headless default window (756x469 CSS px). Fixtures: `out/1/fx/*.html`, server `out/1/srv.py` (port 8810).
 Timing note: load average was 500-950 from ~12:55 to 13:16. Timing results from that window are marked, see "Re-verification".
 
 ## Findings

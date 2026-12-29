@@ -1,6 +1,6 @@
 # Lane 5: web components / shadow DOM
 
-Repo HEAD 3818303, Chrome 159, headless. Fixtures: `out/5/fx/*.html`, served on :8850.
+Repo HEAD e4dcac4, Chrome 159, headless. Fixtures: `out/5/fx/*.html`, served on :8850.
 "Load <30" = re-verified 13:23-13:33 at 1-min load 7-27, after the coordinator's overload notice (12:55-13:16).
 Second re-verification 13:33-13:40 at load 7-13. Nothing in this report rests only on the overload window unless it says so.
 
