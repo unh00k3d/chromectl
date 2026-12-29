@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chromectl"
-version = "0.4.0"
+dynamic = ["version"]           # chromectl.__version__
 description = "A friendly CLI for driving Chrome over the DevTools Protocol — for agents and humans."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -55,6 +55,9 @@ chromectl-py = "chromectl.cli:main"
 
 [tool.setuptools]
 packages = ["chromectl"]
+
+[tool.setuptools.dynamic]
+version = { attr = "chromectl.__version__" }
 
 [tool.setuptools.package-data]
 chromectl = ["protocol.json", "SKILL.md"]

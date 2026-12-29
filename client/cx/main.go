@@ -70,6 +70,12 @@ type daemonResponse struct {
 func main() {
 	argv := os.Args[1:]
 
+	// The version is that of the installed package. A daemon that was started
+	// before an upgrade would answer with its own.
+	if len(argv) > 0 && argv[0] == "--version" {
+		runLocal(argv)
+	}
+
 	// Try the daemon. If it handles the command, tryDaemon exits the process.
 	// It returns (without exiting) only when we must fall back to local exec.
 	tryDaemon(argv)

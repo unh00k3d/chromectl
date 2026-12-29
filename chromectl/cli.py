@@ -4185,9 +4185,21 @@ def cmd_daemon(a):
                     lambda: console.print(f"[green]daemon stopped[/green]" if stopped
                                           else "[yellow]no daemon running[/yellow]"))
     st = d.status()                   # "status"
-    return emit(a, st, lambda: console.print(
-        f"[green]up[/green] pid {st['pid']}, {st['pooled']} warm connection(s), "
-        f"up {st['uptime']}s" if st.get("running") else "[yellow]down[/yellow]"))
+    if st.get("running"):             # a daemon keeps the code it was started with
+        from chromectl import __version__
+        st["outdated"] = st.get("version") != __version__
+
+    def render():
+        if not st.get("running"):
+            return console.print("[yellow]down[/yellow]")
+        console.print(f"[green]up[/green] pid {st['pid']}, {st['pooled']} warm connection(s), "
+                      f"up {st['uptime']}s")
+        if st["outdated"]:
+            console.print(f"[yellow]it runs chromectl {st.get('version') or '(an older version)'}, "
+                          f"{__version__} is installed[/yellow] — restart it: "
+                          "chromectl daemon stop && chromectl daemon start")
+
+    return emit(a, st, render)
 
 
 def cmd_capture(a):
@@ -5746,28 +5758,6 @@ BIN_DIR = os.path.expanduser("~/.chromectl/bin")
 CLIENT_REPO = "unh00k3d/chromectl"
 
 
-def _client_version():
-    """The chromectl version whose GitHub release carries the cx assets."""
-    try:
-        import chromectl
-        v = getattr(chromectl, "__version__", None)
-        if v:
-            return v
-    except Exception:
-        pass
-    # dev checkout: read it out of pyproject.toml sitting at the repo root
-    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    try:
-        with open(os.path.join(root, "pyproject.toml")) as f:
-            for line in f:
-                s = line.strip()
-                if s.startswith("version") and "=" in s:
-                    return s.split("=", 1)[1].strip().strip('"').strip("'")
-    except OSError:
-        pass
-    return "0.4.0"
-
-
 def _client_asset_name(system, machine):
     """Map (platform.system(), platform.machine()) → the release asset filename.
 
@@ -5811,7 +5801,7 @@ def _client_download(asset, bin_path):
     import hashlib
     import urllib.error
     import urllib.request
-    version = _client_version()
+    from chromectl import __version__ as version       # its release carries the binaries
     base = f"https://github.com/{CLIENT_REPO}/releases/download/v{version}"
     try:
         with urllib.request.urlopen(f"{base}/{asset}", timeout=60) as r:
@@ -5953,6 +5943,9 @@ def build_parser():
         prog="chromectl", description="Friendly CLI for the Chrome DevTools Protocol.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("Quick start:")[1] if "Quick start:" in __doc__ else "")
+    from chromectl import __version__
+    p.add_argument("--version", action="version", version=f"chromectl {__version__}",
+                   help="print the version of chromectl (`version` is about the browser)")
     p.add_argument("--host", default=os.environ.get("CDP_HOST", "localhost"))
     p.add_argument("--port", type=int, default=int(os.environ.get("CDP_PORT", "9222")))
     p.add_argument("-i", "--instance", metavar="NAME",

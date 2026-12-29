@@ -550,6 +550,20 @@ def _front(front_end, env, *args, cwd=None):
     return p.returncode, p.stdout, p.stderr
 
 
+def test_front_end_asks_the_installed_cli_for_the_version_not_the_daemon(front_end, short_tmp):
+    """After an upgrade the old daemon still runs, and would answer with the old version."""
+    home = short_tmp / ".chromectl"
+    home.mkdir(exist_ok=True)
+    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
+        srv.bind(str(home / "daemon.sock"))
+        srv.listen(1)
+        srv.settimeout(0.1)
+        rc, out, _ = _front(front_end, dict(os.environ, HOME=str(short_tmp)), "--version")
+        assert (rc, out) == (0, "local --version\n")
+        with pytest.raises(TimeoutError):
+            srv.accept()
+
+
 def test_front_end_never_runs_an_accepted_command_twice(front_end, short_tmp):
     """The daemon dies after taking a click: a second click could buy the thing twice."""
     home = short_tmp / ".chromectl"

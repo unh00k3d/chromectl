@@ -13,7 +13,7 @@ one connection and issuing many commands, boot paid zero times per command).
 
 Requests:
     {"op": "ping"}                      -> {"ok": true}
-    {"op": "status"}                    -> {"ok": true, "pid", "uptime", "pooled", ...}
+    {"op": "status"}                    -> {"ok": true, "pid", "version", "uptime", ...}
     {"op": "shutdown"}                  -> {"ok": true, "shutdown": true}; server exits
     {"op": "subscribe", "backlog": N}   -> a stream of {"event": ...} lines (live
                                            capture events) until the client hangs up
@@ -1170,7 +1170,8 @@ def _process(req, cli, started):
     if op == "status":
         with cli._POOL_LOCK:
             pooled = len(cli._RUN_POOL)
-        return {"ok": True, "pid": os.getpid(),
+        from chromectl import __version__
+        return {"ok": True, "pid": os.getpid(), "version": __version__,
                 "uptime": round(time.time() - started, 1),
                 "pooled": pooled, "capturing": _has_running_capture(),
                 "subscribers": len(_SUBSCRIBERS), "hooks": _hook_status()}
