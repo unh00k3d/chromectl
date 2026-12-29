@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>grid virtual</title>
+<style>
+  #box { height: 400px; width: 400px; overflow-y: auto; }
+  table { border-collapse: collapse; width: 100%; }
+  td { padding: 0; }
+  #v tr.row { height: 36px; }
+</style></head>
+<body>
+  <!-- 250 rows of 36 px, 12 of them in the page: the usual spacer above and below -->
+  <div id="box"><table id="v"><tbody></tbody></table></div>
+  <table id="plain"><tbody></tbody></table>
+  <script>
+    const box = document.getElementById('box'), body = document.querySelector('#v tbody');
+    const ROW = 36, TOTAL = 250, SHOW = 12;
+    function render() {
+      const first = Math.min(TOTAL - SHOW, Math.max(0, Math.floor(box.scrollTop / ROW)));
+      let html = `<tr style="height:${first * ROW}px"><td></td></tr>`;
+      for (let i = first; i < first + SHOW; i++) html += `<tr class="row"><td>Row ${i}</td><td>x</td></tr>`;
+      body.innerHTML = html + `<tr style="height:${(TOTAL - SHOW - first) * ROW}px"><td></td></tr>`;
+    }
+    box.addEventListener('scroll', render);
+    render();
+    document.querySelector('#plain tbody').innerHTML =
+      Array.from({length: 60}, (_, i) => `<tr style="height:36px"><td>Plain ${i}</td></tr>`).join('');
+  </script>
+</body>
+</html>

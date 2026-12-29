@@ -3192,10 +3192,16 @@ def _state_label(st, covered=False):
 
 def _snapshot_warnings(a, unreadable):
     """Say what a snapshot left out, and what to run instead."""
+    import shlex
     out = []
     frames = ({t["id"]: t for t in list_targets(a.host, a.port)}
               if any(u["kind"] == "frame" for u in unreadable) else {})
     for u in unreadable:
+        if u["kind"] == "virtual-grid":
+            target = f"{shlex.quote(a.target)} " if a.target else ""
+            out.append({**u, "message": f"a grid shows {u['rows']} of about {u['approxTotal']} rows; to reach another "
+                                        f"one: `scroll {target}--selector {shlex.quote(u['selector'])} --until-text TEXT`"})
+            continue
         size = f"{u['width']}x{u['height']}"
         if u["kind"] == "canvas":
             out.append({"kind": "canvas", "message": f"canvas {size} not readable, use `screenshot`"})

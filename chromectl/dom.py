@@ -216,6 +216,53 @@ globalThis.__cx = (() => {
       return true;
     });
   }
+  // Grids that hold only the rows around the scroll position. The sign is empty space: more of
+  // it above, below and between the rows than the scroller shows at a time.
+  function virtualGrids() {
+    const groups = new Map();
+    for (const r of allElements(document)) {
+      if (r.tagName !== 'TR' && r.getAttribute('role') !== 'row') continue;
+      const holder = r.closest('table, [role=rowgroup], [role=grid], [role=treegrid]');
+      if (!holder || !visible(r)) continue;
+      if (!groups.has(holder)) groups.set(holder, []);
+      const b = r.getBoundingClientRect();
+      groups.get(holder).push({el: r, top: b.top, bottom: b.bottom, text: !!r.textContent.trim()});
+    }
+    const out = [];
+    for (const [holder, all] of groups) {
+      const rows = all.filter(r => r.text);
+      if (!rows.length) continue;
+      const heights = rows.map(r => r.bottom - r.top).sort((a, b) => a - b);
+      const much = 3 * heights[heights.length >> 1];      // more than spacing, or an empty row
+      let box = null;
+      for (let n = flatParent(rows[rows.length - 1].el); n && !box; n = flatParent(n)) {
+        if (n === document.body || n === document.documentElement) break;
+        if (scrollable(n) && n.scrollHeight > n.clientHeight + 1
+            && getComputedStyle(n).overflowY !== 'visible' && getComputedStyle(n).overflowY !== 'hidden') box = n;
+      }
+      const within = box && holder.contains(box);         // the scroller is the grid, or in it
+      const space = (within ? box : holder).getBoundingClientRect();
+      const top = within ? space.top + box.clientTop - box.scrollTop : space.top;
+      const height = within ? box.scrollHeight : Math.max(space.height, holder.scrollHeight);
+      let end = top, missing = 0;
+      for (const r of all.filter(r => r.text || r.bottom - r.top <= much).sort((a, b) => a.top - b.top)) {
+        if (r.top - end > much) missing += r.top - end;
+        end = Math.max(end, r.bottom);
+      }
+      if (top + height - end > much) missing += top + height - end;
+      if (missing <= (box ? box.clientHeight : window.innerHeight)) continue;
+      const told = parseInt((holder.closest('[aria-rowcount]') || holder).getAttribute('aria-rowcount'), 10);
+      // a row to scroll by: in the scroller, and not at its edge, where a header may lie over it
+      const view = box ? box.getBoundingClientRect() : {top: 0, bottom: window.innerHeight};
+      const inBox = rows.filter(r => !box || box.contains(r.el));
+      const seen = inBox.filter(r => r.bottom > view.top && r.top < view.bottom);
+      const pick = seen.length ? seen : inBox;
+      out.push({rows: rows.length, element: pick[pick.length >> 1].el,
+                approxTotal: told > 0 ? told : Math.round(rows.length * height / (height - missing))});
+    }
+    __cx.lastGrids = out.map(g => g.element);
+    return out.map(g => ({rows: g.rows, approxTotal: g.approxTotal}));
+  }
   return {
     bySelector: selectorFind,
     byText: (t, exact) => textFind(t, exact),
@@ -223,7 +270,7 @@ globalThis.__cx = (() => {
     anyVisibleSelector: sel => selectAll(document, sel).some(visible),
     anyVisibleText: t => textMatches(t).some(visible),
     visible, hitAt, elInfo,
-    scrollAt, treeScroller, textInView,
+    scrollAt, treeScroller, textInView, virtualGrids,
   };
 })();
 """
@@ -2818,8 +2865,27 @@ def _selector_map(pg):
 CANVAS_MIN_AREA = 100_000               # CSS px²; a sparkline or an icon is not worth a warning
 
 
-def _unreadable(pg, docs, included):
-    """What a frame shows that a snapshot cannot list: `[{kind, width, height, …}]`.
+def _virtual_grids(pg, docs, sel_map):
+    """`[{kind, rows, approxTotal, selector}]`: grids with more rows than the page holds.
+    `selector` names one of the rows, to scroll the grid by."""
+    out = []
+    try:
+        for k, grid in enumerate(pg.eval("__cx.virtualGrids()") or []):
+            row = pg.backend_of(pg.eval(f"__cx.lastGrids[{k}]", by_value=False))
+            sel = sel_map.get(row) or next((_css_path(d, d["backend"].index(row)) for d in docs
+                                            if row in d["backend"]), None)
+            if sel:
+                out.append({"kind": "virtual-grid", **grid, "selector": sel})
+    except (ConnectionError, TimeoutError):
+        raise
+    except Exception:
+        pass                            # the page changed under us
+    return out
+
+
+def _unreadable(pg, docs, included, sel_map):
+    """What a frame shows that a snapshot cannot list: `[{kind, width, height, …}]`, and the
+    grids of _virtual_grids.
 
     A canvas is pixels. An iframe is here when its frame is not in `included`: it could not
     be attached or read. Its `frameId` is also its id in `list`."""
@@ -2845,7 +2911,7 @@ def _unreadable(pg, docs, included):
                 if node.get("frameId") not in included:
                     out.append({"kind": "frame", **size, "frameId": node.get("frameId"),
                                 "url": d["attrs"][i].get("src", "")})
-    return out
+    return out + _virtual_grids(pg, docs, sel_map)
 
 
 # For each selector the points of the element where it is on top: none when something else lies
@@ -3097,7 +3163,8 @@ def snapshot(pg, max_n=200, frame_sub=None):
         e.pop("_main", None)
         e["ref"] = k
     included = {f.frame_id for f, _ in read}
-    return els, total, [u for f, doc in read for u in _unreadable(f, [doc], included)]
+    return els, total, [u for f, doc in read
+                        for u in _unreadable(f, [doc], included, sel_maps[f.session_id])]
 
 
 def _under(doc, i, pred):

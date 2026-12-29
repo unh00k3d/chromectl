@@ -170,3 +170,62 @@ def test_a_row_of_a_fixed_popup_in_a_clipped_container_is_clickable(jcli, page):
         got, rc = jcli("click", tid, "--selector", "#r", "--timeout", "2s")
         assert rc == 0, got
         assert value(jcli, tid, "document.title") == "hit"
+
+
+# --- virtual grids -----------------------------------------------------------------
+def virtual(snap):
+    return [w for w in snap["warnings"] if w["kind"] == "virtual-grid"]
+
+
+def test_a_virtual_grid_is_announced(jcli, page):
+    with page("/grid_virtual.html") as tid:
+        snap, _ = jcli("snapshot", tid)
+        got = virtual(snap)
+        assert len(got) == 1 and got[0]["rows"] == 12 and 240 <= got[0]["approxTotal"] <= 260, got
+        assert got[0]["selector"] in got[0]["message"]
+        found, rc = jcli("scroll", tid, "--selector", got[0]["selector"], "--until-text", "Row 200")
+        assert rc == 0 and found["found"] is True, found
+        # and from the middle of the grid, with a spacer on both sides
+        again = virtual(jcli("snapshot", tid)[0])
+        assert len(again) == 1 and 240 <= again[0]["approxTotal"] <= 260, again
+
+
+def test_a_virtual_grid_that_scrolls_inside_itself_is_announced(jcli, page):
+    with page("/empty.html") as tid:
+        # the usual ARIA grid: the scroller and the tall spacer are inside the grid
+        jcli("eval", tid, "document.body.innerHTML = '<div role=grid aria-rowcount=5000><div style=\"height:200px;"
+                          "overflow:auto\"><div style=\"height:9000px;position:relative\">' + [0,1,2,3,4,5,6,7].map(i => "
+                          "`<div role=row style=\"position:absolute;top:${i*30}px;height:30px\"><div role=gridcell>r${i}"
+                          "</div></div>`).join('') + '</div></div></div>'; 1")
+        got = virtual(jcli("snapshot", tid)[0])
+        assert len(got) == 1 and got[0]["rows"] == 8 and got[0]["approxTotal"] == 5000, got
+
+
+def test_an_ordinary_long_table_is_not_called_virtual(jcli, page):
+    with page("/read_table.html") as tid:
+        assert jcli("snapshot", tid)[0]["warnings"] == []
+
+
+def test_space_between_rows_and_empty_rows_are_not_missing_rows(jcli, page):
+    with page("/empty.html") as tid:
+        jcli("eval", tid, "document.body.innerHTML = '<table style=\"border-spacing:0 20px\">' + "
+                          "'<tr><td>a</td></tr>'.repeat(200) + '</table><table>' + "
+                          "('<tr><td>b</td></tr>' + '<tr><td style=\"height:20px\"></td></tr>'.repeat(9)).repeat(30) "
+                          "+ '</table>'; 1")
+        assert jcli("snapshot", tid)[0]["warnings"] == []
+
+
+def test_the_table_for_people_names_the_virtual_grid(cli, page):
+    with page("/grid_virtual.html") as tid:
+        out = cli("snapshot", tid).stdout
+        assert "12 of about 250 rows" in out and "--until-text" in out
+
+
+def test_a_virtual_grid_in_a_frame_is_announced(jcli, page):
+    with page("/empty.html") as tid:
+        jcli("eval", tid, "document.body.innerHTML = '<iframe src=\"grid_virtual.html\" width=600 height=500></iframe>'; 1")
+        jcli("wait", tid, "--text", "Row 1")
+        got = virtual(jcli("snapshot", tid)[0])
+        assert len(got) == 1 and got[0]["rows"] == 12, got
+        found, rc = jcli("scroll", tid, "--selector", got[0]["selector"], "--until-text", "Row 200")
+        assert rc == 0 and found["found"] is True, found
