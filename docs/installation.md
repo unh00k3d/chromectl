@@ -63,13 +63,12 @@ place, and `chromectl uninstall` can take it out again.
 [releases page](https://github.com/unh00k3d/chromectl/releases):
 
 ```bash
-pipx install https://github.com/unh00k3d/chromectl/releases/download/v0.5.0/chromectl-0.5.0-py3-none-any.whl
+pipx install https://github.com/unh00k3d/chromectl/releases/download/v0.6.0/chromectl-0.6.0-py3-none-any.whl
 chromectl-py client install      # the native front-end, into ~/.chromectl/bin
 ```
 
 The Python package brings the command `chromectl-py`. The native front-end is the command `chromectl`. Both
-take the same arguments. Put `~/.chromectl/bin` on your PATH, or let `chromectl-py setup` do it (releases after
-0.5.0).
+take the same arguments. Put `~/.chromectl/bin` on your PATH, or let `chromectl-py setup` do it.
 
 **From source.** With Go installed, this builds the front-end too, and both commands end up in one place:
 
@@ -123,7 +122,7 @@ chromectl completion fish > ~/.config/fish/completions/chromectl.fish
 ```bash
 chromectl upgrade --check        # is there a newer release?
 chromectl upgrade                # install it
-chromectl upgrade --to 0.5.0     # a certain one
+chromectl upgrade --to 0.6.0     # a certain one
 ```
 
 `upgrade` uses whatever installed your copy: the installer, pipx or uv. It also updates the front-end, the

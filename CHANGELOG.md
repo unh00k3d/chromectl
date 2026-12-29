@@ -5,6 +5,8 @@ before 1.0 a minor version may change behaviour, and then says so under "Behavio
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-29
+
 ### Added
 
 - A one-line installer for macOS and Linux, `install.sh`. It installs a release into `~/.chromectl`, or updates the
