@@ -458,3 +458,26 @@ def test_at_end_is_about_the_scrolled_axis(jcli, page):
         # both ways: about the way down, as without a direction
         got, _ = jcli("scroll", tid, "--selector", "#wide2d", "--by", "-100,-100")
         assert got["position"] == {"x": 1600, "y": 2700} and got["atEnd"] is False, got
+
+
+# --- a page that works in its click handler ----------------------------------------
+@pytest.mark.parametrize("args", [["--selector", "#slow"], ["--selector", "#slowdown"], ["--at", "point"]])
+def test_a_timeout_after_the_press_says_the_click_was_delivered(jcli, page, args):
+    with page("/act_slow_click.html") as tid:
+        if args == ["--at", "point"]:
+            x, y = value(jcli, tid, "(r => [r.x + r.width / 2, r.y + r.height / 2])"
+                                    "(document.getElementById('slow').getBoundingClientRect())")
+            args = ["--at", f"{x},{y}"]
+        got, rc = jcli("click", tid, *args, "--timeout", "1500ms")
+        assert rc == 1 and got["error"]["kind"] == "timeout" and got["delivered"] is True, got
+        assert "the click was sent" in got["error"]["message"]
+        assert "check the page before you repeat it" in got["error"]["message"]
+        time.sleep(4)
+        assert value(jcli, tid, "window.n") == 1
+        assert value(jcli, tid, "window.buttonsDown") == 0      # mousedown +1, mouseup -1
+
+
+def test_a_timeout_before_the_press_does_not_say_delivered(jcli, page):
+    with page("/act_slow_click.html") as tid:
+        got, rc = jcli("click", tid, "--selector", "#none", "--timeout", "500ms")
+        assert rc == 1 and "delivered" not in got and "was sent" not in got["error"]["message"], got

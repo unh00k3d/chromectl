@@ -3284,7 +3284,7 @@ def _pointer_cmd(a, verb, past, key, loc_fn, at_fn):
                 hit = dom.hit_at(pg, x, y)
                 at_fn(pg, x, y, mods)
             except dom.DomError as e:
-                raise UserError(str(e), e.kind) from None
+                raise UserError(str(e), e.kind, **e.extra) from None
             time.sleep(0.15)
             url = pg.url()
 

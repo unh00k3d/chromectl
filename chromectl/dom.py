@@ -13,6 +13,8 @@ import sys
 import time
 import unicodedata
 
+from .session import CDPTimeout
+
 WORLD = "chromectl"
 POLL = 0.1
 
@@ -1563,9 +1565,21 @@ def modifier_mask(spec):
 
 def _press_release(pg, x, y, *, button="left", count=1, modifiers=0):
     bits = MOUSE_BUTTON_BITS[button]
-    kw = {"button": button, "modifiers": modifiers}
-    _mouse(pg, "mousePressed", x, y, buttons=bits, clickCount=count, **kw)
-    _mouse(pg, "mouseReleased", x, y, buttons=0, clickCount=count, **kw)
+    kw = {"button": button, "modifiers": modifiers, "clickCount": count}
+    released = {"type": "mouseReleased", "x": x, "y": y, "buttons": 0, **kw}
+    pressed = False
+    try:
+        _mouse(pg, "mousePressed", x, y, buttons=bits, **kw)
+        pressed = True
+        pg.c.call("Input.dispatchMouseEvent", released)
+    except CDPTimeout:
+        # The browser answers when the page has handled the event. It has the press, so the
+        # click happens, only later: failing as if it had not invites a second one.
+        if not pressed:                 # do not leave the button down
+            pg.c.notify("Input.dispatchMouseEvent", released)
+        raise DomError("the click was sent, but the page has not answered yet: it may still be "
+                       "working on it; check the page before you repeat it", "timeout",
+                       delivered=True) from None
 
 
 def _guards(frame, bid):

@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>act slow click</title></head>
+<body>
+  <!-- pages that work in the handler itself: the browser answers only after it -->
+  <button id="slow">slow click</button>
+  <button id="slowdown">slow mousedown</button>
+  <script>
+    window.n = 0;
+    window.buttonsDown = 0;
+    document.addEventListener('mousedown', () => { window.buttonsDown++; }, true);
+    document.addEventListener('mouseup', () => { window.buttonsDown--; }, true);
+    const work = () => { window.n++; const end = Date.now() + 4000; while (Date.now() < end) ; };
+    document.getElementById('slow').addEventListener('click', work);
+    document.getElementById('slowdown').addEventListener('mousedown', work);
+  </script>
+</body>
+</html>
