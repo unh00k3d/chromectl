@@ -1,0 +1,15 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>grid wrapped</title>
+<style>td { cursor: pointer; padding: 6px 20px; }</style></head>
+<body>
+  <!-- the same clickable cells: alone, and inside containers that only take the focus -->
+  <div id="plain"><table><tr><td onclick="document.title = 'P-100'">P-100</td></tr></table></div>
+  <div id="wrap0" tabindex="0"><table><tr><td onclick="document.title = 'Z-100'">Z-100</td></tr></table></div>
+  <div id="wrap1" tabindex="-1"><table><tr><td onclick="document.title = 'M-100'">M-100</td></tr></table></div>
+  <button id="b"><span onclick="document.title = 'icon'">Icon</span> Save</button>
+  <div role="grid" aria-label="aria"><div role="row">
+    <div role="gridcell" tabindex="-1"><span onclick="document.title = 'star'">Star</span></div>
+  </div></div>
+</body>
+</html>

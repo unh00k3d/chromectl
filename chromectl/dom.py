@@ -2503,6 +2503,9 @@ INTERACTIVE = {
     "radio", "switch", "slider", "spinbutton", "tab", "menuitem", "menuitemcheckbox",
     "menuitemradio", "treeitem", "gridcell", "columnheader", "textField", "TextField",
 }
+# Roles that are one thing to press. A grid cell is a place, not a control: it often takes the
+# focus itself and has things of its own inside.
+CONTROLS = INTERACTIVE - {"gridcell", "columnheader"}
 NOT_TARGETS = {"RootWebArea", "WebArea", "Iframe", "IframePresentational", "row", "rowgroup",
                "grid", "tree", "treegrid", "menu", "menubar", "tablist", "listbox", "group",
                "dialog", "main", "navigation"}
@@ -2852,7 +2855,9 @@ def snapshot(pg, max_n=200, frame_sub=None):
             p = doc["parent"][i]
             while p is not None and p >= 0:
                 has_desc.add(p)
-                if cand.get(p) == "ax":
+                # only a control: a container that merely takes the focus says nothing about
+                # what is inside it
+                if cand.get(p) == "ax" and by_backend[doc["backend"][p]]["role"] in CONTROLS:
                     in_ax.add(i)
                 p = doc["parent"][p]
         sx, sy = doc["scroll"]
