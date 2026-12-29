@@ -497,12 +497,15 @@ def test_full_screenshot_tiles_at_device_scale_factor_above_one(jcli, page, tmp_
         # Overrides last only for the connection's session, so emulate and shoot in one run.
         res, rc = jcli("run", "--target", tid,
                        "--step", "emulate --width 400 --height 400 --scale 2",
-                       "--step", f"screenshot --full --out {out}")
+                       "--step", f"screenshot --full --out {out}",
+                       "--step", "eval document.documentElement.clientWidth")
         assert rc == 0, res
         got = res["results"][1]["result"]
         w, h = png.png_size(out.read_bytes())
         assert (got["width"], got["height"]) == (w, h)
-        assert (w, h) == (800, 20000)        # 400x10000 CSS px at dpr 2
+        css_width = res["results"][2]["result"]     # 400, less the scrollbar where it takes room (Linux)
+        assert 380 <= css_width <= 400
+        assert (w, h) == (css_width * 2, 20000)     # css_width x 10000 CSS px at dpr 2
         # device y=18000 is past Chrome's 16384 device-px single-shot limit
         coords = [(10, 18000), (10, 15990), (10, 16010)]
         samples = sample_pixels(jcli, tid, out, tmp_path, coords)
