@@ -221,46 +221,67 @@ globalThis.__cx = (() => {
   // Grids that hold only the rows around the scroll position. The sign is empty space: more of
   // it above, below and between the rows than the scroller shows at a time.
   function virtualGrids() {
-    const groups = new Map();
-    for (const r of allElements(document)) {
-      if (r.tagName !== 'TR' && r.getAttribute('role') !== 'row') continue;
-      const holder = r.closest('table, [role=rowgroup], [role=grid], [role=treegrid]');
-      if (!holder || !visible(r)) continue;
-      if (!groups.has(holder)) groups.set(holder, []);
-      const b = r.getBoundingClientRect();
-      groups.get(holder).push({el: r, top: b.top, bottom: b.bottom, text: !!r.textContent.trim()});
+    const FIGURES = 'img, svg, canvas, iframe, video, object, embed, input, textarea, select';
+    const rowOf = el => el.closest('tr, [role=row]');
+    const groups = new Map(), out = [];
+    for (const el of allElements(document)) {
+      if (el.tagName !== 'TR' && el.getAttribute('role') !== 'row') continue;
+      const grid = el.closest('table, [role=table], [role=grid], [role=treegrid]') || el.closest('[role=rowgroup]');
+      if (!grid || !visible(el)) continue;
+      if (!groups.has(grid)) groups.set(grid, []);
+      const b = el.getBoundingClientRect();
+      groups.get(grid).push({el, top: b.top, bottom: b.bottom, text: el.textContent.trim().length,
+        head: !!el.querySelector('th, [role=columnheader]') && !el.querySelector('td, [role=gridcell], [role=cell]')});
     }
-    const out = [];
-    for (const [holder, all] of groups) {
-      const rows = all.filter(r => r.text);
+    for (const [grid, all] of groups) {
+      let rows = all.filter(r => r.text && !r.head), box = null;
       if (!rows.length) continue;
-      const heights = rows.map(r => r.bottom - r.top).sort((a, b) => a - b);
-      const much = 3 * heights[heights.length >> 1];      // more than spacing, or an empty row
-      let box = null;
       for (let n = flatParent(rows[rows.length - 1].el); n && !box; n = flatParent(n)) {
         if (n === document.body || n === document.documentElement) break;
-        if (scrollable(n) && n.scrollHeight > n.clientHeight + 1
-            && getComputedStyle(n).overflowY !== 'visible' && getComputedStyle(n).overflowY !== 'hidden') box = n;
+        if (n.nodeType === 1 && n.scrollHeight > n.clientHeight + 1
+            && /^(auto|scroll|overlay)$/.test(getComputedStyle(n).overflowY)) box = n;
       }
-      const within = box && holder.contains(box);         // the scroller is the grid, or in it
-      const space = (within ? box : holder).getBoundingClientRect();
-      const top = within ? space.top + box.clientTop - box.scrollTop : space.top;
-      const height = within ? box.scrollHeight : Math.max(space.height, holder.scrollHeight);
+      rows = rows.filter(r => !box || box.contains(r.el));
+      const tall = r => r.bottom - r.top;
+      const usual = rows.map(tall).sort((a, b) => a - b)[rows.length >> 1];
+      const much = 3 * usual;                             // more than spacing, or an empty row
+      // The space belongs to the grid as far up as nothing else is in it: the spacer may be a
+      // row, an element around the table or one beside it.
+      const mine = new Set(all.map(r => r.el));
+      const onlyRows = n => {
+        const own = all.filter(r => n.contains(r.el) && !mine.has(rowOf(r.el.parentElement || r.el)));
+        return n.textContent.replace(/\s/g, '').length
+            === own.reduce((sum, r) => sum + r.el.textContent.replace(/\s/g, '').length, 0)
+          && ![...n.querySelectorAll(FIGURES)].some(f =>
+            !mine.has(rowOf(f)) && f.getBoundingClientRect().height > much);
+      };
+      let space = rows[0].el.parentElement;
+      while (space && !space.contains(rows[rows.length - 1].el)) space = space.parentElement;
+      while (space && space !== box) {
+        const up = space.parentElement;
+        if (!up || up === document.body || up === document.documentElement || !onlyRows(up)) break;
+        space = up;
+      }
+      if (!space) continue;
+      const b = space.getBoundingClientRect();
+      const top = space === box ? b.top + box.clientTop - box.scrollTop : b.top;
+      const height = space === box ? box.scrollHeight : Math.max(b.height, space.scrollHeight);
       let end = top, missing = 0;
-      for (const r of all.filter(r => r.text || r.bottom - r.top <= much).sort((a, b) => a.top - b.top)) {
+      const filled = r => r.text || tall(r) <= much || r.el.querySelector(FIGURES);
+      for (const r of all.filter(r => space.contains(r.el) && filled(r)).sort((a, b) => a.top - b.top)) {
         if (r.top - end > much) missing += r.top - end;
         end = Math.max(end, r.bottom);
       }
       if (top + height - end > much) missing += top + height - end;
       if (missing <= (box ? box.clientHeight : window.innerHeight)) continue;
-      const told = parseInt((holder.closest('[aria-rowcount]') || holder).getAttribute('aria-rowcount'), 10);
-      // a row to scroll by: in the scroller, and not at its edge, where a header may lie over it
+      const told = parseInt((grid.closest('[aria-rowcount]') || grid).getAttribute('aria-rowcount'), 10);
+      const mean = rows.reduce((sum, r) => sum + tall(r), 0) / rows.length;
+      // a row to scroll by: not at the edge of the scroller, where a header may lie over it
       const view = box ? box.getBoundingClientRect() : {top: 0, bottom: window.innerHeight};
-      const inBox = rows.filter(r => !box || box.contains(r.el));
-      const seen = inBox.filter(r => r.bottom > view.top && r.top < view.bottom);
-      const pick = seen.length ? seen : inBox;
+      const seen = rows.filter(r => r.bottom > view.top && r.top < view.bottom);
+      const pick = seen.length ? seen : rows;
       out.push({rows: rows.length, element: pick[pick.length >> 1].el,
-                approxTotal: told > 0 ? told : Math.round(rows.length * height / (height - missing))});
+                approxTotal: told > 0 ? told : rows.length + Math.round(missing / mean)});
     }
     __cx.lastGrids = out.map(g => g.element);
     return out.map(g => ({rows: g.rows, approxTotal: g.approxTotal}));
@@ -1589,6 +1610,11 @@ def modifier_mask(spec):
     return bits
 
 
+def _delivered(what):
+    return DomError(f"the {what} was sent, but the page has not answered yet: it may still be "
+                    f"working on it; check the page before you repeat it", "timeout", delivered=True)
+
+
 def _press_release(pg, x, y, *, button="left", count=1, modifiers=0):
     bits = MOUSE_BUTTON_BITS[button]
     kw = {"button": button, "modifiers": modifiers, "clickCount": count}
@@ -1603,9 +1629,7 @@ def _press_release(pg, x, y, *, button="left", count=1, modifiers=0):
         # click happens, only later: failing as if it had not invites a second one.
         if not pressed:                 # do not leave the button down
             pg.c.notify("Input.dispatchMouseEvent", released)
-        raise DomError("the click was sent, but the page has not answered yet: it may still be "
-                       "working on it; check the page before you repeat it", "timeout",
-                       delivered=True) from None
+        raise _delivered("click") from None
 
 
 def _guards(frame, bid):
@@ -2104,13 +2128,13 @@ def _drag_dispatch(pg, src_pt, dst_pt, steps, modifiers=0):
     steps = max(1, int(steps))
     pts = [(sx + (tx - sx) * i / steps, sy + (ty - sy) * i / steps)
            for i in range(1, steps + 1)]
-    down, last, native = False, (sx, sy), False
+    down, sent, last, native = False, False, (sx, sy), False
     try:
         pg.c.call("Input.setInterceptDrags", {"enabled": True})
         _mouse(pg, "mouseMoved", sx, sy, modifiers=modifiers)
+        down = sent = True
         _mouse(pg, "mousePressed", sx, sy, button="left", buttons=1, clickCount=1,
                modifiers=modifiers)
-        down = True
         data = None
         idx = 0
         probe = min(len(pts), max(2, min(4, len(pts))))
@@ -2141,11 +2165,14 @@ def _drag_dispatch(pg, src_pt, dst_pt, steps, modifiers=0):
                           {"type": typ, "x": tx, "y": ty, "data": data, "modifiers": modifiers})
             last = (tx, ty)
         else:
+            down = False
             _mouse(pg, "mouseReleased", tx, ty, button="left", buttons=0, clickCount=1,
                    modifiers=modifiers)
-            down = False
-            last = (tx, ty)
         return native
+    except CDPTimeout:
+        if not sent:
+            raise
+        raise _delivered("drag") from None
     finally:
         if down:
             try:
@@ -3115,8 +3142,11 @@ def snapshot(pg, max_n=200, frame_sub=None):
             if b[2] <= 0 or b[3] <= 0 or doc["vis"].get(i) == "hidden":
                 continue
             info = by_backend.get(doc["backend"][i])
-            if info and info["role"] not in NOT_TARGETS and (
-                    info["role"] in INTERACTIVE or info["props"].get("focusable")):
+            target = info and info["role"] not in NOT_TARGETS and (
+                info["role"] in INTERACTIVE or info["props"].get("focusable"))
+            # a row that only takes the focus has no name in the tree: go by its text, as for others
+            focus_row = target and info["role"] not in INTERACTIVE and _is_row(doc, i)
+            if target and not focus_row:
                 cand[i] = "ax"
                 continue
             nm = doc["name"][i]
@@ -3124,7 +3154,7 @@ def snapshot(pg, max_n=200, frame_sub=None):
                 continue
             p = doc["parent"][i]
             pointer = doc["cursor"].get(i) == "pointer" and doc["cursor"].get(p) != "pointer"
-            if pointer or i in doc["clickable"]:
+            if pointer or focus_row or i in doc["clickable"]:
                 cand[i] = "click-pointer" if pointer else "click"
         has_desc, in_ax = set(), set()
         for i in cand:
@@ -3218,6 +3248,7 @@ def _under(doc, i, pred):
     return False
 
 
+NO_TEXT = {"SCRIPT", "STYLE", "NOSCRIPT", "TEMPLATE", "HEAD", "TITLE"}
 CELL_ROLES = {"cell", "gridcell", "rowheader", "columnheader"}
 
 
@@ -3240,15 +3271,20 @@ def _row_cells(doc, i):
 
 
 def _node_text(doc, i, limit=70):
-    out = []
+    """The text of an element, as JS_CLICK_ID reads it: a ref is checked against that."""
+    out, size = [], 0
     stack = list(reversed(doc["children"].get(i, [])))
-    while stack and sum(len(x) for x in out) < limit * 2:
+    while stack and size <= limit:      # counted without the spaces an indented page is full of
         j = stack.pop()
-        if doc["type"][j] == 3:
+        if isinstance(j, str):
+            out.append(j)
+        elif doc["type"][j] == 3:
             out.append(doc["S"](doc["value"][j]))
-        elif doc["name"][j] not in ("SCRIPT", "STYLE"):
-            stack.extend(reversed(doc["children"].get(j, [])))
-    return " ".join(" ".join(out).split())[:limit]
+            size += len("".join(out[-1].split()))
+        elif doc["type"][j] in (1, 11) and doc["name"][j] not in NO_TEXT:
+            edge = [" "] if doc["type"][j] == 1 else []
+            stack.extend([*edge, *reversed(doc["children"].get(j, [])), *edge])
+    return " ".join("".join(out).split())[:limit]
 
 
 def _ref_expected_name(entry):

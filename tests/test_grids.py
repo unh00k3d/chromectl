@@ -1,4 +1,6 @@
 """Tables and grids: what a snapshot lists, and what a click on a row hits."""
+import json
+
 import pytest
 
 
@@ -252,3 +254,68 @@ def test_a_row_without_a_free_spot_is_refused(jcli, page):
         got, rc = jcli("click", tid, "--selector", "#full")
         assert rc == 1 and got["error"]["kind"] == "bad-args" and "holds a control" in got["error"]["message"], got
         assert value(jcli, tid, "document.title") == "grid overlaid"
+
+
+def body(jcli, tid, html):
+    _, rc = jcli("eval", tid, f"document.body.innerHTML = {json.dumps(html)}; 1")
+    assert rc == 0
+
+
+# --- rows whose names are hard to read ---------------------------------------------
+def test_a_focusable_row_is_an_entry_with_cells_and_a_safe_ref(jcli, page):
+    with page("/empty.html") as tid:
+        # without a header Chrome calls it a layout table, and the row has no name
+        body(jcli, tid, "<table><tr id=r tabindex=-1 onclick=\"document.title='hit'\"><td>Alice</td><td>1</td></tr></table>")
+        snap, _ = jcli("snapshot", tid)
+        row = next(e for e in snap["elements"] if e["selector"] == "#r")
+        assert row["role"] == "generic-clickable" and row["cells"] == ["Alice", "1"], row
+        jcli("eval", tid, "document.querySelector('#r td').textContent = 'Bob'")
+        got, rc = jcli("click", tid, "--ref", str(row["ref"]), "--timeout", "2s")
+        assert rc == 1 and got["error"]["kind"] == "not-found", got
+
+
+@pytest.mark.parametrize("cell", [
+    "\n" + " " * 60 + "<div>\n" + " " * 60 + "<span>\n" + " " * 60 + "value\n" + " " * 60 + "</span></div>",
+    "<noscript>no script</noscript>value",
+    "<!-- -->val<!-- -->ue",
+], ids=["indented", "noscript", "split-text"])
+def test_the_text_of_a_row_is_the_same_for_the_snapshot_and_the_click(jcli, page, cell):
+    with page("/empty.html") as tid:
+        body(jcli, tid, "<table><tr id=r onclick=\"document.title='hit'\">" + f"<td>{cell}</td>" * 14 + "</tr></table>")
+        snap, _ = jcli("snapshot", tid)
+        row = next(e for e in snap["elements"] if e["selector"] == "#r")
+        assert row["cells"] == ["value"] * 14, row
+        got, rc = jcli("click", tid, "--ref", str(row["ref"]), "--timeout", "2s")
+        assert rc == 0, got
+        assert value(jcli, tid, "document.title") == "hit"
+
+
+# --- shapes of virtual grids, and what only looks like one -------------------------
+ROWS = "".join(f"<tr><td style='height:30px;padding:0'>r{i}</td></tr>" for i in range(10))
+ARIA = "".join(f"<div role=row style='height:30px'><div role=gridcell>r{i}</div></div>" for i in range(10))
+BOX = "<div style='height:200px;overflow:auto'>"
+
+
+@pytest.mark.parametrize("html", [
+    BOX + f"<div style='height:9000px'><table>{ROWS}</table></div></div>",
+    BOX + f"<div style='height:3000px'></div><table>{ROWS}</table><div style='height:5700px'></div></div>",
+    f"<div role=grid>{BOX}<div role=row style='position:sticky;top:0'><div role=columnheader>Name</div></div>"
+    f"<div style='height:9000px'><div role=rowgroup style='transform:translateY(0)'>{ARIA}</div></div></div></div>",
+], ids=["sizer-around-the-table", "spacers-beside-the-table", "sizer-around-the-rowgroup"])
+def test_the_space_of_a_virtual_grid_may_be_outside_the_table(jcli, page, html):
+    with page("/empty.html") as tid:
+        body(jcli, tid, html)
+        got = virtual(jcli("snapshot", tid)[0])
+        assert len(got) == 1 and got[0]["rows"] == 10 and 280 <= got[0]["approxTotal"] <= 320, got
+
+
+@pytest.mark.parametrize("html", [
+    "<table><tr><td>Title</td></tr><tr><td><svg width=300 height=1400></svg></td></tr></table>",
+    "<table>" + "<tr><td>Label</td></tr><tr><td><textarea style='height:300px'></textarea></td></tr>" * 8 + "</table>",
+    BOX + f"<table>{ROWS}</table><p style='height:4000px'>and a long text after the table</p></div>",
+    BOX + f"<table>{ROWS}</table><img style='height:4000px' src='data:,'></div>",
+], ids=["svg-row", "form-rows", "text-after-the-table", "image-after-the-table"])
+def test_other_content_is_not_missing_rows(jcli, page, html):
+    with page("/empty.html") as tid:
+        body(jcli, tid, html)
+        assert virtual(jcli("snapshot", tid)[0]) == []

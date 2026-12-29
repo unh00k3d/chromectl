@@ -2458,7 +2458,8 @@ def cmd_fillform(a):
             loc = dom.by_selector(pg, sel, frame=frame_sub)
             act = dom.click if a.submit else dom.press_enter
             done = attempt({"submit": sel}, lambda: act(pg, loc, timeout_ms))
-            submitted = done["ok"]
+            # sent, but not answered: whether the form went out is not known
+            submitted = None if done.get("delivered") else done["ok"]
             if not submitted:
                 results.append(done)
         time.sleep(0.15)
@@ -2482,7 +2483,7 @@ def cmd_fillform(a):
     if failure:
         if not a.json:
             render()
-        note = "" if submitted or not (a.submit or a.enter) else " (the form was not submitted)"
+        note = "" if submitted is not False or not (a.submit or a.enter) else " (the form was not submitted)"
         raise UserError(f"{failure}{note}", failure.kind, **failure.extra, **report)
     return emit(a, {"ok": True, **report}, render)
 
@@ -3384,7 +3385,7 @@ def cmd_expand(a):
         try:
             steps = dom.expand_path(pg, segments, a.timeout * 1000, frame=getattr(a, "frame", None))
         except dom.DomError as e:
-            raise UserError(str(e), e.kind)
+            raise UserError(str(e), e.kind, **e.extra)
         time.sleep(0.15)
         url = pg.url()
         out = {"ok": True, "steps": steps, "url": url}

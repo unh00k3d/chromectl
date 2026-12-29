@@ -5,6 +5,9 @@
   <!-- pages that work in the handler itself: the browser answers only after it -->
   <button id="slow">slow click</button>
   <button id="slowdown">slow mousedown</button>
+  <input id="q">
+  <div role="tree"><div role="treeitem" id="branch" aria-expanded="false" tabindex="0" style="width:200px">Branch</div></div>
+  <div id="card" style="width:100px;height:40px;background:#ddd">Card</div>
   <script>
     window.n = 0;
     window.buttonsDown = 0;
@@ -13,6 +16,9 @@
     const work = () => { window.n++; const end = Date.now() + 4000; while (Date.now() < end) ; };
     document.getElementById('slow').addEventListener('click', work);
     document.getElementById('slowdown').addEventListener('mousedown', work);
+    document.getElementById('branch').addEventListener('click', work);
+    document.getElementById('card').addEventListener('mousedown', () => {
+      document.addEventListener('mouseup', work, {once: true}); });
   </script>
 </body>
 </html>

@@ -102,8 +102,8 @@ widgets and delegated handlers rather than native tags. The reliable loop:
 3. **Act by role or text**, which re-resolves on every call:
    `click --role treeitem --name "Reports"`, `click --text "Save"`. `--ref N` survives
    re-renders too, and fails with "run `snapshot` again" once its element is gone or has
-   another name (a "Follow" button that now says "Unfollow"). A ref of a table row goes by the text
-  of the row, so it also fails when a scrolled grid shows another record in its place.
+   another name (a "Follow" button that now says "Unfollow"). The ref of a table row goes by the text
+   of the row, so it also fails when a scrolled grid shows another record in its place.
    For a menu tree: `expand --path "Admin > Workflow > Approvals"`.
 4. **eval reads, never clicks.** A synthetic `el.click()` skips the mousedown/focus events
    that many widgets listen to; chromectl's `click` sends real mouse events.
@@ -123,8 +123,8 @@ widgets and delegated handlers rather than native tags. The reliable loop:
 - **`--at X,Y`** (`click`, `hover`) acts on a point instead: the pixels of a plain
   `screenshot` (CSS pixels). Use it for a canvas, or for what you can only see. `hit` says what is there.
 - `obscured by <div#modal>` in a timeout means that something covers the element: deal with that first.
-- **A table row** (`tr`, `role=row`) is clicked in a cell that holds no button, link or field, so a click on the
-  row never presses one of them. When every cell holds one, it fails and says so: aim at the one you mean.
+- **A table row** (`tr`, `role=row`) is clicked where no button, link or field lies, so a click on the row never
+  presses one of them. When there is no such place, it fails and says so: aim at the one you mean.
 - **`"delivered": true`** next to a `timeout` error: the click was sent, and the page is still busy with it.
   Look at the page before you repeat it, or it happens twice.
 

@@ -481,3 +481,20 @@ def test_a_timeout_before_the_press_does_not_say_delivered(jcli, page):
     with page("/act_slow_click.html") as tid:
         got, rc = jcli("click", tid, "--selector", "#none", "--timeout", "500ms")
         assert rc == 1 and "delivered" not in got and "was sent" not in got["error"]["message"], got
+
+
+@pytest.mark.parametrize("cmd", [
+    ["fill-form", "--set", "#q=x", "--submit", "#slow", "--timeout", "1500ms"],
+    ["expand", "--path", "Branch", "--timeout", "1500ms"],
+    ["drag", "--selector", "#card", "--by", "150,20", "--timeout", "1500ms"],
+], ids=lambda c: c[0])
+def test_every_command_that_presses_says_delivered(jcli, page, cmd):
+    with page("/act_slow_click.html") as tid:
+        got, rc = jcli(cmd[0], tid, *cmd[1:])
+        assert rc == 1 and got["error"]["kind"] == "timeout" and got.get("delivered") is True, got
+        assert "before you repeat it" in got["error"]["message"], got
+        # whether the form went out is not known, so do not say that it did not
+        assert "not submitted" not in got["error"]["message"] and got.get("submitted") is not False, got
+        time.sleep(4)
+        assert value(jcli, tid, "window.n") == 1
+        assert value(jcli, tid, "window.buttonsDown") == 0
