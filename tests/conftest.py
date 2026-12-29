@@ -133,7 +133,8 @@ def chrome(needs_chrome, state_env):
     name = f"pytest-{port}"
     proc = subprocess.run(
         [sys.executable, "-m", "chromectl", "start", "--name", name,
-         "--port", str(port), "--ephemeral", f"--chrome-arg={MOCK_KEYCHAIN}"],
+         "--port", str(port), "--ephemeral", f"--chrome-arg={MOCK_KEYCHAIN}",
+         "--wait", "60"],                       # the first start on a fresh machine is slow
         capture_output=True, text=True, timeout=120, env=state_env)
     if proc.returncode != 0:
         pytest.fail(f"could not start Chrome: {proc.stderr[-400:]}", pytrace=False)
