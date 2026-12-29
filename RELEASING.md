@@ -27,7 +27,8 @@ files, creates the release and installs the front-end from it once. The release 
 the six `cx-*` front-ends and their `SHA256SUMS`.
 
 The browser tests run on every push to `master` but do not hold up a release, because some of them measure
-time and fail on a busy machine. Read their failures before you tag. Run the whole suite locally with `pytest`.
+time and fail on a busy machine. Nor does the `macOS` job, which can wait long for a machine. Read their
+failures before you tag. Run the whole suite locally with `pytest`.
 
 **When it fails** before the release exists: fix it, delete the tag (`git push origin :vX.Y.Z` and
 `git tag -d vX.Y.Z`) and tag again. Once a release exists, leave its tag alone and release the next patch version.
