@@ -62,7 +62,11 @@ install` once to add the native `chromectl`.)
 - `read`: `source` is `article`, `main`, `page` or `frame`, with a `hint` when it had to fall back to the whole page.
 - `perf`: `null` means not measured, not 0.
 - `snapshot`: check `truncated` (then `--max 0` or a `--role`/`--name` lookup) and `warnings`:
-  a `canvas` needs `screenshot`; a `frame` listed there could not be read.
+  a `canvas` needs `screenshot`; a `frame` listed there could not be read; a `virtual-grid` has more rows than
+  the page holds, and its `message` has the `scroll` command to reach them.
+  A clickable table row is one element with its `cells`. `covered: true`: something else lies over it.
+- A `timeout` with `"delivered": true`: the click was sent and the page is still busy with it. Look at the page
+  before you repeat it.
 - Frames are included everywhere (locators, waits, `snapshot`, `text`, `read`, `links`, `extract`), also those of other sites:
   `hit.frame` and an element's `frame` name them, `--frame STR` (URL, name or id) restricts a command to them.
 

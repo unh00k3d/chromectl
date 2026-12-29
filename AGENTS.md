@@ -102,7 +102,8 @@ widgets and delegated handlers rather than native tags. The reliable loop:
 3. **Act by role or text**, which re-resolves on every call:
    `click --role treeitem --name "Reports"`, `click --text "Save"`. `--ref N` survives
    re-renders too, and fails with "run `snapshot` again" once its element is gone or has
-   another name (a "Follow" button that now says "Unfollow").
+   another name (a "Follow" button that now says "Unfollow"). A ref of a table row goes by the text
+  of the row, so it also fails when a scrolled grid shows another record in its place.
    For a menu tree: `expand --path "Admin > Workflow > Approvals"`.
 4. **eval reads, never clicks.** A synthetic `el.click()` skips the mousedown/focus events
    that many widgets listen to; chromectl's `click` sends real mouse events.
@@ -122,6 +123,10 @@ widgets and delegated handlers rather than native tags. The reliable loop:
 - **`--at X,Y`** (`click`, `hover`) acts on a point instead: the pixels of a plain
   `screenshot` (CSS pixels). Use it for a canvas, or for what you can only see. `hit` says what is there.
 - `obscured by <div#modal>` in a timeout means that something covers the element: deal with that first.
+- **A table row** (`tr`, `role=row`) is clicked in a cell that holds no button, link or field, so a click on the
+  row never presses one of them. When every cell holds one, it fails and says so: aim at the one you mean.
+- **`"delivered": true`** next to a `timeout` error: the click was sent, and the page is still busy with it.
+  Look at the page before you repeat it, or it happens twice.
 
 ## Frames
 
@@ -155,6 +160,7 @@ chromectl drag example --text "Card A" --to-text "Done"  # also --to X,Y, --by D
 ```
 
 - `scroll` returns what it `scrolled`, the new `position` and `atEnd`. `scrolled: {x: 0, y: 0}` means nothing moved.
+  `atEnd` is about the way down, or to the right for `--by DX,0` and for a box that only scrolls sideways.
 - `drag` works for pointer-based widgets (sortable lists, sliders, canvas) and for native HTML5 drag and drop:
   `native` says which one the page used. It reports the gesture, not what the page made of it, so check the result.
 - `expand` opens each level the way the widget wants it (`via`: its arrow, the row or the keyboard), waits for
@@ -283,7 +289,10 @@ mode and its result is captured:
   the first `=` outside brackets and quotes, so `--set 'input[name=q]=hi'` works.
 - **`snapshot`** has `total` and `truncated`: it lists 200 elements by default, those in view
   first; `--max 0` lists all. `warnings` names what it cannot read: a large `canvas` (use
-  `screenshot`), or a `frame` it could not attach to.
+  `screenshot`), a `frame` it could not attach to, or a `virtual-grid`: a grid that keeps only the rows
+  around its scroll position in the page (`rows` of about `approxTotal`). Its `message` has the command to
+  reach another row. A clickable table row is one element, with the texts of its `cells`.
+  `covered: true` means that something else lies over the element, such as a dialog; these come last.
 - **`auth load`** has `origins` (restored), `tabs` and, when something could not be restored,
   `ok: false` with the origins it skipped. A tab is left open for an origin that has
   sessionStorage, because that storage lives and dies with its tab.

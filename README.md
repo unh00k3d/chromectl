@@ -359,7 +359,8 @@ so `--ref N` works in a later, separate command — per instance and per tab, so
 caller never clobbers your refs (`--no-save` lists without saving), and never in your
 working directory. A ref remembers its node and its role+name: it survives re-renders, and it
 refuses to act once that element is gone or is called something else. `snapshot --json`
-returns the same elements inline. Locate an element by any of: `--ref`, `--selector`,
+returns the same elements inline. A clickable table row is one element with its `cells`, and a click on
+it never presses a button inside it. Locate an element by any of: `--ref`, `--selector`,
 `--text`, or `--role`+`--name`; or act on a point with `--at X,Y`.
 
 When several elements fit, an exact match wins over a substring and a visible one over a hidden
@@ -381,7 +382,9 @@ What counts as success: `open` and `goto` report `status` and `loaded`; an HTTP 
 `ok: true` with `status: 404`, a DNS or connection failure is `ok: false`
 (`navigation-failed`). `fill-form` with one failed field is `ok: false` and does not submit.
 `snapshot` says when it left something out: `total`/`truncated` for its element limit, and
-`warnings` for a canvas or a frame it cannot read.
+`warnings` for a canvas or a frame it cannot read, or a grid that holds only some of its rows
+in the page. An element under another layer has `covered: true`. A click that timed out after it was sent
+has `delivered: true` next to `error`: look at the page before you repeat it.
 
 `run --json` runs every step in its own JSON mode and returns the whole batch:
 
