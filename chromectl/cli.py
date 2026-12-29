@@ -3172,9 +3172,9 @@ EMPTY_SNAPSHOT_HINT = ("0 interactive elements; if the page is still loading run
                        "`chromectl wait --network-idle`; if it uses custom widgets try `chromectl a11y`")
 
 
-def _state_label(st):
+def _state_label(st, covered=False):
     """`[collapsed]`, `[checked]`, `level 2` … for the snapshot table."""
-    bits = []
+    bits = ["covered"] if covered else []
     if "expanded" in st:
         bits.append("expanded" if st["expanded"] else "collapsed")
     for k in ("checked", "selected", "pressed"):
@@ -3233,7 +3233,7 @@ def cmd_snapshot(a):
         tbl.add_column("name", max_width=44); tbl.add_column("state", style="yellow")
         tbl.add_column("selector", max_width=34, style="dim")
         for e in els:
-            tbl.add_row(str(e["ref"]), esc(e["role"]), esc(e["name"]) or "—", esc(_state_label(e["states"])),
+            tbl.add_row(str(e["ref"]), esc(e["role"]), esc(e["name"]) or "—", esc(_state_label(e["states"], e.get("covered"))),
                         esc(e["selector"]))
         console.print(tbl)
         for w in warnings:

@@ -321,6 +321,25 @@ JS_GUARD = "function() {" + JS_HIT_OF + r"""
 JS_GUARD_END = """(() => { const g = globalThis.__cxGuard; if (!g) return null;
   globalThis.__cxGuard = null; return g.end(); })()"""
 
+# The part of `box` ([x0, y0, x1, y1]) that the boxes around `el` leave visible.
+JS_CLIP = r"""
+  const cxClip = (el, box) => {
+    let [x0, y0, x1, y1] = box, pos = getComputedStyle(el).position;
+    for (let n = el.assignedSlot || el.parentNode || el.host; n; n = n.assignedSlot || n.parentNode || n.host) {
+      if (n.nodeType !== 1 || n === document.body || n === document.documentElement) continue;
+      if (pos === 'fixed') break;       // no box around it clips it
+      const cs = getComputedStyle(n);
+      if (pos === 'absolute' && cs.position === 'static') continue;
+      pos = cs.position;
+      if (cs.overflowX === 'visible' && cs.overflowY === 'visible' || !n.clientWidth) continue;
+      const b = n.getBoundingClientRect(), x = b.left + n.clientLeft, y = b.top + n.clientTop;
+      x0 = Math.max(x0, x); x1 = Math.min(x1, x + n.clientWidth);
+      y0 = Math.max(y0, y); y1 = Math.min(y1, y + n.clientHeight);
+    }
+    return [x0, y0, x1, y1];
+  };
+"""
+
 # A table row is not one thing to press: it holds cells, and some cells hold a button. Points
 # in the cells that hold no control, those with text first. No such cell: 'controls' for a
 # press, which would hit one of them, and null (the centre will do) for anything else.
@@ -342,17 +361,9 @@ JS_CELL_POINTS = r"""
     const vw = document.documentElement.clientWidth || window.innerWidth;
     const vh = document.documentElement.clientHeight || window.innerHeight;
     const shown = el => {
-      const r = el.getBoundingClientRect();
-      let x0 = Math.max(r.left, 0), y0 = Math.max(r.top, 0);
-      let x1 = Math.min(r.right, vw), y1 = Math.min(r.bottom, vh);
-      for (let n = up(el); n; n = up(n)) {
-        if (n.nodeType !== 1 || n === document.body || n === document.documentElement) continue;
-        const cs = getComputedStyle(n);
-        if (cs.overflowX === 'visible' && cs.overflowY === 'visible' || !n.clientWidth) continue;
-        const b = n.getBoundingClientRect(), left = b.left + n.clientLeft, top = b.top + n.clientTop;
-        x0 = Math.max(x0, left); x1 = Math.min(x1, left + n.clientWidth);
-        y0 = Math.max(y0, top); y1 = Math.min(y1, top + n.clientHeight);
-      }
+      const r = el.getBoundingClientRect(), c = cxClip(el, [0, 0, vw, vh]);
+      const x0 = Math.max(r.left, c[0]), y0 = Math.max(r.top, c[1]);
+      const x1 = Math.min(r.right, c[2]), y1 = Math.min(r.bottom, c[3]);
       return x1 - x0 >= 1 && y1 - y0 >= 1 ? [(x0 + x1) / 2, (y0 + y1) / 2] : null;
     };
     const free = cells.filter(el => {
@@ -373,7 +384,7 @@ JS_CELL_POINTS = r"""
   };
 """
 
-JS_ROW_POINTS = "function(controls, press) {" + JS_CELL_POINTS + r"""
+JS_ROW_POINTS = "function(controls, press) {" + JS_CLIP + JS_CELL_POINTS + r"""
   const role = (this.getAttribute('role') || '').toLowerCase();
   if (this.tagName === 'TR' || role === 'row') return cxCellPoints(this, controls, press);
   if (role !== 'treeitem' && !role.startsWith('menuitem')) return null;
@@ -2837,6 +2848,100 @@ def _unreadable(pg, docs, included):
     return out
 
 
+# For each selector the points of the element where it is on top: none when something else lies
+# over all of it. null: nothing to say (scrolled out of its box, takes no clicks, not found).
+JS_ON_TOP = "(sels, clip, all) => {" + JS_HIT_OF + JS_CLIP + r"""
+  const up = n => n.assignedSlot || n.parentNode || n.host;
+  // The selectors are paths as _selector_map makes them. Walk them with a memory: asking the
+  // browser for the 5000th `button:nth-of-type(n)` in a list takes seconds.
+  const found = new Map(), byTag = new Map();
+  const kid = (parent, step) => {
+    const [, tag, nth] = step.match(/^(.+?)(?::nth-of-type\((\d+)\))?$/);
+    if (!byTag.has(parent)) {
+      const tags = {};
+      for (const c of parent.children) (tags[c.localName.toLowerCase()] ||= []).push(c);
+      byTag.set(parent, tags);
+    }
+    return (byTag.get(parent)[tag] || [])[(nth || 1) - 1] || null;
+  };
+  const find = path => {
+    if (found.has(path)) return found.get(path);
+    const shadow = path.lastIndexOf(' >>> '), child = path.lastIndexOf(' > ');
+    const at = Math.max(shadow, child), step = at < 0 ? path : path.slice(at + (at === shadow ? 5 : 3));
+    let root = at < 0 ? document : find(path.slice(0, at)), el = null;
+    if (root && at >= 0 && at === shadow) root = root.shadowRoot;
+    if (root && step[0] === '#') {
+      const got = root.querySelectorAll(step);
+      el = got.length === 1 ? got[0] : null;
+    } else if (root) el = root === document ? document.body : kid(root, step);
+    found.set(path, el);
+    return el;
+  };
+  const topAt = (x, y) => {
+    let el = document.elementFromPoint(x, y);
+    while (el && el.shadowRoot) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+  const inside = (el, t) => { for (let n = el; n; n = up(n)) if (n === t) return true; return false; };
+  return sels.map(sel => {
+    const t = find(sel);
+    if (!t || getComputedStyle(t).pointerEvents === 'none') return null;
+    const r = t.getBoundingClientRect(), box = cxClip(t, clip);
+    const x0 = Math.max(r.left, box[0]), y0 = Math.max(r.top, box[1]);
+    const w = Math.min(r.right, box[2]) - x0, h = Math.min(r.bottom, box[3]) - y0;
+    if (w < 1 || h < 1) return null;
+    const out = [];
+    for (const [fx, fy] of [[.5, .5], [.1, .1], [.9, .1], [.1, .9], [.9, .9]]) {
+      const x = x0 + w * fx, y = y0 + h * fy, el = topAt(x, y);
+      // its own ancestor there: a gap in the element, not a layer over it
+      if (!el || cxHitOf(el, t).ok || inside(t, el)) { out.push([x, y]); if (!all) break; }
+    }
+    return out;
+  });
+}"""
+
+# Which of the points in this iframe are not under a layer of the page around it?
+JS_FRAME_ON_TOP = "function(pts) { const hit = " + JS_HIT + ";" + JS_CLIP + r"""
+  const c = cxClip(this, [-Infinity, -Infinity, Infinity, Infinity]);
+  return pts.map(([x, y]) => x < c[0] || y < c[1] || x > c[2] || y > c[3] || hit.call(this, x, y).ok);
+}"""
+
+
+def _mark_covered(frame, entries):
+    """Set `covered` on the entries in view that lie under something else, in their frame or
+    in one around it. One call per frame, however many entries there are."""
+    import json as _j
+    entries = [e for e in entries if e["inViewport"]]
+    try:
+        clip = frame.visible_clip_main()
+        if not entries or clip is None:
+            return
+        local = [*frame.to_local(clip[0], clip[1]), *frame.to_local(clip[2], clip[3])]
+        tops = frame.eval(f"({JS_ON_TOP})({_j.dumps([e['selector'] for e in entries])}, {local}, "
+                          f"{'true' if frame.parent is not None else 'false'})")
+        known = [(e, pts) for e, pts in zip(entries, tops) if pts is not None]
+        child = frame
+        while child.parent is not None:
+            anc = child.parent
+            view, up = frame._view()[:4], anc._view()[:4]
+            flat = [[(view[0] + x * view[2] - up[0]) / up[2], (view[1] + y * view[3] - up[1]) / up[3]]
+                    for _, pts in known for x, y in pts]
+            hits = iter(anc.call_on(child.owner_bid, JS_FRAME_ON_TOP, flat) if flat else [])
+            known = [(e, [p for p in pts if next(hits)]) for e, pts in known]
+            child = anc
+    except (ConnectionError, TimeoutError):
+        raise
+    except Exception:
+        return                          # the page changed under us: say nothing
+    for e, pts in known:
+        if not pts:
+            e["covered"] = True
+
+
 def snapshot(pg, max_n=200, frame_sub=None):
     """(elements, total, unreadable). Elements: from the AX tree, plus pointer/click-listener
     elements with no interactive role, in document order (main frame first, then each
@@ -2893,6 +2998,7 @@ def snapshot(pg, max_n=200, frame_sub=None):
             kx = ky = 1.0
             clip = None
         frame_url = frame.display_url() if frame.parent is not None else None
+        first = len(picked)
         cand = {}
         for i in range(doc["count"]):
             if doc["type"][i] != 1 or i not in doc["box"]:
@@ -2971,6 +3077,7 @@ def snapshot(pg, max_n=200, frame_sub=None):
                 entry["frame"] = frame_url
                 entry["frameId"] = frame.frame_id
             picked.append(entry)
+        _mark_covered(frame, picked[first:])
     counts = {}
     for e in picked:
         key = ((CLICKABLE, e.get("tag"), e.get("text")) if e["role"] == CLICKABLE
@@ -2983,7 +3090,7 @@ def snapshot(pg, max_n=200, frame_sub=None):
     els = picked
     total = len(els)
     if max_n and total > max_n:
-        rank = lambda e: 0 if e["inViewport"] else (1 if e["_main"] else 2)
+        rank = lambda e: 3 if e.get("covered") else 0 if e["inViewport"] else (1 if e["_main"] else 2)
         keep = sorted(range(len(els)), key=lambda k: (rank(els[k]), k))[:max_n]
         els = [els[k] for k in sorted(keep)]
     for k, e in enumerate(els):

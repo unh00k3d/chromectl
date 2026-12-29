@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>grid layers</title>
+<style>
+  body { margin: 0; }
+  #screens { position: relative; width: 800px; height: 260px; }
+  #new { position: absolute; inset: 0; background: #fff; }
+  .field { position: relative; width: 200px; height: 30px; }
+  .field input { width: 200px; height: 30px; box-sizing: border-box; }
+  .field label { position: absolute; inset: 0; }
+  #scroller { height: 100px; width: 300px; overflow: auto; }
+  #sticky { position: sticky; top: 0; height: 32px; background: #ddd; }
+  #half { display: block; height: 40px; margin-top: -10px; }
+  #inner { height: 100px; width: 300px; overflow: auto; }
+  #inner button { display: block; height: 60px; }
+  #ghost { pointer-events: none; }
+</style></head>
+<body>
+  <!-- the previous screen is still mounted under the current one -->
+  <div id="screens">
+    <div id="old"></div>
+    <div id="new"></div>
+  </div>
+  <div class="field"><input id="q"><label for="q">Search</label></div>
+  <!-- the header lies over the upper part of the button, its middle included -->
+  <div id="scroller"><div id="sticky">header</div><button id="half">Half</button><div style="height:300px"></div></div>
+  <!-- "Away" is scrolled out of its box, "Below" is what one sees at its place -->
+  <div id="inner"><button>Top</button><button>Mid</button><button id="away">Away</button></div>
+  <button id="below" style="display:block;width:300px;height:60px">Below</button>
+  <button id="ghost">Ghost</button>
+  <script>
+    const fill = (id, name, n) => {
+      for (let i = 0; i < n; i++) {
+        const b = document.createElement('button');
+        b.textContent = name + ' ' + i;
+        document.getElementById(id).appendChild(b);
+      }
+    };
+    fill('old', 'Old', 30);
+    fill('new', 'New', 10);
+  </script>
+</body>
+</html>

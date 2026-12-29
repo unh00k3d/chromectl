@@ -125,3 +125,48 @@ def test_a_row_without_cells_does_not_hide_the_clickables_in_it(jcli, page):
         row = next(e for e in snap["elements"] if e["selector"] == "#bare")
         assert row["cells"] == ["B-1", "Star"]
         assert "#star" in [e["selector"] for e in snap["elements"]]
+
+
+# --- covered elements --------------------------------------------------------------
+def test_covered_elements_are_marked_and_capped_first(jcli, page):
+    with page("/grid_layers.html") as tid:
+        full, _ = jcli("snapshot", tid, "--max", "0")
+        covered = {e["name"] for e in full["elements"] if e.get("covered")}
+        assert covered == {f"Old {i}" for i in range(30)}
+        capped, _ = jcli("snapshot", tid, "--max", "15")
+        assert {f"New {i}" for i in range(10)} <= {e["name"] for e in capped["elements"]}
+
+
+def test_what_lies_under_a_layer_of_the_page_around_its_frame_is_covered(jcli, page):
+    with page("/frame_overlay.html") as tid:
+        button = lambda: next(e for e in jcli("snapshot", tid)[0]["elements"] if e["selector"] == "#fbtn")
+        assert button().get("covered") is True
+        jcli("eval", tid, "document.getElementById('cover').remove()")
+        assert "covered" not in button()
+
+
+def test_the_table_for_people_says_covered(cli, page):
+    with page("/frame_overlay.html") as tid:
+        assert "[covered]" in cli("snapshot", tid).stdout
+
+
+def test_a_frame_scrolled_out_of_its_box_is_not_covered(jcli, page):
+    with page("/frame_overlay.html") as tid:
+        # the frame is 300 px high in a box of 40 px; its button is further down, and the
+        # page shows something else there
+        jcli("eval", tid, "document.getElementById('cover').remove(); const w = document.getElementById('wrap');"
+                          "w.style.cssText = 'height:40px;width:440px;overflow:auto';"
+                          "w.insertAdjacentHTML('afterend', '<div style=\"height:400px;background:#eee\">after</div>'); 1")
+        snap, _ = jcli("snapshot", tid)
+        button = next(e for e in snap["elements"] if e["selector"] == "#fbtn")
+        assert "covered" not in button, button
+
+
+def test_a_row_of_a_fixed_popup_in_a_clipped_container_is_clickable(jcli, page):
+    with page("/empty.html") as tid:
+        jcli("eval", tid, "document.body.innerHTML = '<div style=\"overflow:hidden;height:1px\"><div style=\""
+                          "position:fixed;top:50px;left:50px\"><table><tr id=r onclick=\"document.title=\\'hit\\'\">"
+                          "<td>one</td><td>two</td></tr></table></div></div>'; 1")
+        got, rc = jcli("click", tid, "--selector", "#r", "--timeout", "2s")
+        assert rc == 0, got
+        assert value(jcli, tid, "document.title") == "hit"
