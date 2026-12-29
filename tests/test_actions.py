@@ -445,3 +445,16 @@ def test_by_takes_negative_values_also_in_run(jcli, page):
         assert rc == 0 and got["scrolled"]["y"] == -120, got
         got, rc = jcli("run", "--target", tid, "--step", "scroll --by -0,-80")
         assert rc == 0 and got["results"][0]["result"]["scrolled"]["y"] == -80, got
+
+
+def test_at_end_is_about_the_scrolled_axis(jcli, page):
+    with page("/act_scroll.html") as tid:
+        got, _ = jcli("scroll", tid, "--selector", "#wide2d", "--to", "bottom")
+        assert got["position"] == {"x": 0, "y": 2800} and got["atEnd"] is True, got
+        got, _ = jcli("scroll", tid, "--selector", "#wide2d", "--by", "100,0")
+        assert got["position"]["x"] == 100 and got["atEnd"] is False, got
+        got, _ = jcli("scroll", tid, "--selector", "#wide2d", "--by", "5000,0")
+        assert got["position"]["x"] == 1700 and got["atEnd"] is True, got
+        # both ways: about the way down, as without a direction
+        got, _ = jcli("scroll", tid, "--selector", "#wide2d", "--by", "-100,-100")
+        assert got["position"] == {"x": 1600, "y": 2700} and got["atEnd"] is False, got

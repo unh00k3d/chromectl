@@ -1814,18 +1814,20 @@ def _settle(frame, bid, quiet=0.05, timeout=2.0, target=None):
         time.sleep(0.015)
 
 
-def _at_end(info):
-    return (info.get("maxX", 0) <= info.get("x", 0) + 1
-            and info.get("maxY", 0) <= info.get("y", 0) + 1)
+def _at_end(info, axis):
+    return info.get("max" + axis.upper(), 0) <= info.get(axis, 0) + 1
 
 
-def _scroll_result(desc, before, after, extra=None):
+def _scroll_result(desc, before, after, extra=None, sideways=False):
+    """`atEnd` is about the way the command goes: down, or to the right when it moves only
+    `sideways` or the scroller has no other way."""
+    axis = "x" if sideways or after.get("maxY", 0) < 1 <= after.get("maxX", 0) else "y"
     out = {
         "element": desc,
         "scrolled": {"x": round(after.get("x", 0) - before.get("x", 0), 3),
                      "y": round(after.get("y", 0) - before.get("y", 0), 3)},
         "position": {"x": round(after.get("x", 0), 3), "y": round(after.get("y", 0), 3)},
-        "atEnd": _at_end(after),
+        "atEnd": _at_end(after, axis),
     }
     if extra:
         out.update(extra)
@@ -1844,7 +1846,7 @@ def scroll_default(pg, loc, timeout_ms):
     _wheel(pg, point[0], point[1], dx=dx, dy=dy)
     after = _settle(frame, bid, quiet=0.04,
                     timeout=max(0.2, min(1.5, deadline - time.time())))
-    return _scroll_result(desc, before, after)
+    return _scroll_result(desc, before, after, sideways=bool(dx and not dy))
 
 
 def scroll_by(pg, loc, dx, dy, timeout_ms):
@@ -1853,7 +1855,7 @@ def scroll_by(pg, loc, dx, dy, timeout_ms):
     _wheel(pg, point[0], point[1], dx=dx, dy=dy)
     after = _settle(frame, bid, quiet=0.04,
                     timeout=max(0.2, min(1.5, deadline - time.time())))
-    return _scroll_result(desc, before, after)
+    return _scroll_result(desc, before, after, sideways=bool(dx and not dy))
 
 
 def scroll_to(pg, loc, where, timeout_ms):
