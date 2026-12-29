@@ -406,22 +406,25 @@ JS_GUARD = "function(controls) {" + JS_HIT_OF + r"""
 JS_GUARD_END = """(() => { const g = globalThis.__cxGuard; if (!g) return null;
   globalThis.__cxGuard = null; return g.end(); })()"""
 
-# The part of `box` ([x0, y0, x1, y1]) that the boxes around `el` leave visible.
+# The part of `box` ([x0, y0, x1, y1]) that the boxes around `el` leave visible. `folded` on it:
+# one of them has no height or width of its own, so no scrolling brings the element out.
 JS_CLIP = r"""
   const cxClip = (el, box) => {
-    let [x0, y0, x1, y1] = box, pos = getComputedStyle(el).position;
+    let [x0, y0, x1, y1] = box, pos = getComputedStyle(el).position, folded = false;
     for (let n = el.assignedSlot || el.parentNode || el.host; n; n = n.assignedSlot || n.parentNode || n.host) {
       if (n.nodeType !== 1 || n === document.body || n === document.documentElement) continue;
       if (pos === 'fixed') break;       // no box around it clips it
       const cs = getComputedStyle(n);
       if (pos === 'absolute' && cs.position === 'static') continue;
       pos = cs.position;
-      if (cs.overflowX === 'visible' && cs.overflowY === 'visible' || !n.clientWidth) continue;
+      if (cs.overflowX === 'visible' && cs.overflowY === 'visible' || cs.display === 'inline'
+          || cs.display === 'contents') continue;
+      if (!n.clientWidth || !n.clientHeight) folded = true;
       const b = n.getBoundingClientRect(), x = b.left + n.clientLeft, y = b.top + n.clientTop;
       x0 = Math.max(x0, x); x1 = Math.min(x1, x + n.clientWidth);
       y0 = Math.max(y0, y); y1 = Math.min(y1, y + n.clientHeight);
     }
-    return [x0, y0, x1, y1];
+    return Object.assign([x0, y0, x1, y1], {folded});
   };
 """
 
@@ -3028,7 +3031,7 @@ JS_ON_TOP = "(sels, clip, all) => {" + JS_HIT_OF + JS_CLIP + r"""
     const r = t.getBoundingClientRect(), box = cxClip(t, clip);
     const x0 = Math.max(r.left, box[0]), y0 = Math.max(r.top, box[1]);
     const w = Math.min(r.right, box[2]) - x0, h = Math.min(r.bottom, box[3]) - y0;
-    if (w < 1 || h < 1) return null;
+    if (w < 1 || h < 1) return box.folded ? [] : null;
     const out = [];
     for (const [fx, fy] of [[.5, .5], [.1, .1], [.9, .1], [.1, .9], [.9, .9]]) {
       const x = x0 + w * fx, y = y0 + h * fy, el = topAt(x, y);

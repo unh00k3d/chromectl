@@ -140,6 +140,15 @@ def test_covered_elements_are_marked_and_capped_first(jcli, page):
         assert {f"New {i}" for i in range(10)} <= {e["name"] for e in capped["elements"]}
 
 
+def test_a_screen_folded_to_no_height_is_covered(jcli, page):
+    with page("/empty.html") as tid:
+        # how a tabbed application keeps the previous screen
+        jcli("eval", tid, "document.body.innerHTML = '<div style=\"height:0;overflow:hidden;position:relative\">"
+                          "<button>Gone</button></div><div style=\"height:200px\">the current screen</div>'; 1")
+        snap, _ = jcli("snapshot", tid)
+        assert [(e["name"], e.get("covered")) for e in snap["elements"]] == [("Gone", True)]
+
+
 def test_what_lies_under_a_layer_of_the_page_around_its_frame_is_covered(jcli, page):
     with page("/frame_overlay.html") as tid:
         button = lambda: next(e for e in jcli("snapshot", tid)[0]["elements"] if e["selector"] == "#fbtn")
