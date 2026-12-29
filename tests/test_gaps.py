@@ -536,7 +536,7 @@ def test_f1_close_does_not_abort_a_run(jcli, repros):
 
 
 @pytest.fixture(scope="module")
-def other(state_env):
+def other(needs_chrome, state_env):
     """A second managed instance called 'other'. Yields its port."""
     port = free_port()
     run = lambda *args: subprocess.run([sys.executable, "-m", "chromectl", *map(str, args)],
@@ -659,6 +659,7 @@ def test_f4_every_failure_is_json_too(jcli, tab, repros, args, kind):
     assert rc != 0 and got["ok"] is False and got["error"]["kind"] == kind, got
 
 
+@pytest.mark.usefixtures("needs_chrome")
 @pytest.mark.parametrize("extra", [["--proxy", "u:p@127.0.0.1:9"], ["--from-profile", "SRC"]],
                          ids=["proxy", "from-profile"])
 def test_f4_start_prints_nothing_but_json(manage, tmp_path, extra):
@@ -678,6 +679,7 @@ def _leak_pref(profile):
     return got.get("profile", {}).get("password_manager_leak_detection")
 
 
+@pytest.mark.usefixtures("needs_chrome")
 def test_a4_a_profile_chromectl_creates_has_no_leak_dialog(manage, tmp_path):
     """After a login with a breached password Chrome opens a dialog of its own that a
     headless caller cannot see, and swallows all input to the tab."""
@@ -688,6 +690,7 @@ def test_a4_a_profile_chromectl_creates_has_no_leak_dialog(manage, tmp_path):
     assert _leak_pref(prof) is False
 
 
+@pytest.mark.usefixtures("needs_chrome")
 def test_a4_restarting_by_name_does_not_change_the_users_profile_either(manage, tmp_path):
     """`start --name X` takes the directory from the registry when the last run was not stopped."""
     name, prof = "leak-again", tmp_path / "prof"
@@ -708,6 +711,7 @@ def test_a4_restarting_by_name_does_not_change_the_users_profile_either(manage, 
     assert _leak_pref(prof) is None
 
 
+@pytest.mark.usefixtures("needs_chrome")
 def test_a4_a_profile_the_user_already_had_is_not_changed(manage, tmp_path):
     port, name, prof = free_port(), "leak-own", tmp_path / "prof"
     prof.mkdir()

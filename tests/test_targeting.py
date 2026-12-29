@@ -288,6 +288,7 @@ def test_click_and_hover_at(jcli, page):
         assert got["results"][1]["result"] == "alpha", got
 
 
+@pytest.mark.usefixtures("needs_chrome")
 def test_default_screenshot_pixels_match_at_on_dpr2(manage, state_env, server, tmp_path):
     port, name = free_port(), f"pytest-dpr2-{free_port()}"
     p = manage("start", "--name", name, "--port", port, "--ephemeral",

@@ -121,9 +121,14 @@ def state_env(tmp_path_factory):
 
 
 @pytest.fixture(scope="session")
-def chrome(state_env):
-    """Start one headless Chrome for the session; yield its port. Stop it after."""
+def needs_chrome():
+    """For a test that starts a Chrome of its own instead of using the session's."""
     require_chrome()
+
+
+@pytest.fixture(scope="session")
+def chrome(needs_chrome, state_env):
+    """Start one headless Chrome for the session; yield its port. Stop it after."""
     port = free_port()
     name = f"pytest-{port}"
     proc = subprocess.run(
