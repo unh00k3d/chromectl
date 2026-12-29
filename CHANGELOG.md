@@ -5,6 +5,8 @@ before 1.0 a minor version may change behaviour, and then says so under "Behavio
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-29
+
 ### Added
 
 - `chromectl --version` prints the version of chromectl. (`chromectl version` is still about the browser.)
