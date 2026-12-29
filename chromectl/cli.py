@@ -5758,7 +5758,7 @@ def _client_version():
                     return s.split("=", 1)[1].strip().strip('"').strip("'")
     except OSError:
         pass
-    return "0.3.0"
+    return "0.4.0"
 
 
 def _client_asset_name(system, machine):
