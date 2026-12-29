@@ -321,8 +321,61 @@ JS_GUARD = "function() {" + JS_HIT_OF + r"""
 JS_GUARD_END = """(() => { const g = globalThis.__cxGuard; if (!g) return null;
   globalThis.__cxGuard = null; return g.end(); })()"""
 
-JS_ROW_POINTS = r"""function() {
+# A table row is not one thing to press: it holds cells, and some cells hold a button. Points
+# in the cells that hold no control, those with text first. No such cell: 'controls' for a
+# press, which would hit one of them, and null (the centre will do) for anything else.
+JS_CELL_POINTS = r"""
+  const cxCellPoints = (row, controls, press) => {
+    const up = n => n.assignedSlot || n.parentNode || n.host;
+    const roleOf = el => (el.getAttribute('role') || '').trim().toLowerCase();
+    const isRow = el => el.tagName === 'TR' || roleOf(el) === 'row';
+    const isCell = el => el.tagName === 'TD' || el.tagName === 'TH'
+      || ['cell', 'gridcell', 'rowheader', 'columnheader'].includes(roleOf(el));
+    const rowOf = el => { let n = up(el); while (n && !(n.nodeType === 1 && isRow(n))) n = up(n); return n; };
+    let cells = [...row.querySelectorAll('*')].filter(el => isCell(el) && rowOf(el) === row);
+    if (!cells.length) cells = [...row.children];
+    if (!cells.length) return null;
+    const PRESSABLE = 'a[href], button, input:not([type=hidden]), select, textarea, summary, '
+      + '[contenteditable]:not([contenteditable=false])';
+    const holds = root => [...root.querySelectorAll('*')].some(el =>
+      el.matches(PRESSABLE) || controls.includes(roleOf(el)) || (el.shadowRoot && holds(el.shadowRoot)));
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+    const shown = el => {
+      const r = el.getBoundingClientRect();
+      let x0 = Math.max(r.left, 0), y0 = Math.max(r.top, 0);
+      let x1 = Math.min(r.right, vw), y1 = Math.min(r.bottom, vh);
+      for (let n = up(el); n; n = up(n)) {
+        if (n.nodeType !== 1 || n === document.body || n === document.documentElement) continue;
+        const cs = getComputedStyle(n);
+        if (cs.overflowX === 'visible' && cs.overflowY === 'visible' || !n.clientWidth) continue;
+        const b = n.getBoundingClientRect(), left = b.left + n.clientLeft, top = b.top + n.clientTop;
+        x0 = Math.max(x0, left); x1 = Math.min(x1, left + n.clientWidth);
+        y0 = Math.max(y0, top); y1 = Math.min(y1, top + n.clientHeight);
+      }
+      return x1 - x0 >= 1 && y1 - y0 >= 1 ? [(x0 + x1) / 2, (y0 + y1) / 2] : null;
+    };
+    const free = cells.filter(el => {
+      const r = el.getBoundingClientRect();
+      return r.width >= 1 && r.height >= 1 && getComputedStyle(el).visibility === 'visible'
+        && !holds(el) && !(el.shadowRoot && holds(el.shadowRoot));
+    });
+    if (!free.length) return press ? 'controls' : null;
+    const text = el => (el.textContent || '').trim() ? 0 : 1;
+    free.sort((a, b) => text(a) - text(b));
+    let pts = free.map(shown).filter(Boolean);
+    if (!pts.length && press) {         // they are scrolled out of the box; the others will not do
+      free[0].scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
+      pts = free.map(shown).filter(Boolean);
+    }
+    pts = pts.slice(0, 8);
+    return press ? {only: pts} : pts;     // only: the centre is no substitute
+  };
+"""
+
+JS_ROW_POINTS = "function(controls, press) {" + JS_CELL_POINTS + r"""
   const role = (this.getAttribute('role') || '').toLowerCase();
+  if (this.tagName === 'TR' || role === 'row') return cxCellPoints(this, controls, press);
   if (role !== 'treeitem' && !role.startsWith('menuitem')) return null;
   const vw = document.documentElement.clientWidth || window.innerWidth;
   const vh = document.documentElement.clientHeight || window.innerHeight;
@@ -1324,9 +1377,11 @@ def _hit_point(frame, bid, pt):
     return True
 
 
-def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=False):
+def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=False,
+                press=False):
     """Poll until the element is attached, visible, enabled, stable, scrolled in and
-    on top at its centre. Returns (backend_id, (x, y), state). Raises DomError."""
+    on top at its centre. Returns (backend_id, (x, y), state). Raises DomError.
+    `press`: the point will be pressed, so on a table row it must not belong to a control."""
     pg.enable("DOM")
     why = "not found"
     last = None
@@ -1349,7 +1404,7 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
                     raise DomError(f"{loc.desc} is not editable (<{st['tag']}>)", "bad-args")
                 else:
                     _scroll_chain_into(frame, bid)
-                    pts = _row_points(pg, frame, bid)
+                    pts = _row_points(pg, frame, bid, press)
                     if not pts:
                         why = "not visible"
                         last = None
@@ -1389,13 +1444,18 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
         time.sleep(0.05 if why.startswith("not stable") else POLL)
 
 
-def _row_points(pg, frame, bid):
+def _row_points(pg, frame, bid, press=False):
     """Candidate click points in main-viewport CSS px, best first: a treeitem/menuitem's
-    own row label, else the element's visible centre."""
+    own row label, a table row's cells without a control, else the element's visible centre."""
     try:
-        pts = frame.call_on(bid, JS_ROW_POINTS)
-    except Exception:
+        pts = frame.call_on(bid, JS_ROW_POINTS, sorted(CONTROLS), press)
+    except JSError:
         pts = None
+    if pts == "controls":
+        raise DomError("every cell of this row holds a control; aim at one of them", "bad-args")
+    only = isinstance(pts, dict)        # a row to press: never fall back to its centre
+    if only:
+        pts = pts["only"]
     if pts:
         clip = frame.visible_clip_main()
         out = []
@@ -1408,6 +1468,8 @@ def _row_points(pg, frame, bid):
             out.append((x, y))
         if out:
             return out
+    if only:
+        return []
     pt = _quad(frame, bid)
     return [pt] if pt else []
 
@@ -1473,7 +1535,7 @@ def _press_on(pg, loc, timeout_ms, press, modifiers=0):
     """Aim at the element and call press(x, y), again if something got in its way."""
     deadline = time.time() + timeout_ms / 1000
     while True:
-        bid, (x, y), _ = _actionable(pg, loc, deadline)
+        bid, (x, y), _ = _actionable(pg, loc, deadline, press=True)
         frame = loc.page or pg
         _mouse(pg, "mouseMoved", x, y, modifiers=modifiers)
         guards = _guards(frame, bid)

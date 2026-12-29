@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>grid rows</title>
+<style>
+  table { border-collapse: collapse; }
+  td { padding: 6px 20px; }
+  tr[id], [role=row] { cursor: pointer; }
+  #box { width: 300px; overflow: auto; }
+  #wide { display: block; width: 5000px; }
+  #box2 { width: 200px; overflow: auto; }
+  #box2 button { width: 400px; }
+  [role=row] { display: flex; width: 400px; }
+  [role=gridcell] { flex: 1; padding: 6px; }
+</style></head>
+<body>
+  <!-- the button of #r1 is in the middle of the row, where a click on the row used to go -->
+  <table><tbody>
+    <tr id="r1"><td>R-1</td><td><button>Delete</button></td><td>end</td></tr>
+    <tr id="r2"><td><button>Delete</button></td><td><button>Delete</button></td><td><button>Delete</button></td></tr>
+    <tr id="r3"><td>H-1<input type="hidden" value="7"></td><td><button>Delete</button></td></tr>
+  </tbody></table>
+  <div id="box"><table><tbody><tr id="wide"><td>W-1</td><td>W-2</td></tr></tbody></table></div>
+  <!-- the only cell without a control is scrolled out of the box -->
+  <div id="box2"><table><tbody><tr id="far"><td><button>Delete</button></td><td>F-1</td></tr></tbody></table></div>
+  <div role="grid" aria-label="aria"><div role="row" id="aria">
+    <div role="gridcell" tabindex="-1">A-1</div>
+    <div role="gridcell" tabindex="-1">A-2</div>
+    <div role="gridcell" tabindex="-1">A-3</div>
+  </div></div>
+  <script>
+    for (const r of document.querySelectorAll('tr[id], [role=row]'))
+      r.addEventListener('click', () => { document.title = 'row ' + r.id; });
+    for (const b of document.querySelectorAll('button'))
+      b.addEventListener('click', ev => { ev.stopPropagation(); document.title = 'DELETED'; });
+  </script>
+</body>
+</html>
