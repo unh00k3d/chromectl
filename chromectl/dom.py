@@ -321,10 +321,25 @@ JS_CLICK_ID = r"""function() {
 
 # Is `el`, the innermost element under the mouse, the target `t` or a part of it (flat tree),
 # or a <label> that activates it? Returns {ok} or {ok: false, cover: "div#modal.open"}.
+# With `controls` (the ARIA roles in CONTROLS) the point is for a press: a table row is not one
+# thing to press, so a control between the two is in the way: {ok: false, cover, control: true}.
 JS_HIT_OF = r"""
-  const cxHitOf = (el, t) => {
+  const cxIsRow = el => el.tagName === 'TR' || (el.getAttribute('role') || '').trim().toLowerCase() === 'row';
+  const cxIsControl = (el, controls) => el.nodeType === 1 && (
+    el.matches('a[href], area[href], button, input, select, textarea, summary, iframe, audio[controls], '
+               + 'video[controls], [contenteditable]:not([contenteditable=false])')
+    || (el.tagName === 'LABEL' && !!el.control)
+    || controls.includes((el.getAttribute('role') || '').trim().toLowerCase()));
+  const cxHitOf = (el, t, controls) => {
     const flatUp = n => n.assignedSlot || n.parentNode || n.host;
-    for (let n = el; n; n = flatUp(n)) if (n === t) return {ok: true};
+    let control = null;
+    for (let n = el; n; n = flatUp(n)) {
+      if (n === t) {
+        if (!control) return {ok: true};
+        return {ok: false, control: true, cover: control.tagName.toLowerCase() + (control.id ? '#' + control.id : '')};
+      }
+      if (controls && !control && cxIsRow(t) && cxIsControl(n, controls)) control = n;
+    }
     for (let n = el; n; n = flatUp(n)) {
       if (n.tagName === 'LABEL' && n.control && n.control === t) return {ok: true};
     }
@@ -337,7 +352,7 @@ JS_HIT_OF = r"""
   };
 """
 
-JS_HIT = "function(x, y) {" + JS_HIT_OF + r"""
+JS_HIT = "function(x, y, controls) {" + JS_HIT_OF + r"""
   // What a real click at (x, y) would land on: elementFromPoint, drilled through open
   // shadow roots. (DOM.getNodeForLocation misreports hits on scrolled pages.)
   let el = document.elementFromPoint(x, y);
@@ -346,19 +361,19 @@ JS_HIT = "function(x, y) {" + JS_HIT_OF + r"""
     if (!inner || inner === el) break;
     el = inner;
   }
-  return cxHitOf(el, this);
+  return cxHitOf(el, this, controls);
 }"""
 
 # The page can move something over the target between the hit test and the press. So check the
 # press itself, as it arrives: one that would go elsewhere is held back from the page, whole.
 # It ends by itself, should we die in between.
-JS_GUARD = "function() {" + JS_HIT_OF + r"""
+JS_GUARD = "function(controls) {" + JS_HIT_OF + r"""
   const types = ['pointerdown', 'mousedown', 'pointerup', 'mouseup', 'click', 'dblclick',
                  'auxclick', 'contextmenu'];
   const g = {hit: null};
   const on = ev => {
     if (!ev.isTrusted) return;
-    if (!g.hit) g.hit = cxHitOf(ev.composedPath()[0], this);
+    if (!g.hit) g.hit = cxHitOf(ev.composedPath()[0], this, controls);
     if (!g.hit.ok) { ev.preventDefault(); ev.stopImmediatePropagation(); }
   };
   if (globalThis.__cxGuard) globalThis.__cxGuard.end();
@@ -389,53 +404,63 @@ JS_CLIP = r"""
   };
 """
 
-# A table row is not one thing to press: it holds cells, and some cells hold a button. Points
-# in the cells that hold no control, those with text first. No such cell: 'controls' for a
-# press, which would hit one of them, and null (the centre will do) for anything else.
+# Where to click a table row: in its middle, or in the middle of one of its cells, the nearest
+# first. For a press only where no control lies, anywhere in the row if need be: {only: points},
+# or 'controls' when the row has no such place.
 JS_CELL_POINTS = r"""
   const cxCellPoints = (row, controls, press) => {
-    const up = n => n.assignedSlot || n.parentNode || n.host;
-    const roleOf = el => (el.getAttribute('role') || '').trim().toLowerCase();
-    const isRow = el => el.tagName === 'TR' || roleOf(el) === 'row';
-    const isCell = el => el.tagName === 'TD' || el.tagName === 'TH'
-      || ['cell', 'gridcell', 'rowheader', 'columnheader'].includes(roleOf(el));
-    const rowOf = el => { let n = up(el); while (n && !(n.nodeType === 1 && isRow(n))) n = up(n); return n; };
-    let cells = [...row.querySelectorAll('*')].filter(el => isCell(el) && rowOf(el) === row);
-    if (!cells.length) cells = [...row.children];
-    if (!cells.length) return null;
-    const PRESSABLE = 'a[href], button, input:not([type=hidden]), select, textarea, summary, '
-      + '[contenteditable]:not([contenteditable=false])';
-    const holds = root => [...root.querySelectorAll('*')].some(el =>
-      el.matches(PRESSABLE) || controls.includes(roleOf(el)) || (el.shadowRoot && holds(el.shadowRoot)));
     const vw = document.documentElement.clientWidth || window.innerWidth;
     const vh = document.documentElement.clientHeight || window.innerHeight;
-    const shown = el => {
-      const r = el.getBoundingClientRect(), c = cxClip(el, [0, 0, vw, vh]);
-      const x0 = Math.max(r.left, c[0]), y0 = Math.max(r.top, c[1]);
-      const x1 = Math.min(r.right, c[2]), y1 = Math.min(r.bottom, c[3]);
-      return x1 - x0 >= 1 && y1 - y0 >= 1 ? [(x0 + x1) / 2, (y0 + y1) / 2] : null;
+    const hit = """ + JS_HIT + r""";
+    const boxOf = () => {               // what one sees of the row
+      const r = row.getBoundingClientRect(), c = cxClip(row, [0, 0, vw, vh]);
+      const b = [Math.max(r.left, c[0]), Math.max(r.top, c[1]), Math.min(r.right, c[2]), Math.min(r.bottom, c[3])];
+      return b[2] - b[0] >= 1 && b[3] - b[1] >= 1 ? b : null;
     };
-    const free = cells.filter(el => {
-      const r = el.getBoundingClientRect();
-      return r.width >= 1 && r.height >= 1 && getComputedStyle(el).visibility === 'visible'
-        && !holds(el) && !(el.shadowRoot && holds(el.shadowRoot));
-    });
-    if (!free.length) return press ? 'controls' : null;
-    const text = el => (el.textContent || '').trim() ? 0 : 1;
-    free.sort((a, b) => text(a) - text(b));
-    let pts = free.map(shown).filter(Boolean);
-    if (!pts.length && press) {         // they are scrolled out of the box; the others will not do
-      free[0].scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
-      pts = free.map(shown).filter(Boolean);
+    const cells = [...row.querySelectorAll('td, th, [role=cell], [role=gridcell], [role=rowheader], [role=columnheader]')]
+      .filter(el => el.closest('tr, [role=row]') === row);
+    const middles = box => {
+      const mid = [(box[0] + box[2]) / 2, (box[1] + box[3]) / 2], pts = [];
+      for (const el of cells) {
+        const r = el.getBoundingClientRect();
+        const x0 = Math.max(r.left, box[0]), x1 = Math.min(r.right, box[2]);
+        const y0 = Math.max(r.top, box[1]), y1 = Math.min(r.bottom, box[3]);
+        if (x1 - x0 >= 1 && y1 - y0 >= 1) pts.push([(x0 + x1) / 2, (y0 + y1) / 2]);
+      }
+      const far = p => Math.hypot(p[0] - mid[0], p[1] - mid[1]);
+      return [mid, ...pts.sort((a, b) => far(a) - far(b))];
+    };
+    const free = pts => pts.filter(p => hit.call(row, p[0], p[1], controls).ok);
+    const box = boxOf();
+    if (!box) return null;
+    const pts = middles(box);
+    if (!press) return pts.slice(0, 8);
+    let ok = free(pts);
+    const spots = [];
+    if (!ok.length) {                   // between the controls: gaps, padding
+      for (const y of [.5, .15, .85])
+        for (let i = 0; i < 24; i++)
+          spots.push([box[0] + (box[2] - box[0]) * (i + .5) / 24, box[1] + (box[3] - box[1]) * y]);
+      ok = free(spots);
     }
-    pts = pts.slice(0, 8);
-    return press ? {only: pts} : pts;     // only: the centre is no substitute
+    if (!ok.length) {                   // or in a cell that is scrolled out of the box
+      const all = [...pts, ...spots].map(p => hit.call(row, p[0], p[1], controls));
+      if (!all.every(h => h.control)) return {only: pts.slice(0, 8)};     // covered: say by what
+      const holds = root => [...root.querySelectorAll('*')].some(el =>
+        cxIsControl(el, controls) || (el.shadowRoot && holds(el.shadowRoot)));
+      const away = cells.find(el => el.getClientRects().length && !cxIsControl(el, controls) && !holds(el));
+      if (away) {
+        away.scrollIntoView({block: 'nearest', inline: 'nearest', behavior: 'instant'});
+        ok = free(middles(boxOf() || box));
+      }
+    }
+    return ok.length ? {only: ok.slice(0, 8)} : 'controls';
   };
 """
 
-JS_ROW_POINTS = "function(controls, press) {" + JS_CLIP + JS_CELL_POINTS + r"""
+JS_ROW_POINTS = "function(controls, press) {" + JS_HIT_OF + JS_CLIP + JS_CELL_POINTS + r"""
   const role = (this.getAttribute('role') || '').toLowerCase();
-  if (this.tagName === 'TR' || role === 'row') return cxCellPoints(this, controls, press);
+  if (cxIsRow(this)) return cxCellPoints(this, controls, press);
   if (role !== 'treeitem' && !role.startsWith('menuitem')) return null;
   const vw = document.documentElement.clientWidth || window.innerWidth;
   const vh = document.documentElement.clientHeight || window.innerHeight;
@@ -1413,14 +1438,15 @@ def _quad(frame, bid, clip=True):
     return None
 
 
-def _hit_point(frame, bid, pt):
+def _hit_point(frame, bid, pt, press=False):
     """Is the main-viewport point over the target element, inside its frame and with no
-    ancestor overlay covering the iframe? True, or the cover descriptor as a string."""
+    ancestor overlay covering the iframe? True, or the cover descriptor as a string.
+    `press`: a control in a table row covers the row."""
     clip = frame.visible_clip_main()
     if clip is None or not (clip[0] <= pt[0] <= clip[2] and clip[1] <= pt[1] <= clip[3]):
         return "outside the frame"
     try:
-        hit = frame.call_on(bid, JS_HIT, *frame.to_local(*pt))
+        hit = frame.call_on(bid, JS_HIT, *frame.to_local(*pt), sorted(CONTROLS) if press else None)
     except Exception:
         return "nothing"
     if not hit or not hit.get("ok"):
@@ -1478,7 +1504,7 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
                         else:
                             chosen, cover = None, None
                             for pt in pts:
-                                hit = _hit_point(frame, bid, pt)
+                                hit = _hit_point(frame, bid, pt, press)
                                 if hit is True:
                                     chosen = pt
                                     break
@@ -1506,13 +1532,13 @@ def _actionable(pg, loc, deadline, *, enabled=True, hit_test=True, editable=Fals
 
 def _row_points(pg, frame, bid, press=False):
     """Candidate click points in main-viewport CSS px, best first: a treeitem/menuitem's
-    own row label, a table row's cells without a control, else the element's visible centre."""
+    own row label, the free places of a table row, else the element's visible centre."""
     try:
         pts = frame.call_on(bid, JS_ROW_POINTS, sorted(CONTROLS), press)
     except JSError:
         pts = None
     if pts == "controls":
-        raise DomError("every cell of this row holds a control; aim at one of them", "bad-args")
+        raise DomError("every part of this row holds a control; aim at one of them", "bad-args")
     only = isinstance(pts, dict)        # a row to press: never fall back to its centre
     if only:
         pts = pts["only"]
@@ -1615,7 +1641,7 @@ def _press_on(pg, loc, timeout_ms, press, modifiers=0):
         ok = True
         for gpg, gbid in guards:
             try:
-                gpg.call_on(gbid, JS_GUARD)
+                gpg.call_on(gbid, JS_GUARD, sorted(CONTROLS))
                 installed.append((gpg, gbid))
             except Exception:               # replaced as the mouse arrived: aim again
                 ok = False

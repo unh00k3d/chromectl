@@ -1,0 +1,59 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>grid overlaid</title>
+<style>
+  body { margin: 0; }
+  table { border-collapse: collapse; }
+  td { padding: 6px 20px; height: 24px; }
+  tr, [role=row] { cursor: pointer; }
+  /* every table is one hard row: a control lies where a click on the row would go */
+  #pinbox { width: 300px; overflow: auto; }
+  #pinned td { min-width: 200px; }
+  #pinned td:first-child { position: sticky; left: 0; background: #fff; }
+  #pinned button { width: 200px; }
+  #hover { position: relative; }
+  #hover button { display: none; position: absolute; left: 60px; top: 0; width: 80px; height: 36px; }
+  #hover:hover button { display: block; }
+  #abs { position: relative; }
+  #abs button { position: absolute; left: 0; top: 0; width: 90%; height: 100%; }
+  .flex { display: flex; width: 300px; height: 36px; }
+  .flex > * { flex: 1; }
+  #icon td:first-child { width: 24px; padding: 0; }
+  #link td:last-child { width: 500px; }
+  .full td { padding: 0; }
+  .full button, #check input { display: block; width: 100px; height: 36px; }
+  #contents td { display: contents; }
+</style></head>
+<body>
+  <div id="pinbox"><table><tr id="pinned"><td><button>Delete</button></td><td>one</td><td>two</td></tr></table></div>
+  <table><tr id="hover"><td>hover one</td><td><button>Delete</button>two</td></tr></table>
+  <table><tr id="abs"><td>under</td><td>under</td><td>x<button>Delete</button></td></tr></table>
+  <div role="row" id="bare" class="flex"><i>a</i><button>Delete</button><i>b</i></div>
+  <div role="row" id="cellbutton" class="flex"><b role="gridcell">a</b><button role="gridcell">Delete</button><b role="gridcell">b</b></div>
+  <table><tr id="tdbutton"><td>aa</td><td role="button" class="del">Delete</td><td>bb</td></tr></table>
+  <table><tr id="label"><td><label><input type="checkbox">a long label in the middle of the row</label></td></tr></table>
+  <!-- rows that could always be clicked: in the middle there is no control -->
+  <table><tr id="icon"><td><span class="del">&#9654;</span></td><td>name</td><td>more</td></tr></table>
+  <table><tr id="link"><td><input type="checkbox"></td><td><a class="del" href="#x">a link</a></td></tr></table>
+  <table><tr id="mixed"><td>some text of the only cell, and then a <button>Delete</button></td></tr></table>
+  <table><tr id="contents"><td>no box</td><td>of its own</td></tr></table>
+  <!-- nothing free at all, and free only out of the box -->
+  <table class="full"><tr id="full"><td><button>Delete</button></td><td><button>Delete</button></td></tr></table>
+  <div style="width:100px;overflow:auto"><table class="full"><tr id="away"><td><button>Delete</button></td><td>free</td></tr></table></div>
+  <script>
+    for (const r of document.querySelectorAll('tr, [role=row]'))
+      r.addEventListener('click', () => { document.title = 'row ' + r.id; });
+    for (const b of document.querySelectorAll('button, .del, input'))
+      for (const t of ['mousedown', 'click'])
+        b.addEventListener(t, ev => { ev.stopPropagation(); document.title = 'DELETED'; });
+    // a row in a shadow root of its own, and a button that comes in through a slot
+    const host = document.createElement('div');
+    host.id = 'shadowrow'; host.setAttribute('role', 'row');
+    host.attachShadow({mode: 'open'}).innerHTML =
+      '<div style="display:flex;width:300px;height:36px"><i style="flex:1">a</i><button style="flex:1">Delete</button><i style="flex:1">b</i></div>';
+    host.addEventListener('click', ev => {
+      document.title = ev.composedPath()[0].tagName === 'BUTTON' ? 'DELETED' : 'row shadowrow'; });
+    document.body.append(host);
+  </script>
+</body>
+</html>

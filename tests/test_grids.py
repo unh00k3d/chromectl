@@ -1,4 +1,5 @@
 """Tables and grids: what a snapshot lists, and what a click on a row hits."""
+import pytest
 
 
 def value(jcli, tid, expr):
@@ -38,16 +39,16 @@ def test_a_click_on_a_row_does_not_press_the_button_in_it(jcli, page):
         assert value(jcli, tid, "document.title") == "row r1"
 
 
-def test_a_row_of_controls_only_is_refused(jcli, page):
+def test_a_row_with_a_control_in_every_cell_is_clicked_between_them(jcli, page):
     with page("/grid_rows.html") as tid:
-        got, rc = jcli("click", tid, "--selector", "#r2", "--timeout", "1s")
-        assert rc == 1 and "holds a control" in got["error"]["message"], got
-        assert value(jcli, tid, "document.title") != "DELETED"
+        got, rc = jcli("click", tid, "--selector", "#r2")
+        assert rc == 0, got
+        assert value(jcli, tid, "document.title") == "row r2"
 
 
 def test_hover_on_a_row_of_controls_still_works(jcli, page):
-    with page("/grid_rows.html") as tid:
-        got, rc = jcli("hover", tid, "--selector", "#r2")
+    with page("/grid_overlaid.html") as tid:
+        got, rc = jcli("hover", tid, "--selector", "#full")
         assert rc == 0, got
 
 
@@ -229,3 +230,25 @@ def test_a_virtual_grid_in_a_frame_is_announced(jcli, page):
         assert len(got) == 1 and got[0]["rows"] == 12, got
         found, rc = jcli("scroll", tid, "--selector", got[0]["selector"], "--until-text", "Row 200")
         assert rc == 0 and found["found"] is True, found
+
+
+# --- a control that lies over the row, or is the cell itself -----------------------
+HARD_ROWS = ["pinned", "hover", "abs", "bare", "cellbutton", "tdbutton", "label", "shadowrow",
+             "icon", "link", "mixed", "contents", "away"]
+
+
+@pytest.mark.parametrize("row", HARD_ROWS)
+def test_a_click_on_a_row_lands_beside_its_controls(jcli, page, row):
+    with page("/grid_overlaid.html") as tid:
+        if row == "pinned":
+            jcli("eval", tid, "document.getElementById('pinbox').scrollLeft = 150; 1")
+        got, rc = jcli("click", tid, "--selector", f"#{row}", "--timeout", "4s")
+        assert value(jcli, tid, "document.title") == f"row {row}", got
+        assert rc == 0, got
+
+
+def test_a_row_without_a_free_spot_is_refused(jcli, page):
+    with page("/grid_overlaid.html") as tid:
+        got, rc = jcli("click", tid, "--selector", "#full")
+        assert rc == 1 and got["error"]["kind"] == "bad-args" and "holds a control" in got["error"]["message"], got
+        assert value(jcli, tid, "document.title") == "grid overlaid"
