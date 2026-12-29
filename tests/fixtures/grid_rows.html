@@ -27,6 +27,9 @@
     <div role="gridcell" tabindex="-1">A-2</div>
     <div role="gridcell" tabindex="-1">A-3</div>
   </div></div>
+  <div role="grid" aria-label="bare"><div role="row" id="bare">
+    <span>B-1</span><span id="star" onclick="event.stopPropagation(); document.title = 'star'">Star</span>
+  </div></div>
   <script>
     for (const r of document.querySelectorAll('tr[id], [role=row]'))
       r.addEventListener('click', () => { document.title = 'row ' + r.id; });

@@ -2922,9 +2922,12 @@ def snapshot(pg, max_n=200, frame_sub=None):
                 if cand.get(p) == "ax" and by_backend[doc["backend"][p]]["role"] in CONTROLS:
                     in_ax.add(i)
                 p = doc["parent"][p]
+        # a clickable row is one entry, whatever is in it; its cells are told in `cells`
+        cells_of = {i: _row_cells(doc, i) for i, src in cand.items() if src != "ax" and _is_row(doc, i)}
+        in_row = {c for cells in cells_of.values() for c in cells}
         sx, sy = doc["scroll"]
         for i, src in cand.items():
-            if src != "ax" and (i in has_desc or i in in_ax):
+            if src != "ax" and (i in in_ax or i in in_row or (i in has_desc and i not in cells_of)):
                 continue
             bid = doc["backend"][i]
             info = by_backend.get(bid)
@@ -2959,6 +2962,9 @@ def snapshot(pg, max_n=200, frame_sub=None):
                 entry["tag"] = tag
             if click_text is not None:
                 entry["text"] = click_text
+            if i in cells_of:
+                kids = [j for j in children.get(i, []) if doc["type"][j] == 1]
+                entry["cells"] = [_node_text(doc, c) for c in cells_of[i] or kids]
             if name and len(name) > 70:
                 entry["nameFull"] = name
             if frame.parent is not None:
@@ -2994,6 +3000,27 @@ def _under(doc, i, pred):
             return True
         p = doc["parent"][p]
     return False
+
+
+CELL_ROLES = {"cell", "gridcell", "rowheader", "columnheader"}
+
+
+def _is_row(doc, i):
+    return doc["name"][i] == "TR" or doc["attrs"][i].get("role") == "row"
+
+
+def _row_cells(doc, i):
+    """The cells of a row, not those of a table inside it (the same rule as JS_CELL_POINTS)."""
+    out, stack = [], list(reversed(doc["children"].get(i, [])))
+    while stack:
+        j = stack.pop()
+        if doc["type"][j] != 1 or _is_row(doc, j):
+            continue
+        if doc["name"][j] in ("TD", "TH") or doc["attrs"][j].get("role") in CELL_ROLES:
+            out.append(j)
+        else:
+            stack.extend(reversed(doc["children"].get(j, [])))
+    return out
 
 
 def _node_text(doc, i, limit=70):

@@ -78,3 +78,50 @@ def test_a_click_on_a_row_finds_a_safe_cell_that_is_scrolled_away(jcli, page):
         got, rc = jcli("click", tid, "--selector", "#far")
         assert rc == 0, got
         assert value(jcli, tid, "document.title") == "row far"
+
+
+# --- rows in the snapshot ----------------------------------------------------------
+def test_a_clickable_row_is_one_entry_with_its_cells(jcli, page):
+    with page("/grid_rows.html") as tid:
+        snap, _ = jcli("snapshot", tid)
+        row = next(e for e in snap["elements"] if e["selector"] == "#r1")
+        assert row["tag"] == "tr" and row["cells"] == ["R-1", "Delete", "end"]
+        assert "Delete" in [e["name"] for e in snap["elements"] if e["role"] == "button"]
+        assert not any(e.get("tag") == "td" for e in snap["elements"])
+        got, rc = jcli("click", tid, "--ref", str(row["ref"]))
+        assert rc == 0, got
+        assert value(jcli, tid, "document.title") == "row r1"
+
+
+def test_an_aria_row_is_one_entry_and_its_gridcells_stay(jcli, page):
+    with page("/grid_rows.html") as tid:
+        snap, _ = jcli("snapshot", tid)
+        row = next(e for e in snap["elements"] if e["selector"] == "#aria")
+        assert row["tag"] == "div" and row["cells"] == ["A-1", "A-2", "A-3"]
+        assert [e["name"] for e in snap["elements"] if e["role"] == "gridcell"] == row["cells"]
+
+
+def test_clickable_cells_of_a_clickable_row_are_not_listed_twice(jcli, page):
+    with page("/grid_rows.html") as tid:
+        jcli("eval", tid, "document.querySelectorAll('#r1 td').forEach(c => { c.onclick = () => {}; })")
+        snap, _ = jcli("snapshot", tid)
+        assert [e["name"] for e in snap["elements"] if e.get("tag") in ("tr", "td")
+                and "R-1" in e["name"]] == ["R-1 Delete end"]
+        assert not any(e.get("tag") == "td" for e in snap["elements"])
+
+
+def test_a_row_ref_is_refused_after_the_row_shows_other_data(jcli, page):
+    with page("/grid_rows.html") as tid:
+        snap, _ = jcli("snapshot", tid)
+        ref = next(e["ref"] for e in snap["elements"] if e["selector"] == "#r1")
+        jcli("eval", tid, "document.querySelector('#r1 td').textContent = 'R-9'")
+        got, rc = jcli("click", tid, "--ref", str(ref), "--timeout", "2s")
+        assert rc == 1 and got["error"]["kind"] == "not-found" and "snapshot" in got["error"]["message"]
+
+
+def test_a_row_without_cells_does_not_hide_the_clickables_in_it(jcli, page):
+    with page("/grid_rows.html") as tid:
+        snap, _ = jcli("snapshot", tid)
+        row = next(e for e in snap["elements"] if e["selector"] == "#bare")
+        assert row["cells"] == ["B-1", "Star"]
+        assert "#star" in [e["selector"] for e in snap["elements"]]
