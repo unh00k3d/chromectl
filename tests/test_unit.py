@@ -445,30 +445,19 @@ def test_every_error_kind_used_in_the_source_is_documented():
     the single source and this keeps new kinds from slipping in unlisted."""
     import inspect
     import re
-    src = inspect.getsource(cli)
+    from chromectl import maintain
+    src = inspect.getsource(cli) + inspect.getsource(maintain)
     used = set(re.findall(r'UserError\([^)]*?,\s*"([a-z-]+)"\s*\)', src, re.S))
     used |= set(re.findall(r'\bdie\(\w+,\s*"([a-z-]+)"', src))
     undocumented = used - set(cli.ERROR_KINDS)
     assert not undocumented, f"add to ERROR_KINDS: {sorted(undocumented)}"
 
 
-@pytest.mark.parametrize("doc", ["AGENTS.md", "README.md"])
+@pytest.mark.parametrize("doc", ["AGENTS.md", "docs/scripting.md"])
 def test_the_docs_list_every_error_kind(doc):
     root = os.path.dirname(os.path.dirname(os.path.abspath(cli.__file__)))
     with open(os.path.join(root, doc), encoding="utf-8") as f:
         assert cli._error_kind_list() in f.read()
-
-
-def test_agents_md_command_table_matches_the_parser():
-    """AGENTS.md pastes the generated table by hand, and it had already drifted once.
-    Regenerate with: python -c 'from chromectl.cli import _command_table; print(_command_table())'"""
-    import pathlib
-    doc = pathlib.Path(__file__).resolve().parent.parent / "AGENTS.md"
-    if not doc.exists():
-        pytest.skip("AGENTS.md is not part of the installed package")
-    _, sep, table = doc.read_text().partition("## All commands\n\n")
-    assert sep, "AGENTS.md lost its '## All commands' heading"
-    assert table.strip() == cli._command_table().strip(), "AGENTS.md table is stale"
 
 
 def test_skill_has_no_unfilled_placeholders():

@@ -47,9 +47,11 @@ start a resident daemon once:
   instead of booting Python — ~5ms vs ~100ms per call.
 
 It falls back to `chromectl-py` automatically when no daemon is up or a command
-can't be routed, so `chromectl` is always safe to call. (If your build had no Go
-toolchain and only `chromectl-py` was installed, run `chromectl-py client
-install` once to add the native `chromectl`.)
+can't be routed, so `chromectl` is always safe to call.
+
+If something about the installation seems wrong, `chromectl doctor --json` names each problem
+and its `fix`. `setup`, `upgrade` and `uninstall` change the user's machine: run them only
+when asked to.
 
 ## Reading the answers
 

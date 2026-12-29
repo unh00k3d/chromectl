@@ -5711,10 +5711,20 @@ def _skill_text():
     path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "SKILL.md")
     if not os.path.exists(path):
         raise UserError("SKILL.md is missing from the installed package", "missing-dep")
-    with open(path) as f:
+    with open(path, encoding="utf-8") as f:
         body = f.read()
     return (body.replace("<!-- COMMANDS -->", _command_table())
                 .replace("<!-- ERROR-KINDS -->", _error_kind_list()))
+
+
+def _skill_install(root=None):
+    """Write the skill under `root` (default: where Claude Code looks). Returns its path."""
+    dest = os.path.join(os.path.expanduser(root or SKILL_DEFAULT_DIR), "chromectl", "SKILL.md")
+    text = _skill_text()
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    with open(dest, "w", encoding="utf-8") as f:
+        f.write(text)
+    return dest
 
 
 def cmd_skill(a):
@@ -5728,13 +5738,10 @@ def cmd_skill(a):
         emit(a, {"ok": True, "text": text}, lambda: print(text))
         return text
     root = os.path.expanduser(a.dir or SKILL_DEFAULT_DIR)
-    dest_dir = os.path.join(root, "chromectl")
-    dest = os.path.join(dest_dir, "SKILL.md")
+    dest = os.path.join(root, "chromectl", "SKILL.md")
     if os.path.exists(dest) and not a.force:
         raise UserError(f"{dest} already exists — pass --force to overwrite", "exists")
-    os.makedirs(dest_dir, exist_ok=True)
-    with open(dest, "w") as f:
-        f.write(text)
+    _skill_install(root)
 
     def render():
         console.print(f"[green]installed[/green] skill → {esc(dest)}")
@@ -5787,6 +5794,13 @@ def _client_bin_path():
     return os.path.join(BIN_DIR, name)
 
 
+def _client_installed():
+    """Is the native front-end there? install.sh puts a link to chromectl-py in its place
+    on a platform that has no binary, and that is not it."""
+    path = _client_bin_path()
+    return os.path.isfile(path) and not os.path.islink(path)
+
+
 def _client_on_path():
     """Is ~/.chromectl/bin on PATH, so a bare `chromectl` resolves to the fast client?"""
     want = os.path.normcase(os.path.normpath(BIN_DIR))
@@ -5796,19 +5810,38 @@ def _client_on_path():
     return False
 
 
+def _http_get(url, final_url=False):
+    """The body at a URL, or with final_url where its redirects lead. Raises OSError.
+
+    A Python from python.org comes without CA certificates and trusts nobody. curl has
+    those of the system, so it gets the second try, and verifies like the first."""
+    import shutil
+    import ssl
+    import subprocess
+    import urllib.error
+    import urllib.request
+    try:
+        with urllib.request.urlopen(url, timeout=60) as r:
+            return r.geturl() if final_url else r.read()
+    except urllib.error.URLError as e:
+        if not isinstance(e.reason, ssl.SSLCertVerificationError) or not shutil.which("curl"):
+            raise
+    extra = ["-o", os.devnull, "-w", "%{url_effective}"] if final_url else []
+    p = subprocess.run(["curl", "-fsSL", "--max-time", "60", *extra, url], capture_output=True)
+    if p.returncode:
+        raise OSError(p.stderr.decode(errors="replace").strip() or f"curl failed ({p.returncode})")
+    return p.stdout.decode() if final_url else p.stdout
+
+
 def _client_download(asset, bin_path):
     """Fetch the asset from the GitHub release and verify its sha256."""
     import hashlib
-    import urllib.error
-    import urllib.request
     from chromectl import __version__ as version       # its release carries the binaries
     base = f"https://github.com/{CLIENT_REPO}/releases/download/v{version}"
     try:
-        with urllib.request.urlopen(f"{base}/{asset}", timeout=60) as r:
-            data = r.read()
-        with urllib.request.urlopen(f"{base}/SHA256SUMS", timeout=60) as r:
-            sums = r.read().decode()
-    except (urllib.error.URLError, OSError) as e:
+        data = _http_get(f"{base}/{asset}")
+        sums = _http_get(f"{base}/SHA256SUMS").decode()
+    except OSError as e:
         raise UserError(
             f"could not download {asset} from the v{version} release [{e}] — "
             "install from a local build with --from dist/cx/ or --build instead",
@@ -5830,15 +5863,67 @@ def _client_download(asset, bin_path):
         f.write(data)
 
 
-def cmd_client(a):
-    """Install / inspect / remove the fast Go client (installs as `chromectl`)."""
+def _client_install(from_=None, build=False):
+    """Put the native front-end at _client_bin_path(). Returns where it came from.
+
+    The file is prepared next to its place and then renamed over it. Writing into the old
+    one fails on Linux while it runs, makes macOS kill the next start of a signed binary,
+    and would follow a link into the Python package."""
     import platform
     import shutil
+    import subprocess
+    import tempfile
+    asset = _client_asset_name(platform.system(), platform.machine())
+    bin_path = _client_bin_path()
+    os.makedirs(BIN_DIR, exist_ok=True)
+    fd, new = tempfile.mkstemp(prefix=".chromectl-", dir=BIN_DIR)
+    os.close(fd)
+    try:
+        if from_:
+            src = os.path.expanduser(from_)
+            if os.path.isdir(src):
+                cand = os.path.join(src, asset)
+                if not os.path.exists(cand):
+                    raise UserError(f"{asset} not found in {src}", "not-found")
+                src = cand
+            elif not os.path.exists(src):
+                raise UserError(f"no such file: {src}", "not-found")
+            shutil.copyfile(src, new)
+            source = "local"
+        elif build:
+            if not shutil.which("go"):
+                raise UserError(
+                    "go is not on PATH — install Go to build cx from source", "missing-dep")
+            root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+            cxdir = os.path.join(root, "client", "cx")   # the Go module lives here (no root go.mod)
+            if not os.path.isdir(cxdir):
+                raise UserError("client/cx source not found — --build needs a source checkout; "
+                                "use --from or a release download instead", "not-found")
+            r = subprocess.run(["go", "build", "-o", new, "."],
+                               cwd=cxdir, capture_output=True, text=True)
+            if r.returncode != 0:
+                raise UserError(
+                    "go build failed: " + (r.stderr.strip() or r.stdout.strip()),
+                    "tool-failed")
+            source = "build"
+        else:
+            _client_download(asset, new)
+            source = "download"
+        os.chmod(new, 0o755)
+        os.replace(new, bin_path)
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(new)
+    return source
+
+
+def cmd_client(a):
+    """Install / inspect / remove the fast Go client (installs as `chromectl`)."""
     action = a.action or "status"
     bin_path = _client_bin_path()
 
     if action == "status":
-        installed = os.path.exists(bin_path)
+        installed = _client_installed()
 
         def render():
             if installed:
@@ -5855,50 +5940,14 @@ def cmd_client(a):
 
     if action == "uninstall":
         removed = False
-        if os.path.exists(bin_path):
+        if _client_installed():
             os.remove(bin_path)
             removed = True
         return emit(a, {"ok": True, "removed": removed},
                     lambda: console.print(f"[green]removed[/green] {esc(bin_path)}" if removed
                                           else "[yellow]nothing to remove[/yellow]"))
 
-    # install
-    asset = _client_asset_name(platform.system(), platform.machine())
-    os.makedirs(BIN_DIR, exist_ok=True)
-
-    if a.from_:
-        src = os.path.expanduser(a.from_)
-        if os.path.isdir(src):
-            cand = os.path.join(src, asset)
-            if not os.path.exists(cand):
-                raise UserError(f"{asset} not found in {src}", "not-found")
-            src = cand
-        elif not os.path.exists(src):
-            raise UserError(f"no such file: {src}", "not-found")
-        shutil.copyfile(src, bin_path)
-        source = "local"
-    elif a.build:
-        if not shutil.which("go"):
-            raise UserError(
-                "go is not on PATH — install Go to build cx from source", "missing-dep")
-        root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        cxdir = os.path.join(root, "client", "cx")   # the Go module lives here (no root go.mod)
-        if not os.path.isdir(cxdir):
-            raise UserError("client/cx source not found — --build needs a source checkout; "
-                            "use --from or a release download instead", "not-found")
-        import subprocess
-        r = subprocess.run(["go", "build", "-o", bin_path, "."],
-                           cwd=cxdir, capture_output=True, text=True)
-        if r.returncode != 0:
-            raise UserError(
-                "go build failed: " + (r.stderr.strip() or r.stdout.strip()),
-                "tool-failed")
-        source = "build"
-    else:
-        _client_download(asset, bin_path)
-        source = "download"
-
-    os.chmod(bin_path, 0o755)
+    source = _client_install(a.from_, a.build)
 
     def render():
         console.print(f"[green]installed fast client[/green] → {esc(bin_path)} [dim]({source})[/dim]")
@@ -5910,6 +5959,20 @@ def cmd_client(a):
                           'resolves to the fast client:\n'
                           '  export PATH="$HOME/.chromectl/bin:$PATH"')
     return emit(a, {"ok": True, "installed": bin_path, "source": source}, render)
+
+
+# --------------------------------------------------------------------------
+# setup, doctor, completion, upgrade, uninstall: chromectl/maintain.py
+# --------------------------------------------------------------------------
+def _maintain(name):
+    """The handler `name` of chromectl.maintain, imported only when it is used."""
+    def cmd(a):
+        from chromectl import maintain
+        return getattr(maintain, name)(a)
+    return cmd
+
+
+SETUP_STEPS = ("browser", "front-end", "path", "completion", "skill", "daemon", "test")
 
 
 # --------------------------------------------------------------------------
@@ -5946,8 +6009,10 @@ def build_parser():
     from chromectl import __version__
     p.add_argument("--version", action="version", version=f"chromectl {__version__}",
                    help="print the version of chromectl (`version` is about the browser)")
-    p.add_argument("--host", default=os.environ.get("CDP_HOST", "localhost"))
-    p.add_argument("--port", type=int, default=int(os.environ.get("CDP_PORT", "9222")))
+    p.add_argument("--host", default=os.environ.get("CDP_HOST", "localhost"),
+                   help="host of the browser's debug port (default localhost, or $CDP_HOST)")
+    p.add_argument("--port", type=int, default=int(os.environ.get("CDP_PORT", "9222")),
+                   help="debug port of the browser (default 9222, or $CDP_PORT)")
     p.add_argument("-i", "--instance", metavar="NAME",
                    help="target a managed instance by name/port (from `chromectl instances`)")
     p.add_argument("--daemon", action="store_true",
@@ -6374,7 +6439,7 @@ def build_parser():
     sp = sub.add_parser("skill", parents=[jsonopt],
                         help="print or install the agent skill for this CLI")
     sp.add_argument("action", nargs="?", default="print", choices=["print", "install"])
-    sp.add_argument("--dir", help=f"install root (default {SKILL_DEFAULT_DIR})")
+    sp.add_argument("--dir", help="install root (default ~/.claude/skills)")
     sp.add_argument("--force", action="store_true", help="overwrite an existing skill")
     sp.set_defaults(fn=cmd_skill)
 
@@ -6510,6 +6575,42 @@ def build_parser():
     sp.add_argument("--build", action="store_true",
                     help="build from source with `go` instead of downloading")
     sp.set_defaults(fn=cmd_client)
+
+    sp = sub.add_parser("setup", parents=[jsonopt],
+                        help="setup wizard: browser, fast front-end, PATH, completion, agent "
+                             "skill, daemon, and a test page")
+    sp.add_argument("-y", "--yes", action="store_true",
+                    help="take the suggested answer to every question (needed without a terminal)")
+    sp.add_argument("--only", action="append", choices=SETUP_STEPS, metavar="STEP",
+                    help=f"do only this step, repeatable ({', '.join(SETUP_STEPS)})")
+    sp.add_argument("--skip", action="append", choices=SETUP_STEPS, metavar="STEP",
+                    help="leave this step out, repeatable")
+    sp.set_defaults(fn=_maintain("cmd_setup"))
+
+    sp = sub.add_parser("doctor", parents=[jsonopt],
+                        help="check the installation and say how to fix what is wrong")
+    sp.add_argument("--browser", action="store_true",
+                    help="also start a throwaway browser and load a page in it")
+    sp.set_defaults(fn=_maintain("cmd_doctor"))
+
+    sp = sub.add_parser("completion", parents=[jsonopt],
+                        help="print the tab completion script for a shell")
+    sp.add_argument("shell", nargs="?", choices=["bash", "zsh", "fish"],
+                    help="bash | zsh | fish (default: from $SHELL)")
+    sp.set_defaults(fn=_maintain("cmd_completion"))
+
+    sp = sub.add_parser("upgrade", parents=[jsonopt],
+                        help="install the latest release over this one")
+    sp.add_argument("--check", action="store_true", help="only say whether there is a newer release")
+    sp.add_argument("--to", metavar="X.Y.Z", help="install this release instead of the latest")
+    sp.set_defaults(fn=_maintain("cmd_upgrade"))
+
+    sp = sub.add_parser("uninstall", parents=[jsonopt],
+                        help="remove chromectl and what setup added; profiles stay without --purge")
+    sp.add_argument("-y", "--yes", action="store_true", help="do not ask")
+    sp.add_argument("--purge", action="store_true",
+                    help="also delete ~/.chromectl, with the browser profiles and their logins")
+    sp.set_defaults(fn=_maintain("cmd_uninstall"))
     return p
 
 

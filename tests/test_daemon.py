@@ -550,18 +550,27 @@ def _front(front_end, env, *args, cwd=None):
     return p.returncode, p.stdout, p.stderr
 
 
-def test_front_end_asks_the_installed_cli_for_the_version_not_the_daemon(front_end, short_tmp):
-    """After an upgrade the old daemon still runs, and would answer with the old version."""
+@pytest.mark.parametrize("command", ["--version", "doctor", "setup", "upgrade", "completion", "client"])
+def test_front_end_never_asks_the_daemon_about_the_installation(front_end, short_tmp, command):
+    """After an upgrade the old daemon still runs. It would answer with the old version, and
+    does not know new commands; and `doctor` is what you run when the daemon hangs."""
     home = short_tmp / ".chromectl"
     home.mkdir(exist_ok=True)
     with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as srv:
         srv.bind(str(home / "daemon.sock"))
         srv.listen(1)
         srv.settimeout(0.1)
-        rc, out, _ = _front(front_end, dict(os.environ, HOME=str(short_tmp)), "--version")
-        assert (rc, out) == (0, "local --version\n")
+        rc, out, _ = _front(front_end, dict(os.environ, HOME=str(short_tmp)), command)
+        assert (rc, out) == (0, f"local {command}\n")
         with pytest.raises(TimeoutError):
             srv.accept()
+
+
+def test_front_end_finds_the_python_cli_next_to_itself(front_end, short_tmp):
+    """In the terminal that ran install.sh, ~/.chromectl/bin is not on PATH yet."""
+    p = subprocess.run([str(front_end / "chromectl"), "list"], capture_output=True, text=True, timeout=60,
+                       env={"HOME": str(short_tmp), "PATH": "/usr/bin:/bin"})
+    assert (p.returncode, p.stdout) == (0, "local list\n"), p.stderr
 
 
 def test_front_end_never_runs_an_accepted_command_twice(front_end, short_tmp):

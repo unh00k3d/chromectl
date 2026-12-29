@@ -105,6 +105,14 @@ jobs:
           test "$(wheel/bin/chromectl-py --version)" = "$want"
           python -m venv sdist && sdist/bin/pip install -q "$GITHUB_WORKSPACE"/dist/*.tar.gz
           test "$(PATH="$PWD/sdist/bin:$PATH" chromectl --version)" = "$want"
+      - name: Install with the installer, as a user would
+        run: |
+          shellcheck install.sh build_client.sh
+          export HOME="$RUNNER_TEMP/home" SHELL=/bin/bash && mkdir -p "$HOME/.claude"
+          sh install.sh --from dist --yes < /dev/null
+          bash -ic 'chromectl doctor'
+          bash -ic 'chromectl uninstall --yes --purge'
+          test ! -e "$HOME/.chromectl"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with: {name: dist, path: dist, if-no-files-found: error}
 
@@ -129,11 +137,10 @@ jobs:
         env:
           TAG: ${{ github.ref_name }}
           GH_TOKEN: ${{ github.token }}
-      - name: Install the front-end from the release
+      - name: Install the release with the installer
         run: |
-          python3 -m venv "$RUNNER_TEMP/v" && "$RUNNER_TEMP/v/bin/pip" install -q dist/*.whl
-          export PATH="$RUNNER_TEMP/v/bin:$PATH"
-          chromectl-py client install
+          sh install.sh --version "${TAG#v}" --no-setup
+          test ! -L ~/.chromectl/bin/chromectl      # the native one, and not the link to chromectl-py
           test "$(~/.chromectl/bin/chromectl --version)" = "chromectl ${TAG#v}"
         env:
           TAG: ${{ github.ref_name }}

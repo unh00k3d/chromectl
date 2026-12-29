@@ -82,6 +82,8 @@ class _StreamProxy:
 NON_ROUTABLE = {
     "watch", "console", "logs", "intercept", "capture", "dialog", "repl",
     "run", "start", "stop", "daemon", "heapsnapshot", "heap", "download",
+    # about the caller's own installation, PATH and terminal (client/cx/main.go knows these too)
+    "client", "setup", "doctor", "completion", "upgrade", "uninstall",
 }
 
 
@@ -202,6 +204,17 @@ def status():
     return st
 
 
+def _is_daemon(pid):
+    """Is this process a chromectl daemon? After a crash or a reboot the number in the
+    pidfile can belong to anything."""
+    import subprocess
+    try:
+        p = subprocess.run(["ps", "-p", str(pid), "-o", "command="], capture_output=True, text=True)
+    except OSError:                                # no ps: better a daemon too many
+        return False
+    return "chromectl" in p.stdout and "daemon" in p.stdout
+
+
 def stop():
     """Ask the daemon to shut down; fall back to signalling the pidfile."""
     if is_running():
@@ -215,8 +228,9 @@ def stop():
     if os.path.exists(PIDFILE):
         try:
             pid = int(open(PIDFILE).read().strip())
-            os.kill(pid, 15)
-            return True
+            if _is_daemon(pid):
+                os.kill(pid, 15)
+                return True
         except (OSError, ValueError):
             pass
     return False

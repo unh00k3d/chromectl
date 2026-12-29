@@ -67,12 +67,18 @@ type daemonResponse struct {
 	Passthrough bool   `json:"passthrough"`
 }
 
+// aboutInstall names what is about the installation and not about a browser. It never
+// goes to the daemon: one that was started before an upgrade would answer with its own
+// version and does not know newer commands, and `doctor` has to work when it hangs.
+var aboutInstall = map[string]bool{
+	"--version": true, "client": true, "setup": true, "doctor": true,
+	"completion": true, "upgrade": true, "uninstall": true,
+}
+
 func main() {
 	argv := os.Args[1:]
 
-	// The version is that of the installed package. A daemon that was started
-	// before an upgrade would answer with its own.
-	if len(argv) > 0 && argv[0] == "--version" {
+	if len(argv) > 0 && aboutInstall[argv[0]] {
 		runLocal(argv)
 	}
 
@@ -213,6 +219,12 @@ func readLine(r *bufio.Reader) ([]byte, error) {
 // Uses os/exec (not syscall.Exec) so the same code path builds and works on Windows.
 func runLocal(argv []string) {
 	path, err := exec.LookPath("chromectl-py")
+	if err != nil {
+		// Not on PATH, as in the terminal that just ran the installer: it is next to us then.
+		if self, e := os.Executable(); e == nil {
+			path, err = exec.LookPath(filepath.Join(filepath.Dir(self), "chromectl-py"))
+		}
+	}
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "chromectl: chromectl-py not found on PATH "+
 			"(is the chromectl Python package installed?)")

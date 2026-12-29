@@ -5,6 +5,26 @@ before 1.0 a minor version may change behaviour, and then says so under "Behavio
 
 ## [Unreleased]
 
+### Added
+
+- A one-line installer for macOS and Linux, `install.sh`. It installs a release into `~/.chromectl`, or updates the
+  copy that pipx or uv installed, and then starts the setup.
+- `setup`: a wizard that checks the browser, installs the native front-end, puts `chromectl` on PATH, adds tab completion
+  and the agent skill, starts the daemon and loads a test page. `--yes` takes the suggested answers.
+- `doctor` checks the installation and names the fix for each problem; `--browser` also starts a browser.
+- `completion` prints the tab completion for bash, zsh or fish.
+- `upgrade` installs the latest release with whatever installed this one, and updates the front-end, completion and skill.
+- `uninstall` removes chromectl and what `setup` added. Browser profiles stay unless you say `--purge`.
+- Guides in [docs/](docs/README.md), and a [reference](docs/commands.md) of every command and option.
+
+### Fixed
+
+- `client install` replaces the front-end in one step. It used to write into the old file, which fails while that runs.
+- `chromectl` finds `chromectl-py` next to itself when that is not on PATH.
+- `daemon stop` no longer signals another process that got the number of a crashed daemon.
+- `client install` works with a Python that has no CA certificates, as from python.org: it then downloads with `curl`.
+- `client` no longer goes through the daemon, which reported the PATH of its own terminal.
+
 ## [0.5.0] - 2026-12-29
 
 ### Added

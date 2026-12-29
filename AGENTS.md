@@ -2,6 +2,21 @@
 
 A single CLI that drives Chrome over the DevTools Protocol. **This file is the complete interface — you do not need to run `--help` per command.** Re-fetch the surface as data anytime: `chromectl cheat --json`.
 
+## Is it installed and working?
+
+```bash
+chromectl doctor --json          # {ok, version, install, checks: [{name, status, detail, fix}]}; exit 1 when a check fails
+chromectl doctor --browser       # also starts a throwaway browser and loads a page
+chromectl setup --yes            # does what is missing: front-end, PATH, completion, skill, daemon
+chromectl upgrade --check --json # {current, latest, update}; without --check it installs the latest release
+chromectl uninstall --yes        # removes chromectl and what setup added; profiles stay unless --purge
+```
+
+`status` is `ok`, `off` (optional, not set up), `warn` or `fail`. `setup`, `upgrade` and `uninstall` change the user's
+machine (shell startup file, `~/.claude/skills`, the installed package): run them only when asked to. Without a terminal
+`setup` and `uninstall` need `--yes`. Steps for `setup --only` / `--skip`: `browser`, `front-end`, `path`, `completion`,
+`skill`, `daemon`, `test`. None of these go through the daemon.
+
 ## Launch & manage Chrome instances
 
 ```bash
@@ -466,17 +481,16 @@ to `chromectl-py` automatically when no daemon is up or the command can't be
 routed (`watch`, `capture`, `start`, `buffer subscribe`, …). Distinct names mean
 no PATH shadowing and no risk of the front-end exec'ing itself.
 
-`chromectl` is built and installed **by the normal `pipx install`** whenever a Go
-toolchain is present at build time, so there is usually nothing to set up — you
-just type `chromectl` and start a daemon to make it fast:
+`install.sh` and `chromectl setup` install it from the release. A `pipx install` from git builds
+it when a Go toolchain is present. Then type `chromectl`, and start a daemon to make it fast:
 
 ```bash
 chromectl daemon start                 # start the daemon so `chromectl` routes to it
 chromectl -i work eval t "1+1"         # ~5ms; falls back to chromectl-py if the daemon is down
 ```
 
-If a source build had no Go available, only `chromectl-py` is installed; add the
-front-end yourself:
+With only `chromectl-py` installed (the wheel, or a source build without Go), add the front-end
+yourself:
 
 ```bash
 chromectl-py client install            # download the release binary → ~/.chromectl/bin/chromectl
@@ -552,3 +566,8 @@ Release downloads are verified against the SHA256SUMS.
 | `buffer` | `[{start,stop,list,subscribe}] [target] --json --maxlen MAXLEN --backlog BACKLOG --max MAX` | daemon-resident tap on live network traffic: start/stop/list, subscribe to a live stream, feed replay --last (needs --daemon) |
 | `hook` | `[{add,stealth,list,remove,clear}] [target] --json --source JS --file PATH --wrap NAME --id ID` | run JS before any page script (stealth patches / API hooks); resident across tabs with --daemon |
 | `client` | `[{install,status,uninstall}] --json --from PATH --build` | install the fast Go front-end (installs as `chromectl`, daemon-backed) |
+| `setup` | `--json --yes --only {browser,front-end,path,completion,skill,daemon,test} --skip {browser,front-end,path,completion,skill,daemon,test}` | setup wizard: browser, fast front-end, PATH, completion, agent skill, daemon, and a test page |
+| `doctor` | `--json --browser` | check the installation and say how to fix what is wrong |
+| `completion` | `[{bash,zsh,fish}] --json` | print the tab completion script for a shell |
+| `upgrade` | `--json --check --to X.Y.Z` | install the latest release over this one |
+| `uninstall` | `--json --yes --purge` | remove chromectl and what setup added; profiles stay without --purge |
